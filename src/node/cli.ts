@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { availableParallelism, homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { groupModels, type FoundFile } from '../core/discover.ts';
+import { bytes, count, db, pct, plural } from '../core/format.ts';
+import type { Job, JobResult } from '../core/jobs.ts';
+import { loadModel, matchTensors, type Model } from '../core/model.ts';
+import { buildReport, reportMarkdown } from '../core/report.ts';
+import type { DiffStats, Stats } from '../core/scan.ts';
+import { findFiles } from './fs-source.ts';
+import { makeServer } from './server.ts';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const HELP = `Weight Atlas: inspect .safetensors checkpoints, estimate inference cost, and compare with a running server.
+
+Usage
+  weightatlas [folder or file ...]          open the app (default: your Hugging Face cache)
+  weightatlas check <folder or file>        scan one model and print its findings
+
+App options
+  --port <n>            port to use (default 4747, or the next free one)
+  --no-open             do not open a browser
+
+Check options
+  --baseline <path>     also compare with another model
+  --json | --markdown   print the full report instead of a summary
+  --fail-on <level>     exit with code 1 on "critical" (default), "warning" or "never"
+`;
+
+/** Runs jobs on worker threads. */
+class Pool {
+  private idle: Worker[] = [];
+  private waiting: (() => void)[] = [];
+  private all: Worker[] = [];
+  constructor(size: number) {
+    for (let i = 0; i < size; i++) { const w = new Worker(join(HERE, 'worker.mjs')); this.all.push(w); this.idle.push(w); }
+  }
+  async run<J extends Job>(job: J): Promise<JobResult[J['type']]> {
+    while (!this.idle.length) await new Promise<void>(r => this.waiting.push(r));
+    const w = this.idle.pop()!;
+    try {
+      return await new Promise((ok, no) => {
+        w.once('message', m => { w.off('error', no); m.error ? no(new Error(m.error)) : ok(m.result); });
+        w.once('error', no);
+        w.postMessage({ id: 0, job });
+      });
+    } finally { this.idle.push(w); this.waiting.shift()?.(); }
+  }
+  close(): void { for (const w of this.all) void w.terminate(); }
+}
+
+async function openOne(path: string): Promise<Model> {
+  const models = groupModels(await findFiles(path));
+  if (!models.length) throw new Error(`No .safetensors files in ${path}`);
+  if (models.length > 1) throw new Error(`${path} holds ${models.length} models; point at one of them:\n${models.slice(0, 20).map(m => `  ${m.location}  (${m.name})`).join('\n')}`);
+  return loadModel(models[0]);
+}
+
+async function check(path: string, o: { baseline?: string; json?: boolean; markdown?: boolean; 'fail-on'?: string }): Promise<number> {
+  const failOn = o['fail-on'] ?? 'critical';
+  if (!['critical', 'warning', 'never'].includes(failOn)) throw new Error('--fail-on must be critical, warning or never');
+  const model = await openOne(path), base = o.baseline ? await openOne(o.baseline) : null;
+  const pool = new Pool(Math.max(1, Math.min(8, availableParallelism() - 1)));
+  const stats = new Map<string, Stats>(), diff = new Map<string, DiffStats>();
+  const t0 = performance.now();
+  try {
+    const order = model.tensors.filter(t => t.kind !== 'opaque' && t.params > 0).sort((a, b) => b.bytes - a.bytes);
+    await Promise.all(order.map(async t => { stats.set(t.name, await pool.run({ type: 'scan', ref: t.ref })); }));
+    if (base) await Promise.all([...matchTensors(model, base)].map(async ([n, b]) => {
+      diff.set(n, await pool.run({ type: 'diff', a: model.byName.get(n)!.ref, b: b.ref }));
+    }));
+  } finally { pool.close(); }
+
+  const report = buildReport(model, stats, base ? { name: base.name, stats: diff } : undefined);
+  if (o.json) console.log(JSON.stringify(report, (_, v) => typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? null : String(v)) : v, 2));
+  else if (o.markdown) console.log(reportMarkdown(report));
+  else {
+    console.log(`${model.name}: ${count(model.params)} parameters, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`);
+    if (!report.findings.length) console.log('No issues found.');
+    for (const f of report.findings) {
+      console.log(`${f.severity.toUpperCase().padEnd(9)}${f.title}`);
+      for (const i of f.items.slice(0, 3)) console.log(`           ${i.tensor ? `${i.tensor}: ` : ''}${i.detail}`);
+      if (f.items.length > 3) console.log(`           and ${f.items.length - 3} more`);
+    }
+    if (base) {
+      console.log(`\nCompared with ${base.name}: ${diff.size} of ${model.tensors.length} tensors matched. Largest changes:`);
+      for (const [n, d] of [...diff].sort((a, b) => b[1].relative - a[1].relative).slice(0, 10)) console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
+      if (!diff.size) console.log('  No tensors matched by name and shape.');
+    }
+  }
+  const bad = report.findings.some(f => f.severity === 'critical' || (failOn === 'warning' && f.severity === 'warning'));
+  return bad && failOn !== 'never' ? 1 : 0;
+}
+
+async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean }): Promise<void> {
+  const cache = process.env.HF_HUB_CACHE ?? join(process.env.HF_HOME ?? join(homedir(), '.cache/huggingface'), 'hub');
+  if (!paths.length && existsSync(cache)) paths = [cache];
+  const files: FoundFile[] = (await Promise.all(paths.map(p => findFiles(p)))).flat();
+  const web = join(HERE, 'web');
+  if (!existsSync(join(web, 'index.html'))) throw new Error('The app is not built yet. Run "npm run build" first.');
+  const server = makeServer(web, files);
+  const first = Number(o.port ?? 4747);
+  if (!Number.isInteger(first) || first < 0 || first > 65535) throw new Error('--port must be a port number');
+  const port = await new Promise<number>((ok, no) => {
+    let p = first;
+    server.on('error', (e: NodeJS.ErrnoException) => {
+      if (e.code === 'EADDRINUSE' && !o.port && p < first + 20) server.listen(++p, '127.0.0.1');
+      else no(e);
+    });
+    server.on('listening', () => ok((server.address() as { port: number }).port));
+    server.listen(p, '127.0.0.1');
+  });
+  const url = `http://localhost:${port}`;
+  console.log(`Weight Atlas is running at ${url}`);
+  console.log(paths.length ? `Found ${plural(groupModels(files).length, 'model')} in ${paths.join(', ')}` : 'No folder given. Open one from the page.');
+  console.log('Press Ctrl+C to stop.');
+  if (!o['no-open']) {
+    const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', url]] : ['xdg-open', [url]];
+    spawn(cmd as string, args as string[], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  }
+}
+
+try {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      help: { type: 'boolean', short: 'h' }, port: { type: 'string' }, 'no-open': { type: 'boolean' },
+      baseline: { type: 'string' }, json: { type: 'boolean' }, markdown: { type: 'boolean' }, 'fail-on': { type: 'string' },
+    },
+  });
+  if (values.help) console.log(HELP);
+  else if (positionals[0] === 'check') {
+    if (positionals.length !== 2) throw new Error('Usage: weightatlas check <folder or file>');
+    process.exitCode = await check(positionals[1], values);
+  } else await serve(positionals, values);
+} catch (e) {
+  console.error((e as Error).message);
+  process.exitCode = 2;
+}

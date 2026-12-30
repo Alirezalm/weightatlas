@@ -1,0 +1,180 @@
+# Weight Atlas
+
+**Inspect LLM weights and inference cost, locally.** Weight Atlas is a web app for ML systems engineers and researchers. It visualizes `.safetensors` checkpoints down to single weights, estimates inference performance with a roofline model, and compares the estimate with a running vLLM server.
+
+![Weight atlas of Qwen3-0.6B: one column per layer, one row per weight matrix](docs/atlas.png)
+
+## Features
+
+- **Weight atlas**: every weight matrix of a model in one view, by layer and projection, zoomable to exact values.
+- **Quantization analysis**: outliers, kurtosis, and simulated int8 and int4 SQNR for each tensor.
+- **Model diff**: relative change, SQNR and cosine distance between two checkpoints, for example a base model and its fine-tuned or quantized version.
+- **Checkpoint validation**: NaN and Inf, missing shards, dead rows and columns, duplicate tensors. Also runs in CI from the command line.
+- **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length, concurrency and GPU.
+- **Roofline estimates**: upper bounds for decode throughput and lower bounds for TTFT, including MoE and sliding-window models.
+- **Hardware view**: GPU, CPU, NUMA, interconnect and network, with a benchmark that measures the GPU's roofline.
+- **Serving**: live vLLM metrics, a closed-loop load test, and bottleneck analysis against the roofline.
+
+No runtime dependencies, no account, no telemetry. Checkpoints are read in place and never uploaded. The app contacts only the inference server you enter.
+
+## Installation
+
+Requires [Node.js](https://nodejs.org) 20.3 or newer. Clone this repository, then run in its folder:
+
+```sh
+npm install    # installs the build tools and builds the app
+```
+
+## Quick start
+
+```sh
+npm start                  # opens your Hugging Face cache
+npm start -- ~/models      # or any folder with .safetensors files
+```
+
+The app opens at `http://localhost:4747`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
+
+To run it on a remote GPU server:
+
+```sh
+npm start -- --no-open --port 4747          # on the server
+ssh -L 4747:localhost:4747 user@server      # on your machine
+```
+
+## Usage
+
+### Inspect weights
+
+The **Atlas** shows layers from left to right and one row per projection. Each cell is an RMS thumbnail of its matrix. Where shapes allow, the hidden dimension is vertical, so an outlier feature forms a line across layers. Select a metric on the left to color the map, and double-click a matrix to open its heatmap.
+
+![Heatmap of one MLP matrix of Qwen3-0.6B](docs/tensor.png)
+
+The **Layers** view plots the quantiles of |w| for each projection over depth.
+
+![Weight magnitude quantiles by layer](docs/depth.png)
+
+The other views are **Treemap** (size on disk), **Findings** (validation results) and **Tensors** (all statistics as a table). The detail panel shows the distribution, the dynamic range against low-precision formats, and the singular value spectrum.
+
+### Compare two models
+
+Select a second checkpoint at the top. Tensors with the same name and shape are compared element by element. MLX quantized weights are dequantized on the fly, so a 4-bit model can be compared with its original.
+
+![Relative change after 4-bit quantization of Qwen3-0.6B](docs/compare.png)
+
+The **Compare** view also works across architectures. It contrasts attention type, KV heads, KV cache per token, MoE configuration, memory traffic and throughput bounds.
+
+![Llama 3.2 3B and Qwen3 0.6B side by side](docs/versus.png)
+
+### Estimate inference cost
+
+The metrics under **Per decode step** color the atlas by memory traffic, FLOPs or KV cache. Change precision, prompt length, concurrency or GPU below the map to see what dominates, for example: "Above concurrency 13, KV cache traffic exceeds weight traffic."
+
+![Memory traffic per matrix of Llama 3.2 3B at concurrency 32](docs/cost.png)
+
+**Roofline** gives the full estimate: GPU memory, maximum concurrency, TTFT, decode throughput, throughput against concurrency, and the same workload on other GPUs.
+
+![Roofline estimate for Llama 3.2 3B](docs/speed.png)
+
+The roofline diagram places decode and prefill of the selected model on the ceilings of the GPU. On the machine that ran the benchmark it also shows the measured points, and the last load test of the same model on a local server.
+
+![Roofline diagram with benchmark points, workload bounds and load test results](docs/roofline.png)
+
+### Benchmark the hardware
+
+**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures GPU memory bandwidth, host memory bandwidth, storage throughput and FP16/BF16 compute in about 20 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference. Estimates for this machine then use the measured values.
+
+![Bandwidth hierarchy and measured roofline of an Apple M5 Pro](docs/hardware.png)
+
+### Test a vLLM server
+
+**Serving** connects to vLLM and shows throughput, TTFT, ITL, queue and KV cache usage. The load test raises concurrency step by step, finds the highest throughput within your TTFT and ITL targets, and compares each level with the roofline. It also works with other OpenAI-compatible servers, without the live metrics.
+
+![Load test of vLLM compared with the roofline](docs/server.png)
+
+### Command line
+
+```sh
+npm start -- check ./my-model                          # print findings
+npm start -- check ./my-model --baseline ./original    # and compare with another checkpoint
+npm start -- check ./my-model --json > report.json     # all statistics
+```
+
+`check` exits with code 1 on a critical finding, so it can gate a CI pipeline. Change this with `--fail-on warning` or `--fail-on never`. Run `npm link` once to get a `weightatlas` command.
+
+### Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| Scroll, drag | Zoom, pan |
+| Double-click, Enter | Open the tensor heatmap |
+| `+` `-` `0` | Zoom in, zoom out, fit |
+| `1` to `6` | Atlas, Treemap, Layers, Findings, Tensors, Compare |
+| `[` `]` | Same tensor in the previous or next layer |
+| `/` | Filter tensors |
+| Esc | Back |
+
+## Supported platforms
+
+| | NVIDIA on Linux | Apple Silicon |
+|---|---|---|
+| Hardware and live metrics | through `nvidia-smi` | yes, but macOS hides power, clocks and temperature |
+| GPU benchmark | needs PyTorch: start from your vLLM environment, or set `WEIGHTATLAS_PYTHON` | needs the Xcode command line tools |
+| vLLM | yes | with [vllm-metal](https://github.com/vllm-project/vllm-metal) |
+
+> [!NOTE]
+> NVIDIA support was written against the documented output of `nvidia-smi` and has not been tested on real hardware yet. Reports are welcome.
+
+Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40S, A10 and L4. Other GPUs need the benchmark or custom values.
+
+## How it works
+
+**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. Results are cached in the browser until a file changes.
+
+**Roofline model.** A decode step reads all active weights and the KV cache from GPU memory once, and performs a known number of FLOPs. The step time is at least the larger of the two:
+
+```
+t_step ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
+```
+
+Estimates use benchmark results when available, otherwise spec-sheet figures. They assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
+
+**Validation so far.** vLLM 0.36 on an Apple M5 Pro reached 81 to 89% of the single-request bound with Llama 3.2 3B (4-bit), depending on prompt and output length. With Qwen3 0.6B (4-bit) it reached about 50%, and the analysis attributed the gap to a fixed overhead of about 1.5 ms per step.
+
+<details>
+<summary>Method details</summary>
+
+- **Cost per tensor** follows the same rules and adds up to the model total. KV cache traffic and attention FLOPs are attributed to the K and V projections. MoE experts count with their expected activation. Embedding lookups count as zero.
+- **SQNR** is `10 log10(signal energy / error energy)`; about 6 dB corresponds to one bit.
+- **Simulated quantization**: int4 is asymmetric with group size 32, int8 is symmetric per row. Both use plain rounding, so GPTQ or AWQ will do better. The numbers describe weight error, not model accuracy.
+- **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
+- **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
+- **Quantiles** in the Layers view come from exponent histograms, interpolated within each power of two.
+- **Singular values** are available for matrices whose short side is at most 2048. For very long matrices the long side is sampled, and the result says so.
+
+</details>
+
+## Limitations
+
+- Only `.safetensors`. GGUF and PyTorch pickle files are not supported.
+- GPTQ, AWQ, bitsandbytes and MXFP4 weights are shown as stored, not dequantized.
+- No inference cost for models with multi-head latent attention (MLA), such as DeepSeek V3.
+- The storage benchmark can read too high when the file is still in the page cache.
+- Folders opened from the browser may miss symbolic links. Pass the Hugging Face cache on the command line instead.
+
+## Development
+
+```sh
+npm run dev      # dev server with live reload
+npm test         # needs Node.js 22.18 or newer
+npm run build    # type check and production build
+```
+
+`src/core` contains parsing and analysis without browser or Node.js dependencies, `src/ui` the web app, and `src/node` the command line and local server.
+
+## Contributing
+
+Issues and pull requests are welcome. Most useful right now are results from NVIDIA hardware: the output of `nvidia-smi` and `nvidia-smi topo -m`, a screenshot of the Hardware page, and load test results. Remove anything confidential first. Please run `npm run build` and `npm test` before opening a pull request.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 Weight Atlas contributors. The bundled typeface, [Archivo](https://github.com/Omnibus-Type/Archivo), is licensed under the SIL Open Font License.
