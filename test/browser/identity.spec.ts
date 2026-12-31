@@ -1,8 +1,7 @@
 /** Statistics must belong to the model on the page, whatever its files are called. */
 import { join } from 'node:path';
-import { summarise } from '../../src/core/serving.ts';
-import { back, BENCH, cell, expect, GPU, model, openApp, openDemo, pretendGpu, Q8, rms, section, tab, test } from './app.ts';
-import { writeLlama, writeModel } from './serve.ts';
+import { back, cell, expect, model, openApp, openDemo, Q8, rms, tab, test } from './app.ts';
+import { writeModel } from './serve.ts';
 
 test('the second demo model shows its own numbers', async ({ page }) => {
   await openDemo(page);
@@ -110,45 +109,4 @@ test('an unchanged model is not scanned twice', async ({ page, serve }) => {
   await expect(await rms(page)).toHaveText('1');
   // The length of the header and the header itself, but none of the weights.
   expect(reads).toHaveLength(2);
-});
-
-test('a load test belongs to the files it ran with, not to their name', async ({ page, serve }) => {
-  await pretendGpu(page, [GPU], BENCH);
-  // The tool is started twice, each time with one folder called "ckpt".
-  const start = () =>
-    serve(async folder => {
-      await writeLlama(join(folder, 'ckpt'));
-      return [join(folder, 'ckpt')];
-    });
-  const first = await start(),
-    second = await start(),
-    roofline = page.locator('.page-host');
-  const request = { ok: true, start: 0, first: 1, end: 2, prompt: 1024, output: 256, gaps: [0.004] };
-  const run = {
-    plan: { url: 'http://localhost:8000', model: 'served', prompt: 1024, output: 256, users: [1], vocab: 100 },
-    levels: [summarise(1, [request], [])],
-    before: null,
-    after: null,
-    at: 0,
-    engine: 'vLLM',
-  };
-  await page.goto(first.link);
-  await page.evaluate(x => localStorage.setItem('run', x), JSON.stringify(run));
-  await page.reload();
-  await section(page, 'Serving').click();
-  await page.getByLabel('Model files').selectOption({ label: 'ckpt' });
-  await section(page, 'Roofline').click();
-  await expect(roofline).toContainText('measured in your last load test');
-  await expect(roofline).toContainText('last load test, measured');
-
-  // Normally both starts use the same address, so the browser still has the load test.
-  const kept = await page.evaluate(() => Object.entries(localStorage));
-  await page.goto(second.link);
-  await page.evaluate(all => {
-    for (const [k, v] of all) localStorage.setItem(k, v);
-  }, kept);
-  await page.reload();
-  await section(page, 'Roofline').click();
-  await expect(roofline).toContainText('Throughput vs. concurrency');
-  await expect(roofline).not.toContainText('load test');
 });

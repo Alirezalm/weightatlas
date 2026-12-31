@@ -3,7 +3,6 @@ import { tensorCosts, type Cost } from '../core/cost.ts';
 import { measuredSetup } from '../core/hardware.ts';
 import type { Model } from '../core/model.ts';
 import { cacheBits, modelShape, type Estimate, type Load, type Precision, type Shape } from '../core/perf.ts';
-import { cacheType, type ServerState } from '../core/serving.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { gpuNames } from './hardware.ts';
@@ -128,11 +127,6 @@ export function onlyMemory(e: Estimate, s: Shape, l: Load): string | null {
       ? 'Engines compute this checkpoint with fewer than 16 bits, and the benchmark measures only 16.'
       : 'With this KV cache, engines can compute with fewer than 16 bits, and the benchmark measures only 16.';
   return `The limits count only memory traffic. ${why}`;
-}
-/** The KV cache of a server: what it reports, or what the user chose if it reports nothing. Null for a type that is unknown here. */
-export function servedCache(state: ServerState | null): Precision | null {
-  const name = state?.config.cache_dtype;
-  return name === undefined ? loadNow().cache : cacheType(name);
 }
 /** Null when there is nothing to choose. */
 export function gpuCount(id = 'gpus'): HTMLElement | null {

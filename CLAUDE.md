@@ -1,6 +1,8 @@
 # Weight Atlas
 
-A local web app and command line tool that inspects downloaded LLM checkpoints (`.safetensors`), calculates the speed limits of inference on the machine it runs on, and compares them with a running vLLM server.
+A local web app and command line tool that inspects downloaded LLM checkpoints (`.safetensors`), measures the machine it runs on, and calculates how fast the model could run there.
+
+Testing or monitoring a running inference server is out of scope. Other tools, such as the benchmark of vLLM and AIPerf, do that.
 
 ## The rule that decides everything: no guessed numbers
 
@@ -9,7 +11,7 @@ People use this tool to make decisions, so a missing number is better than a wro
 | Source | Meaning |
 |---|---|
 | Read | Taken from the checkpoint, its config, or the operating system |
-| Measured | Benchmark or load test on this machine |
+| Measured | Benchmark on this machine |
 | Calculated | Exact arithmetic on numbers that were read or measured |
 | Entered | Typed by the user, such as prompt length or concurrency |
 
@@ -37,16 +39,16 @@ npm run dev                        # live reload, but without the local server
 ```
 
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
-- `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
+- `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware and models passed on the command line need `npm run build && npm start`.
 - `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
-- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/bench.test.ts` takes about 9 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 6 seconds because of one large matrix, and `test/arch.test.ts` about 3 seconds because it loads every published model. The other files take 2 seconds or less.
+- `test/machine.test.ts` takes about 7 seconds because it waits for slow system commands that describe the machine. `test/bench.test.ts` takes about 9 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 6 seconds because of one large matrix, and `test/arch.test.ts` about 3 seconds because it loads every published model. The other files take 2 seconds or less.
 
 ## Layout
 
 | Folder | Contents | May import |
 |---|---|---|
 | `src/core` | Parsing, statistics, cost model. All numbers come from here. | Nothing from Node.js or the DOM |
-| `src/node` | Command line, local server, hardware readings, benchmark, load test | `src/core`, Node.js |
+| `src/node` | Command line, local server, hardware readings, benchmark | `src/core`, Node.js |
 | `src/ui` | Web app without a framework. Should not calculate model numbers itself. | `src/core`, the DOM |
 | `test` | Tests with the Node.js test runner, and Playwright tests in `test/browser` | |
 
@@ -95,5 +97,4 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 - Model files are addressed by index. Absolute paths never reach the browser.
 - Every `/api` request needs the access token in the `X-Weight-Atlas` header, which other websites cannot send. Actions are POST requests.
 - The token is random for every start and part of the printed link. Never put it on a command line, because other users can read those, or in the path or query of a URL. The link uses `127.0.0.1`, because Chrome tries `::1` first for `localhost`, and there another user could listen.
-- API keys stay in memory. Never write them to disk, `localStorage`, or logs.
-- The app contacts no server except the inference server the user enters.
+- The app contacts no other server.

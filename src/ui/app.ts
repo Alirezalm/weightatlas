@@ -10,7 +10,7 @@ import { cacheGet, cachePut } from './cache.ts';
 import { Cancelled, Pool } from './pool.ts';
 
 export type View = 'atlas' | 'map' | 'depth' | 'findings' | 'table' | 'versus';
-export type Section = 'models' | 'hardware' | 'speed' | 'server';
+export type Section = 'models' | 'hardware' | 'speed';
 export interface Compare {
   model: Model;
   pairs: Map<string, Tensor>;

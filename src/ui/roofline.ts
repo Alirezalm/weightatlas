@@ -3,12 +3,11 @@ import { h, svg, tooltip } from './dom.ts';
 import { flops as tera } from './hardware.ts';
 import { attainable } from '../core/perf.ts';
 
-/** A workload on the diagram: its upper bound, which lies on the roofline, or a measurement below it. */
+/** The upper bound of a workload, which lies on the roofline. */
 export interface Mark {
   label: string;
   intensity: number;
   flops: number;
-  measured: boolean;
 }
 export interface RoofData {
   /** Both ceilings come from the benchmark. */
@@ -50,8 +49,7 @@ export class Roofline {
       key('line-key roof', 'measured ceilings'),
       d.spec ? key('line-key limit', 'spec sheet, for reference') : null,
       d.sweep ? key('dot-key got', 'measured, matmul with batch 1 to 1,024') : null,
-      d.marks?.some(m => !m.measured) ? key('dot-key bound', 'this workload, upper bound') : null,
-      d.marks?.some(m => m.measured) ? key('dot-key run', 'last load test, measured') : null,
+      d.marks?.length ? key('dot-key bound', 'this workload, upper bound') : null,
     );
   }
 
@@ -119,13 +117,8 @@ export class Roofline {
       );
     for (const [k, [i, f]] of (d.sweep ?? []).entries())
       kids.push(dot(`Matmul, batch ${(2 ** k).toLocaleString('en-US')}`, i, f, 's1', 4.5));
-    for (const m of marks.filter(m => m.measured))
-      kids.push(
-        svg('line', { x1: X(m.intensity), x2: X(m.intensity), y1: Y(attainable(d, m.intensity)), y2: Y(m.flops), class: 'roof-gap' }),
-        dot(m.label, m.intensity, m.flops, 's2', 5),
-      );
     const taken: [number, number][] = [];
-    for (const m of marks.filter(m => !m.measured)) {
+    for (const m of marks) {
       // Labels go below the roofline, to the right, where nothing is drawn on the slope.
       const x = X(m.intensity),
         wide = m.label.length * 6.4,

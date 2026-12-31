@@ -33,15 +33,10 @@ test('without the token the page says what to do, and the link helps in the same
     await tab.goto(address);
     await expect(tab.getByRole('alert')).toHaveText(NO_ACCESS);
     await expect(model(tab, 'only')).toHaveCount(0);
-    for (const name of ['Hardware', 'Serving']) {
-      await section(tab, name).click();
-      // The page before this one says the same, so wait until it is gone.
-      await expect(tab).toHaveTitle(`${name} · Weight Atlas`);
-      await expect(tab.getByRole('alert')).toContainText(NO_ACCESS);
-    }
-    await expect(tab.locator('.page-host')).not.toContainText(NO_ACCESS);
-    await tab.getByRole('button', { name: 'Connect' }).click();
-    await expect(tab.locator('.page-host')).toContainText(NO_ACCESS);
+    await section(tab, 'Hardware').click();
+    // The page before this one says the same, so wait until it is gone.
+    await expect(tab).toHaveTitle('Hardware · Weight Atlas');
+    await expect(tab.getByRole('alert')).toContainText(NO_ACCESS);
     await section(tab, 'Models').click();
     // Only the part after "#" is new, so the browser does not load the page again by itself.
     await tab.goto(s.link);

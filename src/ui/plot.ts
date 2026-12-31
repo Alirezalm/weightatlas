@@ -19,7 +19,6 @@ export interface PlotOptions {
   max?: number;
   domain?: [number, number];
   ticks?: number[];
-  rule?: { y: number; label: string };
   onclick?: (x: number) => void;
 }
 
@@ -85,11 +84,8 @@ export class Plot {
     const xs = all.map(p => p[0]),
       [x0, x1] = o.domain ?? [Math.min(...xs), Math.max(...xs)];
     const peak = Math.max(...all.map(p => p[1]));
-    // A far-away rule would squeeze the data into a flat line, so it is left out until the data comes near it.
-    const rule = o.rule && o.rule.y < peak * 2.5 ? o.rule : null,
-      top = Math.max(peak, rule ? rule.y * 1.1 : 0),
-      low = Math.min(...all.map(p => p[1]).filter(v => v > 0), rule?.y || Infinity);
-    const y1 = o.max ?? (o.logY ? 10 ** Math.ceil(Math.log10(top) - 1e-9) : nice(top || 1)),
+    const low = Math.min(...all.map(p => p[1]).filter(v => v > 0));
+    const y1 = o.max ?? (o.logY ? 10 ** Math.ceil(Math.log10(peak) - 1e-9) : nice(peak || 1)),
       y0 = o.logY ? 10 ** Math.floor(Math.log10(low) + 1e-9) : 0,
       span = fy(y1) - fy(y0) || 1;
     const X = (v: number) => L + (x1 === x0 ? 0.5 : (fx(v) - fx(x0)) / (fx(x1) - fx(x0))) * (w - L - R),
@@ -109,11 +105,6 @@ export class Plot {
       lastLabel = x;
       kids.push(text(x, ht - 5, o.x(v), o.ticks ? 'middle' : v === x0 ? 'start' : 'end'));
     }
-    if (rule)
-      kids.push(
-        svg('line', { x1: L, x2: w - R, y1: Y(rule.y), y2: Y(rule.y), class: 'plot-rule' }),
-        text(w - R, Y(rule.y) - 4, rule.label, 'end'),
-      );
     for (const s of this.series) {
       const p = s.points.filter(q => Number.isFinite(q[1]));
       if (!p.length) continue;

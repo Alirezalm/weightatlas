@@ -1,5 +1,5 @@
 /** Best possible speed of a model on this machine, before an engine is installed. */
-import { fingerprint, type ModelEntry } from '../core/discover.ts';
+import type { ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { benchAdvice } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
@@ -22,21 +22,7 @@ import { advice, block, duration, flops, noSpeed, speed } from './hardware.ts';
 import { box } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
 import { Roofline, type Mark } from './roofline.ts';
-import {
-  bound,
-  cachePrecision,
-  gpuCount,
-  hardware,
-  loadNow,
-  onlyMemory,
-  precision,
-  put,
-  select,
-  slider,
-  st,
-  servedCache,
-  ttft,
-} from './scenario.ts';
+import { bound, cachePrecision, gpuCount, hardware, loadNow, onlyMemory, precision, put, select, slider, st, ttft } from './scenario.ts';
 
 type Hardware = NonNullable<ReturnType<typeof hardware>>;
 
@@ -145,11 +131,11 @@ export class SpeedView {
             h('span', {}, `Prompt and output exceed the model's context window of ${count(shape.maxContext)} tokens.`),
           )
         : '',
-      ...(hw ? this.limits(shape, hw, load, fingerprint(entry!)) : [noSpeed(), this.needs(shape, work(shape, load), load)]),
+      ...(hw ? this.limits(shape, hw, load) : [noSpeed(), this.needs(shape, work(shape, load), load)]),
     );
   }
 
-  private limits(shape: Shape, hw: Hardware, load: Load, files: string): (Node | string)[] {
+  private limits(shape: Shape, hw: Hardware, load: Load): (Node | string)[] {
     const e = estimate(shape, hw.setup, load),
       { memory, gpus } = hw.setup,
       cache = e.cachePerUser * load.users,
@@ -195,8 +181,8 @@ export class SpeedView {
       ),
       this.needs(shape, e, load),
       this.step(shape, hw.setup, e, load),
-      this.roofline(shape, hw, load, files) ?? '',
-      this.curves(shape, hw.setup, load, e.maxUsers, files) ?? '',
+      this.roofline(shape, hw, load) ?? '',
+      this.curves(shape, hw.setup, load, e.maxUsers) ?? '',
       h(
         'p',
         { class: 'muted fine' },
@@ -297,8 +283,8 @@ export class SpeedView {
     );
   }
 
-  /** Where this workload sits on the roofline of this machine, and how close the last load test came. */
-  private roofline(s: Shape, hw: Hardware, l: Load, files: string): HTMLElement | null {
+  /** Where this workload sits on the roofline of this machine. */
+  private roofline(s: Shape, hw: Hardware, l: Load): HTMLElement | null {
     const { gpus, bandwidth } = hw.setup,
       flops = computeLimit(s, hw.setup, l),
       e = estimate(s, hw.setup, l);
@@ -307,31 +293,8 @@ export class SpeedView {
       label,
       intensity: ops / read,
       flops: attainable(hw.setup, ops / read),
-      measured: false,
     });
-    const marks = [at(`decode, concurrency ${l.users}`, e.opsPerStep, e.bytesPerStep), at('prefill', e.prefillOps, e.weightsPerPass)],
-      run = JSON.parse(localStorage.getItem('run') ?? 'null'),
-      cache = run && servedCache(run.before);
-    const levels =
-      cache && run.files === files && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
-        ? run.levels.filter((x: any) => x.itl?.p50 > 0)
-        : [];
-    // A step of the server does the work of this model once, in the time between two tokens.
-    for (const x of levels) {
-      const m = estimate(s, hw.setup, {
-        precision: 'stored',
-        cache,
-        prompt: Math.round(x.prompt || run.plan.prompt),
-        output: Math.round(x.output || run.plan.output),
-        users: x.users,
-      });
-      marks.push({
-        label: `load test, concurrency ${x.users}`,
-        intensity: m.opsPerStep / m.bytesPerStep,
-        flops: m.opsPerStep / x.itl.p50,
-        measured: true,
-      });
-    }
+    const marks = [at(`decode, concurrency ${l.users}`, e.opsPerStep, e.bytesPerStep), at('prefill', e.prefillOps, e.weightsPerPass)];
     this.roof.set({
       bandwidth,
       flops,
@@ -349,7 +312,7 @@ export class SpeedView {
     );
   }
 
-  private curves(s: Shape, hw: Setup, l: Load, room: number, files: string): HTMLElement | null {
+  private curves(s: Shape, hw: Setup, l: Load, room: number): HTMLElement | null {
     if (room < 1) return null;
     const most = Math.min(512, room),
       xs = [...new Set([...sweep(most), most])],
@@ -357,24 +320,9 @@ export class SpeedView {
     if (xs.length < 2) return null;
     // From here on, the total grows by less than 1%.
     const flat = e.findIndex(x => x.total > e.at(-1)!.total * 0.99),
-      run = JSON.parse(localStorage.getItem('run') ?? 'null');
-    // A load test of the same model on this machine belongs in the same picture.
-    const got = run?.files === files && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
-      ticks = [...new Set([...xs, ...got.map((x: any) => x.users)])].sort((a, b) => a - b);
-    this.total.set(
-      [
-        { name: 'limit', cls: 'limit', dots: true, points: xs.map((u, i) => [u, e[i].total]) },
-        ...(got.length ? [{ name: 'measured', cls: 's1', dots: true, points: got.map((x: any) => [x.users, x.total]) }] : []),
-      ],
-      { ticks, x: v => String(v) },
-    );
-    this.each.set(
-      [
-        { name: 'limit', cls: 'limit', dots: true, points: xs.map((u, i) => [u, e[i].perUser]) },
-        ...(got.length ? [{ name: 'measured', cls: 's1', dots: true, points: got.map((x: any) => [x.users, x.total / x.users]) }] : []),
-      ],
-      { ticks, x: v => String(v) },
-    );
+      axis = { ticks: xs, x: (v: number) => String(v) };
+    this.total.set([{ name: 'limit', cls: 'limit', dots: true, points: xs.map((u, i) => [u, e[i].total]) }], axis);
+    this.each.set([{ name: 'limit', cls: 'limit', dots: true, points: xs.map((u, i) => [u, e[i].perUser]) }], axis);
     return block(
       'Throughput vs. concurrency',
       `Batching amortizes weight traffic over all requests. ${flat === xs.length - 1 ? `The limit still grows at concurrency ${most}${most === room ? ', the most that fits in GPU memory' : ''}.` : `The limit stops growing at concurrency ${xs[flat]}, where ${e[flat].limitTogether === 'compute' ? 'compute' : 'reading the KV cache'} takes up the time.`}`,
@@ -384,7 +332,7 @@ export class SpeedView {
         h('figure', {}, h('figcaption', {}, 'Total output tok/s'), this.total.el),
         h('figure', {}, h('figcaption', {}, 'Output tok/s per request, TTFT included'), this.each.el),
       ),
-      h('div', { class: 'keys' }, lineKey('limit', 'upper bound'), got.length ? lineKey('s1', 'measured in your last load test') : null),
+      h('div', { class: 'keys' }, lineKey('limit', 'upper bound')),
     );
   }
 

@@ -1,6 +1,6 @@
 # Weight Atlas
 
-**Inspect LLM weights and inference cost, locally.** Weight Atlas is a web app for ML systems engineers and researchers. It visualizes `.safetensors` checkpoints down to single weights, estimates inference performance with a roofline model, and compares the estimate with a running vLLM server.
+**Inspect LLM weights and inference cost, locally.** Weight Atlas is a web app for ML systems engineers and researchers. It visualizes `.safetensors` checkpoints down to single weights, measures your hardware, and calculates with a roofline model how fast a checkpoint could run on it.
 
 ![Weight atlas of Qwen3-0.6B: one column per layer, one row per weight matrix](docs/atlas.png)
 
@@ -13,9 +13,8 @@
 - **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length and concurrency.
 - **Roofline estimates**: upper bounds for throughput and lower bounds for TTFT and end-to-end latency on your machine, from the measured speed of its GPU. Includes MoE and sliding-window models.
 - **Hardware view**: GPU, CPU, NUMA, interconnect and network, with a benchmark that measures the GPU's roofline.
-- **Serving**: live vLLM metrics, a closed-loop load test, and bottleneck analysis against the roofline.
 
-No runtime dependencies, no account, no telemetry. Checkpoints are read in place and never uploaded. The app contacts only the inference server you enter.
+No runtime dependencies, no account, no telemetry. Checkpoints are read in place and never uploaded. The app contacts no other server.
 
 ## Installation
 
@@ -83,9 +82,9 @@ Speed limits need the benchmark, because a spec sheet states what a GPU could re
 
 ![Roofline estimate for Llama 3.2 3B](docs/speed.png)
 
-The roofline diagram places decode and prefill of the selected model on the measured ceilings of the GPU. It also shows the points of the benchmark, and the last load test of the same model on a local server.
+The roofline diagram places decode and prefill of the selected model on the measured ceilings of the GPU. It also shows the points of the benchmark.
 
-![Roofline diagram with benchmark points, workload bounds and load test results](docs/roofline.png)
+The app does not test a running server. To see how close yours comes to the limits, measure it with a tool such as the benchmark of vLLM or AIPerf, and choose the same precision, prompt length, output length and concurrency here.
 
 ### Benchmark the hardware
 
@@ -102,12 +101,6 @@ The limit for several GPUs is the sum of what each of them reached. Choose on th
 The result stays on the machine that was measured: in `~/Library/Application Support/weightatlas` on macOS and in `~/.local/state/weightatlas` on Linux, or in `$XDG_STATE_HOME/weightatlas` if that is set.
 
 ![Bandwidth hierarchy and measured roofline of an Apple M5 Pro](docs/hardware.png)
-
-### Test a vLLM server
-
-**Serving** connects to vLLM and shows throughput, TTFT, ITL, queue and KV cache usage. The load test raises concurrency step by step, finds the highest throughput within your TTFT and ITL targets, and compares each level with the roofline. It also works with other OpenAI-compatible servers, without the live metrics. For these, choose the precision of the KV cache yourself.
-
-![Load test of vLLM compared with the roofline](docs/server.png)
 
 ### Command line
 
@@ -139,7 +132,6 @@ To pass the report to another program, use `npm start --silent -- check ./my-mod
 |---|---|---|
 | Hardware and live metrics | through `nvidia-smi` | yes, but macOS hides power, clocks and temperature |
 | GPU benchmark | needs PyTorch: start from your vLLM environment, or set `WEIGHTATLAS_PYTHON` | needs the Xcode command line tools |
-| vLLM | yes | with [vllm-metal](https://github.com/vllm-project/vllm-metal) |
 
 > [!NOTE]
 > NVIDIA support was written against the documented output of `nvidia-smi` and has not been tested on real hardware yet. Reports are welcome.
@@ -181,11 +173,11 @@ Bandwidth and compute come from the benchmark. These are limits, not predictions
 Where something is not known, the limit uses the fastest case or leaves it out:
 
 - **MoE**: a step reads at least the experts of one token, because all requests can be routed to the same ones. The app also shows what a step reads when they share as few as possible.
-- **KV cache**: 16 bits for each number, unless the checkpoint asks for fewer or you choose another precision. For a load test, the type that vLLM reports counts.
+- **KV cache**: 16 bits for each number, unless the checkpoint asks for fewer or you choose another precision.
 - **Arithmetic with fewer than 16 bits**: the benchmark measures only 16 bits. Engines compute FP8, int8 and NVFP4 checkpoints with fewer, so their limits count only memory traffic. When you choose 8 or 4 bits yourself, the limits say that they are for 16-bit arithmetic.
 - **Memory**: the engine also needs some for itself, so fewer requests fit than the app shows. On a Mac, what macOS recommends for the GPU counts as available.
 
-**Validation so far.** vLLM 0.36 on an Apple M5 Pro reached 81 to 89% of the single-request bound with Llama 3.2 3B (4-bit), depending on prompt and output length. With Qwen3 0.6B (4-bit) it reached about 50%, and the analysis attributed the gap to a fixed overhead of about 1.5 ms per step.
+**Validation so far.** vLLM 0.36 on an Apple M5 Pro reached 81 to 89% of the single-request bound with Llama 3.2 3B (4-bit), depending on prompt and output length. With Qwen3 0.6B (4-bit) it reached about 50%. The likely reason is a fixed overhead of about 1.5 ms per step.
 
 <details>
 <summary>Method details</summary>
@@ -195,7 +187,6 @@ Where something is not known, the limit uses the fastest case or leaves it out:
 - **SQNR** is `10 log10(signal energy / error energy)`; about 6 dB corresponds to one bit.
 - **FP8 and int8 weights** are the stored numbers times a scale, which belongs to the whole matrix, a row, or a block. If the scale is missing or does not fit, the app shows no values.
 - **Simulated quantization**: int4 is asymmetric with group size 32, int8 is symmetric per row. Both use plain rounding, so GPTQ or AWQ will do better. The numbers describe weight error, not model accuracy.
-- **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
 - **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
 - **Quantiles** in the Layers view come from exponent histograms, interpolated within each power of two.
 - **Singular values** use every value of the matrix. They are available when the short side is at most 2048 and no value is NaN or infinity. A large embedding table can take a few minutes.
@@ -228,7 +219,7 @@ npm run test:browser   # tests the built app, needs Google Chrome
 
 ## Contributing
 
-Issues and pull requests are welcome. Most useful right now are results from NVIDIA hardware: the output of `nvidia-smi` and `nvidia-smi topo -m`, a screenshot of the Hardware page, and load test results. Remove anything confidential first. Please run `npm run lint`, `npm run build`, `npm test` and `npm run test:browser` before opening a pull request.
+Issues and pull requests are welcome. Most useful right now are results from NVIDIA hardware: the output of `nvidia-smi` and `nvidia-smi topo -m`, a screenshot of the Hardware page, and the throughput that a server reaches with a supported model. Remove anything confidential first. Please run `npm run lint`, `npm run build`, `npm test` and `npm run test:browser` before opening a pull request.
 
 One commit only reformatted the code. To skip it in `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
 

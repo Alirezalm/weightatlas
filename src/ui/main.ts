@@ -17,7 +17,6 @@ import { HardwareView } from './hardware.ts';
 import { MapView } from './map.ts';
 import { renderPanel } from './panel.ts';
 import { markLegend, rail, renderLegend, renderRail } from './rail.ts';
-import { ServerView } from './server.ts';
 import { SpeedView } from './speed.ts';
 import { TableView } from './table.ts';
 import { TensorView } from './tensor.ts';
@@ -112,7 +111,7 @@ const home = h(
     h(
       'p',
       { class: 'lead' },
-      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and throughput for your GPU, checked against a live vLLM server. Runs locally.',
+      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and throughput for your GPU. Runs locally.',
     ),
     h(
       'div',
@@ -447,12 +446,11 @@ function exportAs(kind: string): void {
 }
 
 // ---- sections ----
-const pages = { hardware: new HardwareView(), speed: new SpeedView(), server: new ServerView() };
+const pages = { hardware: new HardwareView(), speed: new SpeedView() };
 const SECTIONS: [Section, string][] = [
   ['models', 'Models'],
   ['hardware', 'Hardware'],
   ['speed', 'Roofline'],
-  ['server', 'Serving'],
 ];
 const nav = h(
   'nav',

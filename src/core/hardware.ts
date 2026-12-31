@@ -1,6 +1,5 @@
 /** What a machine is made of, and parsers for the tools that describe it. No I/O here. */
 import type { Setup } from './perf.ts';
-import { quantile } from './serving.ts';
 
 /** What the vendor states. It is only shown next to a measurement, to tell whether that is plausible. Estimates never use it. */
 export interface Spec {
@@ -102,6 +101,11 @@ export interface Bench {
   disk?: number;
   notes: string[];
 }
+function median(v: number[]): number {
+  const s = [...v].sort((a, b) => a - b),
+    i = (s.length - 1) / 2;
+  return (s[Math.floor(i)] + s[Math.ceil(i)]) / 2;
+}
 /** What can change the speed of the same GPU: its driver, or the system that contains the driver. */
 export const gpuSoftware = (m: Machine): string => m.software.find(([k]) => k === 'NVIDIA driver')?.join(' ') ?? m.os;
 
@@ -135,7 +139,7 @@ export function parseBench(out: string): { gpus: GpuBench[]; disk?: number } {
           .filter(k => k[what] > 0)
           .map((k): Measured => {
             const speeds = k.seconds.map(t => k[what] / t);
-            return { best: Math.max(...speeds), median: quantile(speeds, 0.5), runs: speeds.length };
+            return { best: Math.max(...speeds), median: median(speeds), runs: speeds.length };
           })
           .sort((a, b) => b.best - a.best)[0] as Measured | undefined;
     if (!done.length) gpu.problem ??= 'The benchmark printed no results.';

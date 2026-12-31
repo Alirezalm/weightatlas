@@ -3,14 +3,10 @@ import type { Bench, Live, Machine } from '../core/hardware.ts';
 import { app } from './app.ts';
 import { auth } from './auth.ts';
 
-export async function api<T>(path: string, body: unknown = {}): Promise<T> {
+async function api<T>(path: string): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(`/api/${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...auth() },
-      body: JSON.stringify(body),
-    });
+    r = await fetch(`/api/${path}`, { method: 'POST', headers: auth() });
   } catch {
     throw new Error('Weight Atlas has stopped. Start it again in the terminal.');
   }
@@ -69,7 +65,7 @@ class MachineStore {
   }
   private async poll(): Promise<void> {
     for (;;) {
-      if (!document.hidden && (app.section === 'hardware' || app.section === 'server')) {
+      if (!document.hidden && app.section === 'hardware') {
         try {
           const l = await api<Live>('live');
           if (this.error) {

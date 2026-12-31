@@ -1,7 +1,7 @@
 {
   "name": "weightatlas",
   "version": "0.1.0",
-  "description": "Local web app to inspect LLM weights in .safetensors files, estimate inference cost with a roofline model, and compare it with a running vLLM server.",
+  "description": "Local web app to inspect LLM weights in .safetensors files, measure the hardware, and calculate how fast a model could run on it.",
   "type": "module",
   "license": "Apache-2.0",
   "bin": {
@@ -22,7 +22,6 @@
     "checkpoint",
     "mlsys",
     "inference",
-    "vllm",
     "benchmark",
     "gpu"
   ],

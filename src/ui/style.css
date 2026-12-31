@@ -552,15 +552,8 @@ canvas:focus-visible {
   stroke: var(--page);
   stroke-width: 2;
 }
-.plot-rule {
-  stroke: var(--ink-2);
-  stroke-dasharray: 2 3;
-}
 .s1 {
   --c: var(--series);
-}
-.s2 {
-  --c: var(--kv);
 }
 .limit {
   --c: var(--ink-2);
@@ -584,10 +577,6 @@ canvas:focus-visible {
   fill: var(--page);
   stroke: var(--kv);
 }
-.roofline .roof-gap {
-  stroke: var(--kv);
-  stroke-dasharray: 2 3;
-}
 .roofline .mark-label {
   fill: var(--ink);
   font-size: 12px;
@@ -595,12 +584,6 @@ canvas:focus-visible {
 .keys i.dot-key.bound {
   background: none;
   border: 2px solid var(--kv);
-  border-radius: 50%;
-  width: 10px;
-  height: 10px;
-}
-.keys i.dot-key.run {
-  background: var(--kv);
   border-radius: 50%;
   width: 10px;
   height: 10px;
@@ -736,8 +719,7 @@ table.plain {
   padding: 7px 16px 7px 0;
   border-bottom: 1px solid var(--line);
 }
-.plain [aria-selected="true"],
-.plain .best {
+.plain [aria-selected="true"] {
   background: var(--wash);
 }
 .plain.needs th small,
@@ -899,75 +881,6 @@ table.plain {
   max-width: 92ch;
   padding-top: 16px;
   border-top: 1px solid var(--line);
-}
-.connect,
-.test-form {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: flex-end;
-  margin-bottom: 10px;
-}
-.connect input[type="text"] {
-  flex: 1;
-  max-width: 420px;
-}
-.connect input[type="password"] {
-  width: 170px;
-}
-.test-form label span {
-  display: block;
-  color: var(--ink-2);
-  margin-bottom: 4px;
-}
-.test-form input {
-  width: 116px;
-}
-.test-form select {
-  max-width: 280px;
-}
-figcaption b span + span {
-  margin-left: 12px;
-}
-.cols + .tags {
-  margin-top: 16px;
-}
-#now-extra {
-  margin-top: 6px;
-}
-.status {
-  margin-bottom: 20px;
-}
-.goal {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-  margin-bottom: 18px;
-}
-.goal label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.goal input {
-  width: 82px;
-}
-.against,
-.against .field {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.against {
-  margin-bottom: 14px;
-}
-.against + .muted,
-.keys + .muted {
-  margin-bottom: 10px;
-}
-.against .field > span {
-  margin: 0;
 }
 
 /* shell */

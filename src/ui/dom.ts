@@ -45,7 +45,6 @@ const PATHS: Record<string, string> = {
   models: 'M2 2.5h6.5v7H2ZM10.5 2.5H14v3.5h-3.5ZM10.5 8H14v5.5h-3.5ZM2 11.5h6.5v2H2Z',
   hardware: 'M4.5 4.5h7v7h-7ZM6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14',
   speed: 'M2.6 12a6.2 6.2 0 1 1 10.8 0M8 9.5l3-3.6',
-  server: 'M2.5 3h11v4h-11ZM2.5 9h11v4h-11ZM5 5v.01M5 11v.01',
   target: 'M8 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7ZM8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3',
 };
 export const icon = (name: string, cls = ''): SVGElement =>
