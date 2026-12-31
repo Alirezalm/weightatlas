@@ -80,11 +80,11 @@ export const METRICS: Metric[] = [
   },
   {
     id: 'kurtosis',
-    label: 'Excess kurtosis',
+    label: 'Kurtosis',
     log: true,
     format: x => num(x),
-    get: w(s => Math.max(0, s.kurtosis)),
-    help: 'Fourth standardized moment minus 3; zero for a Gaussian. High values mean a few weights carry much of the energy.',
+    get: w(s => s.kurtosis),
+    help: 'Fourth standardized moment: 3 for a Gaussian, 1.8 for a uniform distribution. High values mean a few weights carry much of the energy.',
   },
   {
     id: 'q4',

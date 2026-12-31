@@ -30,7 +30,7 @@ export interface Stats {
   mean: number;
   std: number;
   rms: number;
-  /** Excess kurtosis: 0 for a Gaussian, large for heavy tails. */
+  /** 3 for a Gaussian, large for heavy tails, never below 1. Not the excess over a Gaussian, which can be negative. */
   kurtosis: number;
   hist: Hist;
   /** Counts by binary exponent; index e holds |x| in [2^(e-127), 2^(e-126)). */
@@ -299,7 +299,7 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
       mean,
       std,
       rms: Math.sqrt(m2),
-      kurtosis: std > 0 ? m4 / (variance * variance) - 3 : NaN,
+      kurtosis: std > 0 ? m4 / (variance * variance) : NaN,
       hist: { range: hist.range, bins: hist.bins },
       exponents,
       thumb: grid.done(),

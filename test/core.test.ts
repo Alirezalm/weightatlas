@@ -5,6 +5,7 @@ import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
 import { pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
+import { metricById, metricPosition } from '../src/core/metrics.ts';
 import { loadModel, matchTensors, matrixShape, parseName } from '../src/core/model.ts';
 import { readRows } from '../src/core/reader.ts';
 import { parseHeader } from '../src/core/safetensors.ts';
@@ -79,6 +80,24 @@ test('a config that cannot be read says why, and only broken JSON is called inva
   assert.deepEqual(await issues('{'), ['config.json is not valid JSON']);
   // It was replaced by a shorter one after the folder was listed.
   assert.deepEqual(await issues('{}', 5), ['config.json: wanted 5 bytes at 0, got 2 (file truncated or changed)']);
+});
+
+test('the kurtosis tells flat distributions from a Gaussian', async () => {
+  const n = 4096,
+    kurtosis = async (value: (i: number) => number) => {
+      const m = await open(
+          raw({ 'a.weight': { dtype: 'F32', shape: [64, 64], data: Float32Array.from({ length: n }, (_, i) => value(i)) } }),
+        ),
+        t = m.tensors[0];
+      return metricById('kurtosis')!.get(t, (await scanTensor(t.ref)).stats, undefined);
+    };
+  assert.equal(await kurtosis(i => (i % 2 ? 1 : -1)), 1);
+  // Evenly spread, as PyTorch initializes linear layers: 1.8 for many values, and this for n of them.
+  const flat = await kurtosis(i => (i - (n - 1) / 2) / n);
+  near(flat, (3 * (3 * n * n - 7)) / (5 * (n * n - 1)), 1e-6);
+  // Such layers stand apart on the color scale, too.
+  const at = (x: number) => metricPosition(metricById('kurtosis')!, [1, 100], x);
+  assert.ok(at(1) < at(flat) && at(flat) < at(3) && at(3) < at(30), 'in order');
 });
 
 test('an index is out of date, but nothing is missing, if every tensor is in another file', async () => {
@@ -161,7 +180,7 @@ test('statistics match a direct calculation', async () => {
   const mom = (k: number) => v.reduce((a, b) => a + (b - mean) ** k, 0) / n;
   near(s.mean, mean);
   near(s.std, Math.sqrt(mom(2)));
-  near(s.kurtosis, mom(4) / mom(2) ** 2 - 3);
+  near(s.kurtosis, mom(4) / mom(2) ** 2);
   assert.equal(s.min, Math.min(...v));
   assert.equal(s.max, Math.max(...v));
   assert.equal(s.zeros, v.filter(x => x === 0).length);
