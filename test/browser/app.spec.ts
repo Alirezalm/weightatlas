@@ -139,6 +139,24 @@ test('speed limit from a measured GPU', async ({ page }) => {
   await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
+test('the roofline diagram follows the workload', async ({ page }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const diagram = page.locator('.roofline svg'),
+    prompt = page.getByLabel('Prompt tokens');
+  await expect(diagram).toContainText('prefill');
+  await expect(diagram).not.toContainText('65,536');
+  // The size of the diagram is known by then, and it stays the same.
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  // Each token of the prompt takes 26,751,488 operations, and the pass reads 45,114,368 bytes of weights. For 131,072 tokens
+  // these are more than 77,000 operations for each byte.
+  await prompt.fill((await prompt.getAttribute('max'))!);
+  await expect(diagram).toContainText('65,536');
+  await prompt.fill('0');
+  await expect(diagram).not.toContainText('65,536');
+});
+
 test('all texts of the roofline diagram can be read, whatever its width', async ({ page }) => {
   await pretendGpu(page, [GPU], BENCH);
   await openDemo(page);

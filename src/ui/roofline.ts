@@ -36,6 +36,9 @@ export class Roofline {
   set(d: RoofData): void {
     this.d = d;
     this.draw();
+    // Pages take the diagram out while they build themselves again. Back in place it has the size from before, and the
+    // observer reports only changes.
+    if (!this.el.isConnected) requestAnimationFrame(() => this.draw());
   }
 
   keys(): HTMLElement {
