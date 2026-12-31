@@ -29,8 +29,9 @@ interface Hardware {
  * Output tokens per second when `users` requests are always in flight on a perfect machine: each pass over the model takes
  * exactly as long as its traffic or its operations need, whichever is more. As in vLLM, every reply gets one token in each
  * pass, and prompts fill what is left. `prompts` is how many prompt tokens a pass takes. "balanced" adds them until compute
- * takes as long as memory, which wastes neither. All requests use the same experts, the luckiest case, and comparing tokens with
- * the keys of an index takes no time.
+ * takes as long as memory, which wastes neither. All requests use the same experts, the luckiest case. Comparing tokens with the
+ * keys of an index and changing a state take no time. As in vLLM with ReplaySSM, the engine reads a state in every pass, but
+ * collects its changes, and here nothing counts for writing them.
  */
 function simulate(m: Model, s: Shape, hw: Hardware, l: Load, prompts: number | 'balanced', engine: Engine | null): number {
   const used = (name: string) => (s.roles.get(name) === 'experts' ? s.moe!.used / s.moe!.total : 1),
@@ -49,7 +50,7 @@ function simulate(m: Model, s: Shape, hw: Hardware, l: Load, prompts: number | '
         const own = c.kind === 'kv' ? engine : null,
           size = own?.size ?? (c.bits ?? 16 * c.numbers) / 8,
           complete = (tokens: number) => Math.floor(tokens / c.tokens),
-          writes = complete(i + 1) - complete(i),
+          writes = c.kind === 'state' ? 0 : complete(i + 1) - complete(i),
           // It skips the index while there is nothing to select.
           all = c.selects && complete(i + 1) <= c.selects ? writes : complete(Math.min(c.window, i + 1)),
           needs = Math.min(c.reads, all);
@@ -106,7 +107,10 @@ const sparse = (selected: number) => (p: Published) => {
 test('no schedule beats the limit for several users', async () => {
   const best: string[] = [],
     changes: Record<string, ReturnType<typeof sparse>> = { 'deepseek-v3.2': sparse(200), 'deepseek-v4-flash': sparse(20) },
-    names = ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b', 'glm-4.5-air', 'glm-4.7-flash', 'deepseek-v3.2', 'deepseek-v4-flash'];
+    names = [
+      ...['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b', 'glm-4.5-air', 'glm-4.7-flash'],
+      ...['deepseek-v3.2', 'deepseek-v4-flash', 'qwen3.6-35b-a3b'],
+    ];
   for (const name of names) {
     const m = await published(name, changes[name]),
       s = modelShape(m) as Shape;

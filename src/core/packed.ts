@@ -59,7 +59,7 @@ const SCALES = [
     ...['k_scale', 'v_scale'],
   ],
   /** Experts in one tensor have names without ".weight", so what belongs to them follows after an underscore. */
-  JOINED = ['blocks', 'scales', 'weight_scale', 'weight_scale_2', 'input_scale', '(?<!score_correction_)bias'];
+  JOINED = ['blocks', 'scales', 'weight_scale', 'weight_scale_2', 'input_scale', '(?<=_proj_)bias'];
 
 const PART = new RegExp(
   `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(${JOINED.join('|')}))?$`,

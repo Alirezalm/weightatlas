@@ -53,6 +53,9 @@ test('every layer looks back as far as the authors state', async () => {
     // The first two layers of DeepSeek V4 see only the last tokens. The others also see groups of earlier ones.
     ['deepseek-v4-flash', 2, 128, 41],
     ['deepseek-v4.1-flash', 2, 128, 38],
+    // A state depends on all earlier tokens.
+    ['qwen3-next-80b', 0, 0, 48],
+    ['qwen3.6-35b-a3b', 0, 0, 40],
   ] as [string, number, number, number][]) {
     const { windows } = await shapeOf(name),
       limited = windows.filter(Number.isFinite);
@@ -88,6 +91,11 @@ test('layer types that a config leaves out are the ones that Transformers writes
     index = (s: Shape) => s.caches.map(layer => (layer.some(c => c.kind === 'index') ? 'full' : 'shared'));
   assert.deepEqual(index(glm), types);
   assert.deepEqual(index(await shapeOf('glm-5.3', p => delete p.config.indexer_types)), types);
+  // In Qwen3.6, every fourth layer has full attention.
+  const qwen36 = await shapeOf('qwen3.6-35b-a3b', p => (types = p.config.text_config.layer_types)),
+    linear = (s: Shape) => s.caches.map(layer => (layer.some(c => c.kind === 'state') ? 'linear_attention' : 'full_attention'));
+  assert.deepEqual(linear(qwen36), types);
+  assert.deepEqual(linear(await shapeOf('qwen3.6-35b-a3b', p => delete p.config.text_config.layer_types)), types);
 });
 
 test('the cache holds what the matrices for it produce', async () => {
@@ -96,7 +104,7 @@ test('the cache holds what the matrices for it produce', async () => {
       s = await shapeOf(name),
       inLayers = (end: string) => {
         const wanted = new RegExp(`(^|\\.)layers\\.\\d+\\.${end}$`);
-        return m.tensors.filter(t => t.layer < s.layers && wanted.test(t.name) && !/^vision/.test(t.name));
+        return m.tensors.filter(t => t.layer < s.layers && wanted.test(t.name) && !/^(vision|mtp)/.test(t.name));
       },
       made = (module: string) => inLayers(`self_attn\\.${module}\\.(q?weight|weight_packed)`).reduce((n, t) => n + t.rows, 0),
       // DeepSeek V4 normalizes every entry before it keeps it, so the norm is as long as the entry.
@@ -177,7 +185,7 @@ test('DeepSeek V4 needs as much less than V3.2 as its authors state', async () =
     [v4, v32] = [await shapeOf('deepseek-v4-pro'), await shapeOf('deepseek-v3.2')],
     ops = (s: Shape) => {
       const w = work(s, { precision: 'stored', cache: 'stored', prompt: tokens - 2, output: 2, users: 1 });
-      return w.opsPerStep + w.indexOps.step;
+      return w.opsPerStep + w.otherOps.step;
     };
   assert.equal(Math.round((100 * ops(v4)) / ops(v32)), 27);
   // They do not state how many bits they count for V3.2. With 16 or 8 for both, the cache is a bit more than a tenth.
@@ -185,6 +193,34 @@ test('DeepSeek V4 needs as much less than V3.2 as its authors state', async () =
     const ratio = cacheBytes(v4, tokens, bits) / cacheBytes(v32, tokens, bits);
     assert.ok(ratio > 0.095 && ratio < 0.12, `${ratio}`);
   }
+});
+
+test('linear attention keeps a state that does not grow', async () => {
+  // From the code of vLLM: a state of 32 heads × 128 × 128 numbers, and the last 3 inputs of a convolution over 2 × 16 × 128 +
+  // 32 × 128 numbers. Keys and values of the other layers: 2 heads of size 256.
+  const state = 32 * 128 * 128,
+    last = 3 * (2 * 16 * 128 + 32 * 128),
+    pair = 2 * 2 * 256;
+  for (const [name, linear, full, bytes] of [
+    // The config of Qwen3.6 asks for a state with 32 bits. The one of Qwen3-Next does not, so vLLM uses the 16 of the model.
+    ['qwen3.6-35b-a3b', 30, 10, 4],
+    ['qwen3-next-80b', 36, 12, 2],
+  ] as [string, number, number, number][]) {
+    const s = await shapeOf(name),
+      expected = (tokens: number, state: number, pair: number) => linear * (state + last * 2) + full * tokens * pair;
+    for (const tokens of [3, 4096, 100_000]) {
+      assert.equal(cacheBytes(s, tokens, 'stored'), expected(tokens, state * bytes, pair * 2), name);
+      assert.equal(cacheBytes(s, tokens, 16), expected(tokens, state * 2, pair * 2), name);
+      // No engine keeps the state with fewer than 16 bits.
+      assert.equal(cacheBytes(s, tokens, 8), expected(tokens, state * 2, pair), name);
+    }
+  }
+  // A step reads the state and three inputs of the convolution, and writes its own input. It does not have to write the state.
+  const s = await shapeOf('qwen3.6-35b-a3b'),
+    w = work(s, { precision: 'stored', cache: 'stored', prompt: 1000, output: 2, users: 3 });
+  assert.equal(w.cachePerStep, 3 * (30 * (state * 4 + (last / 3) * 4 * 2) + 10 * 1001 * pair * 2));
+  // Multiplying the state with the key, changing it, and multiplying it with the query.
+  assert.deepEqual(w.otherOps, { step: 3 * 30 * 3 * 2 * state, prompt: 1000 * 30 * 3 * 2 * state });
 });
 
 test('lookup tables are not a part of what a token reads or what a GPU has to hold', async () => {
@@ -234,6 +270,9 @@ test('the active parameters of a mixture of experts are the ones the authors sta
     // "284B parameters (13B activated)" and "1.6T parameters (49B activated)"
     ['deepseek-v4-flash', 284, 13, true],
     ['deepseek-v4-pro', 1600, 49, true],
+    // "80B in total and 3B activated" and "35B in total and 3B activated"
+    ['qwen3-next-80b', 80, 3, true],
+    ['qwen3.6-35b-a3b', 35, 3, true],
   ] as [string, number, number, boolean][]) {
     const s = await shapeOf(name),
       all = (s.dense + s.head + s.experts + s.vocab * s.hidden) / 1e9,
@@ -360,7 +399,18 @@ test('a model that does not fit an architecture exactly has no estimate, and the
       delete p.tensors[from];
     };
   for (const [name, change, expected] of [
-    ['qwen3-next-80b', null, 'The architecture qwen3_next is not supported.'],
+    ['qwen3-next-80b', p => (p.config.model_type = 'qwen4_moe'), 'The architecture qwen4_moe is not supported.'],
+    [
+      'qwen3-next-80b',
+      p => (p.config.linear_num_value_heads = 16),
+      'model.layers.0.linear_attn.conv1d.weight has 32,768 weights, but config.json describes 24,576.',
+    ],
+    [
+      'qwen3.6-35b-a3b',
+      p => (p.config.text_config.mamba_ssm_dtype = 'int8'),
+      'config.json asks for a state of the type int8, which is not supported.',
+    ],
+    ['qwen3.6-35b-a3b', p => (p.config.text_config.layer_types[0] = 'mamba'), 'Layers of the type mamba are not supported.'],
     [
       'glm-4.7-flash',
       p => (p.config.kv_lora_rank = 256),

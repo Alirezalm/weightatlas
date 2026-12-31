@@ -1,4 +1,5 @@
 /** The right-hand panel: model summary, or everything known about the selected tensor. */
+import { linearLayers } from '../core/cost.ts';
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
 import { cells, type Scale, type Tensor } from '../core/model.ts';
@@ -202,7 +203,7 @@ function modelPanel(): Node[] {
 
 function cacheText(s: Shape): string {
   const bits = cacheBits(s, loadNow().cache);
-  return bits === null ? 'KV cache with the precision that the model was trained with' : `${bits}-bit KV cache`;
+  return bits === null ? 'KV cache with the precision of the published model' : `${bits}-bit KV cache`;
 }
 
 /** Weights plus key-value cache for a chosen precision and context length. Without a shape, only the weights are known. */
@@ -278,7 +279,7 @@ function memory(params: number, s: Shape | string): HTMLElement {
       `${
         typeof s === 'string'
           ? `No estimate of the KV cache. ${s}`
-          : `One sequence, ${cacheText(s)}.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}`
+          : `One sequence, ${cacheText(s)}.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}${linearLayers(s) ? ` ${linearLayers(s)} of ${s.layers} layers have linear attention. What they keep has the same size for any context length.` : ''}`
       } Excludes quantization scales, activations and runtime overhead.`,
     ),
     typeof s !== 'string' && s.spare.copy ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,

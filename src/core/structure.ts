@@ -44,7 +44,7 @@ export function flowRank(role: string): number {
       [
         [/q_norm|query_norm/, 12],
         [/kv?_norm|key_norm/, 14],
-        [/q_proj|query|qkv|c_attn|\bwq/, 11],
+        [/q_proj|query|qkv|in_proj|c_attn|\bwq/, 11],
         [/k_proj|key|\bwk/, 13],
         [/v_proj|value|\bwv/, 15],
         [/o_proj|out|c_proj|dense|\bwo/, 18],

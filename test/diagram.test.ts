@@ -293,6 +293,56 @@ test('layers of DeepSeek V4.1 say which layer has made or selected what they rea
   ]);
 });
 
+test('Qwen3-Next and Qwen3.5 have three layers with linear attention before each one with full attention', async () => {
+  // Stated in the config: 32 heads for values and 16 for keys, all of size 128, and full attention with 16 heads of size 256.
+  const linear = await diagram('qwen3-next-80b'),
+    full = await diagram('qwen3-next-80b', 3);
+  assert.deepEqual([linear.same.slice(0, 5), linear.same.length], [[0, 1, 2, 4, 5], 36]);
+  assert.deepEqual(full.same, [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47]);
+  assert.equal(linear.branches[0].title, 'Linear attention');
+  assert.deepEqual(linear.branches[0].facts, [
+    '32 heads, each with a state of 128 × 128 numbers',
+    'the state depends on all earlier tokens and does not grow',
+  ]);
+  assert.deepEqual(lines(linear.branches[0]), [
+    'input_layernorm 2048→2048',
+    'linear_attn.in_proj_ba 2048→64 | linear_attn.in_proj_qkvz 2048→12288',
+    'linear_attn.conv1d 8192→8192 | SiLU',
+    'SiLU',
+    'Queries and keys to length 1',
+    'Update the state, then multiply it with the queries',
+    'linear_attn.norm 128→128',
+    'Multiply',
+    'linear_attn.out_proj 4096→2048',
+  ]);
+  assert.deepEqual(lines(full.branches[0]), [
+    'input_layernorm 2048→2048',
+    'self_attn.q_proj 2048→8192 | self_attn.k_proj 2048→512 | self_attn.v_proj 2048→512',
+    'Sigmoid | self_attn.q_norm 256→256 | self_attn.k_norm 256→256',
+    'Rotary position embedding',
+    'Scaled dot-product attention',
+    'Multiply',
+    'self_attn.o_proj 4096→2048',
+  ]);
+  // The shared expert has a gate of its own.
+  assert.deepEqual(lines(linear.branches[1]), [
+    'post_attention_layernorm 2048→2048',
+    'mlp.experts.*.gate_proj 2048→512 | mlp.experts.*.up_proj 2048→512 | mlp.gate 2048→512 | mlp.shared_expert.gate_proj 2048→512 | mlp.shared_expert.up_proj 2048→512 | mlp.shared_expert_gate 2048→1',
+    'SiLU | SiLU | Sigmoid',
+    'Multiply | Multiply',
+    'mlp.experts.*.down_proj 512→2048 | mlp.shared_expert.down_proj 512→2048',
+    'Sum of the 10 selected experts, weighted by the router | Multiply',
+    'Add',
+  ]);
+  // Qwen3.5 has more matrices for the same steps, and also comes without experts.
+  const dense = await diagram('qwen3.5-4b');
+  assert.equal(
+    lines(dense.branches[0])[1],
+    'linear_attn.in_proj_a 2560→32 | linear_attn.in_proj_b 2560→32 | linear_attn.in_proj_qkv 2560→8192 | linear_attn.in_proj_z 2560→4096',
+  );
+  assert.equal(dense.branches[1].title, 'Feed-forward network');
+});
+
 test('every supported model has a diagram that contains all of its weights', async () => {
   for (const name of SUPPORTED) {
     const m = await published(name),
@@ -310,8 +360,8 @@ test('every supported model has a diagram that contains all of its weights', asy
         inFile = new Set(
           m.tensors
             .filter(t => t.layer === layer && t.params && !t.unused && !/bias$|sinks$|vis(ual|ion)|audio/.test(t.name))
-            // In DeepSeek V4, single numbers have more names.
-            .filter(t => !/^mtp|\.(attn_sink|ape|tid2eid|bias_vl|hc_\w+_(base|scale))$/.test(t.name))
+            // Single numbers have more names in DeepSeek V4 and in Qwen3-Next.
+            .filter(t => !/^mtp|\.(attn_sink|ape|tid2eid|bias_vl|A_log|hc_\w+_(base|scale))$/.test(t.name))
             .map(t => t.role),
         );
       assert.deepEqual([...drawn].sort(), [...inFile].sort(), `${name}, layer ${layer}`);
@@ -320,5 +370,6 @@ test('every supported model has a diagram that contains all of its weights', asy
 });
 
 test('without a supported architecture there is a reason instead of a diagram', async () => {
-  assert.equal(layerDiagram(await published('qwen3-next-80b'), 0), 'The architecture qwen3_next is not supported.');
+  const m = await published('qwen3-next-80b', p => (p.config.model_type = 'qwen4_moe'));
+  assert.equal(layerDiagram(m, 0), 'The architecture qwen4_moe is not supported.');
 });

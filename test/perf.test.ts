@@ -241,8 +241,11 @@ test('caches that share, select or compress entries equal the sum over every sin
     // Another layer has read the same entries in this step, and keeps them.
     again = kv(Infinity, { tokens: 4, reads: 50, numbers: 0 }),
     near = kv(30, { reads: 9 }),
-    layers = [[shared, index], [near], [again]],
-    s: Shape = { ...shape, layers: 3, caches: layers };
+    // A state that every token changes, with 7 numbers of 32 bits, and the last 3 inputs of a convolution.
+    state = kv(2, { kind: 'state', numbers: 7, bits: 7 * 32, reads: 1, ops: 11 }),
+    last = kv(4, { kind: 'state', numbers: 3, bits: 3 * 16, ops: 0 }),
+    layers = [[shared, index], [near], [again], [state, last]],
+    s: Shape = { ...shape, layers: 4, caches: layers };
   /** The entries that token number `i` reads, one by one. An entry is complete when all of its tokens are there. */
   const entries = (c: Cache, i: number) => {
     const all: number[] = [];
@@ -257,8 +260,8 @@ test('caches that share, select or compress entries equal the sum over every sin
     return total;
   };
   const equal = (a: number, b: number, what: string) => assert.ok(Math.abs(a - b) <= 1e-9 * b, `${what}: ${a} is not ${b}`),
-    bytes = (c: Cache) => (c.kind === 'index' ? 5 : c.numbers * 2),
-    ops = (kind: string) => (c: Cache) => (c.kind === kind ? c.ops : 0);
+    bytes = (c: Cache) => (c.bits ? c.bits / 8 : c.numbers * 2),
+    ops = (keysAndValues: boolean) => (c: Cache) => ((c.kind === 'kv') === keysAndValues ? c.ops : 0);
   for (const [prompt, output] of [
     [1, 1],
     [3, 2],
@@ -273,13 +276,17 @@ test('caches that share, select or compress entries equal the sum over every sin
       step = (f: (c: Cache) => number) => (3 * sum(prompt + 1, prompt + steps, f)) / steps,
       name = `${prompt} + ${output}`;
     equal(e.cachePerStep, step(bytes), `${name}, cache`);
-    equal(e.opsPerStep, 3 * 2 * 1100 + step(ops('kv')), `${name}, operations per step`);
-    equal(e.prefillOps, prompt * 2 * 1000 + 2 * 100 + sum(1, prompt, ops('kv')), `${name}, prompt operations`);
-    equal(e.indexOps.step, step(ops('index')), `${name}, index per step`);
-    equal(e.indexOps.prompt, sum(1, prompt, ops('index')), `${name}, index per prompt`);
+    equal(e.opsPerStep, 3 * 2 * 1100 + step(ops(true)), `${name}, operations per step`);
+    equal(e.prefillOps, prompt * 2 * 1000 + 2 * 100 + sum(1, prompt, ops(true)), `${name}, prompt operations`);
+    equal(e.otherOps.step, step(ops(false)), `${name}, index and state per step`);
+    equal(e.otherOps.prompt, sum(1, prompt, ops(false)), `${name}, index and state per prompt`);
     // Everything stays in memory, also what no token reads at the moment. After the last processed token, 29 are in the window.
     const end = prompt + output - 1;
-    assert.equal(e.cachePerUser, Math.floor(end / 4) * (10 + 5) + Math.min(end, 29) * 10, `${name}, memory for the cache`);
+    assert.equal(
+      e.cachePerUser,
+      Math.floor(end / 4) * (10 + 5) + Math.min(end, 29) * 10 + 28 + Math.min(end, 3) * 6,
+      `${name}, memory for the cache`,
+    );
   }
 });
 
@@ -322,6 +329,16 @@ test('compute measured with 16 bits is no limit for checkpoints that are compute
   for (const name of others) assert.equal(await limited(name), true, name);
   // The user asks what the weights would need with 16 bits.
   assert.equal(await limited('qwen3-0.6b-fp8', { precision: 16 }), true);
+  // Qwen3.6 has a state with 32 bits next to keys and values with 16. DeepSeek V4 was trained with fewer.
+  const only16 = async (name: string, more: Partial<Load>) => estimate(modelShape(await published(name)) as Shape, hw, load(more)).for16Bit;
+  assert.deepEqual(
+    [
+      await only16('qwen3.6-35b-a3b', {}),
+      await only16('qwen3.6-35b-a3b', { cache: 8 }),
+      await only16('deepseek-v4-flash', { precision: 16 }),
+    ],
+    [false, true, true],
+  );
   // Without this config nobody knows whether engines unpack int8 weights or calculate with them.
   const unclear = modelShape(await published('llama-3.2-1b-w8a8', p => delete p.config.quantization_config)) as Shape;
   assert.equal(estimate(unclear, hw, load({})).stepCompute, null);

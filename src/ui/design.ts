@@ -10,7 +10,7 @@ const n = (x: number) => x.toLocaleString('en-US');
 
 function step(s: Step): HTMLElement {
   // With one weight for each number, nothing changes the length of the vector.
-  const size = s.size && (s.tensor?.params === s.size[0] ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
+  const size = s.size && (s.size[0] === s.size[1] && s.tensor?.params === s.size[0] ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
     text = [
       h('b', {}, s.label),
       // Long names break after a dot or an underscore.

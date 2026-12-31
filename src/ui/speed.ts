@@ -1,4 +1,5 @@
 /** Best possible speed of a model on this machine, before an engine is installed. */
+import { linearLayers } from '../core/cost.ts';
 import type { ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { benchAdvice } from '../core/hardware.ts';
@@ -228,23 +229,23 @@ export class SpeedView {
             'tbody',
             {},
             row('Kept in memory', `for ${plural(l.users, 'request')}`, w.weights, w.cachePerUser * l.users, null),
-            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps + w.indexOps.prompt, least),
+            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps + w.otherOps.prompt, least),
             row(
               'Read for each decode step',
               l.users > 1 ? `one token for each of ${l.users} requests` : 'one token',
               w.bytesPerStep - w.cachePerStep,
               w.cachePerStep,
-              w.opsPerStep + w.indexOps.step,
+              w.opsPerStep + w.otherOps.step,
               least,
             ),
           ),
         ),
       ),
-      w.indexOps.step
+      w.otherOps.step
         ? h(
             'p',
             { class: 'muted' },
-            `An index compares every token with the short keys of earlier ones to select those that attention reads: ${count(Math.round(w.indexOps.step))} FLOP of each decode step. Engines use 8 bits or fewer for this, and the benchmark measures only 16, so the limits leave it out.`,
+            `${linearLayers(s) ? 'Linear attention updates its state with every token' : 'An index compares every token with the short keys of earlier ones to select those that attention reads'}: ${count(Math.round(w.otherOps.step))} FLOP of each decode step. Engines use ${linearLayers(s) ? '32 bits' : '8 bits or fewer'} for this, and the benchmark measures only 16, so the limits leave it out.`,
           )
         : null,
     );

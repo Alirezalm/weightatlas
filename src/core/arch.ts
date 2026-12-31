@@ -33,15 +33,16 @@ export type Role =
 /** What a layer keeps of earlier tokens, because the next ones need it again. */
 export interface Cache {
   /**
-   * Keys and values, or short keys that only select some of them. The precision of the KV cache is a setting for the first.
-   * Engines keep the others as the authors do, and also calculate with fewer than 16 bits there.
+   * Keys and values, short keys that only select some of them, or a state of fixed size that every token changes. The precision
+   * of the KV cache is a setting for the first. Engines keep an index as the authors do, and also calculate with fewer than 16
+   * bits there. A state has at least 16 bits for each number.
    */
-  kind: 'kv' | 'index';
+  kind: 'kv' | 'index' | 'state';
   /** The modules that calculate it. What it costs belongs to them. */
   from: string[];
   /** Numbers in one entry. It is 0 if a step has already read the same entries for another layer. */
   numbers: number;
-  /** Bits of one entry with its scales. For keys and values only if the model was trained with fewer than 16 for each number. */
+  /** Bits of one entry with its scales, as published. For keys and values only if the model was trained with fewer than 16 for each number. */
   bits?: number;
   /** Tokens that share an entry. */
   tokens: number;
@@ -51,7 +52,7 @@ export interface Cache {
   reads: number;
   /** For an index: how many entries it selects. As long as there are no more, an engine can take all of them without reading it. */
   selects?: number;
-  /** The fewest operations that an engine needs for each entry that a token reads. */
+  /** The fewest operations that an engine needs for each entry that a token reads. For a state, the ones that define it. */
   ops: number;
 }
 
@@ -92,17 +93,22 @@ interface Adapter {
   /** The layers with this window. A config can also list the type of each layer, unless `fixed` is set. */
   slides?: (layer: number, c: Config) => boolean;
   fixed?: boolean;
-  /** If the cache does not hold the keys and values of every token: the name of this attention, the size of a head, and the caches. */
+  /** The layers with linear attention, if the config does not list the type of each layer. */
+  linear?: (layer: number, c: Config) => boolean;
+  /**
+   * If the cache does not hold the keys and values of every token: the name of this attention, the size of a head, and the
+   * caches. Null stands for a layer that does hold them.
+   */
   attention?: string;
   headDim?: (c: Config) => number;
-  caches?: (layer: number, c: Config) => Cache[];
+  caches?: (layer: number, c: Config) => Cache[] | null;
   /** The number of weights in matrices of a layer that other architectures do not have. */
   sizes?: (layer: number, c: Config) => Record<string, number>;
   /** Number of experts. */
   experts?: (c: Config) => number;
   /** Layers for speculative decoding. If a file has them, they follow the last layer of the model, which does not need them. */
   drafts?: (c: Config) => number;
-  /** The modules of a layer. There are several sets if files can store the same weights under different names. */
+  /** The modules of a layer. There are several sets if files can store the same weights under different names. `layer_types` is always set. */
   layer: (layer: number, c: Config) => Modules[];
   /** Name of the list of layers, of the embedding, of the output layer, and what else is outside of the layers. */
   stack: string;
@@ -164,6 +170,7 @@ const LIKE_LLAMA = { stack: 'layers', embedding: 'embed_tokens', outside: { norm
   /** The field has another name in newer configs. Transformers assumes one layer if both are missing. */
   drafts = (c: Config): number => c.num_nextn_predict_layers ?? c.num_mtp_layers ?? 1,
   everyLayer = () => true,
+  denseQwen = (layer: number, c: Config): boolean => c.mlp_only_layers?.includes(layer) || (layer + 1) % c.decoder_sparse_step !== 0,
   /** A config can list the type of each layer, or state how many dense ones come first. */
   isDense = (layer: number, c: Config): boolean =>
     c.mlp_layer_types ? c.mlp_layer_types[layer] === 'dense' : layer < c.first_k_dense_replace;
@@ -311,6 +318,95 @@ const V4: Pick<Adapter, 'attention' | 'sizes' | 'experts' | 'stack' | 'embedding
   ...{ stack: 'layers', embedding: 'embed', output: 'head', draft: /^mtp\./ },
 };
 
+/**
+ * Most layers of Qwen3-Next and Qwen3.5 have linear attention. They do not keep the keys and values of earlier tokens, but a
+ * matrix for each head, and every token changes it. This state has the same size for any number of tokens. A convolution over the
+ * last tokens comes before it. The other layers have normal attention, whose queries come from the same matrix as a gate.
+ */
+export const LINEAR_DEFAULTS = {
+  ...{ linear_conv_kernel_dim: 4, linear_key_head_dim: 128, linear_value_head_dim: 128 },
+  ...{ linear_num_key_heads: 16, linear_num_value_heads: 32, full_attention_interval: 4 },
+  // Without this field, vLLM keeps the state with the type of the model. Transformers always uses 32 bits.
+  mamba_ssm_dtype: 'bfloat16',
+};
+const isLinear = (layer: number, c: Config): boolean => c.layer_types[layer] === 'linear_attention',
+  STATE_BITS: Record<string, number> = { float32: 32, float16: 16, bfloat16: 16 },
+  LINEAR: Modules = {
+    ...all('linear_attn.', ['conv1d', 'out_proj'], 'attention'),
+    ...all('linear_attn.', ['norm', 'A_log', 'dt_bias'], 'norm'),
+  },
+  /** Qwen3-Next has one matrix for the first four of these, and one for the last two. */
+  JOINT: Modules = { ...LINEAR, 'linear_attn.in_proj_qkvz': 'cache', 'linear_attn.in_proj_ba': 'attention' },
+  SPLIT: Modules = {
+    ...LINEAR,
+    'linear_attn.in_proj_qkv': 'cache',
+    ...all('linear_attn.', ['in_proj_z', 'in_proj_a', 'in_proj_b'], 'attention'),
+  };
+const hybridLayer = (linear: Modules, layer: number, c: Config, dense: boolean): Modules[] => {
+  const rest: Modules = { ...NORMS, ...(isLinear(layer, c) ? linear : { ...ATTENTION, ...QK_NORMS }) };
+  return dense
+    ? [{ ...rest, ...MLP }]
+    : experts(
+        { ...rest, ...all('mlp.shared_expert.', GATED, 'mlp'), 'mlp.shared_expert_gate': 'mlp' },
+        'mlp.gate',
+        ['mlp.experts.*.', GATED],
+        ['mlp.experts.', ['gate_up_proj', 'down_proj']],
+        ['mlp.switch_mlp.', GATED],
+      );
+};
+/** `from` is the matrix that makes the keys and values. */
+const hybridCaches =
+  (from: string) =>
+  (layer: number, c: Config): Cache[] | null => {
+    if (!isLinear(layer, c)) return null;
+    const state = c.linear_num_value_heads * c.linear_key_head_dim * c.linear_value_head_dim,
+      token = 2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim,
+      base = { kind: 'state' as const, from: [`linear_attn.${from}`], tokens: 1 };
+    return [
+      // A step has to read the state, but not to write it: engines can collect the changes of several tokens first. Each token
+      // multiplies the state with its key, adds its change, and multiplies the state with its query.
+      { ...base, numbers: state, bits: STATE_BITS[c.mamba_ssm_dtype] * state, window: 2, reads: 1, ops: 6 * state },
+      // The last inputs of the convolution. Its operations belong to the weights.
+      { ...base, numbers: token, bits: 16 * token, window: c.linear_conv_kernel_dim, reads: Infinity, ops: 0 },
+    ];
+  };
+const hybridSizes = (_: number, c: Config): Record<string, number> => {
+  const hidden = c.hidden_size,
+    heads = c.linear_num_value_heads,
+    values = heads * c.linear_value_head_dim,
+    token = 2 * c.linear_num_key_heads * c.linear_key_head_dim + values;
+  return {
+    'linear_attn.in_proj_qkvz': (token + values) * hidden,
+    'linear_attn.in_proj_qkv': token * hidden,
+    'linear_attn.in_proj_z': values * hidden,
+    'linear_attn.in_proj_ba': 2 * heads * hidden,
+    'linear_attn.in_proj_a': heads * hidden,
+    'linear_attn.in_proj_b': heads * hidden,
+    'linear_attn.conv1d': token * c.linear_conv_kernel_dim,
+    'linear_attn.out_proj': values * hidden,
+    'self_attn.q_proj': 2 * c.num_attention_heads * c.head_dim * hidden,
+  };
+};
+const HYBRID: Pick<Adapter, 'linear' | 'sizes' | 'draft' | keyof typeof LIKE_LLAMA> = {
+    ...LIKE_LLAMA,
+    linear: (layer, c) => (layer + 1) % c.full_attention_interval !== 0,
+    ...{ sizes: hybridSizes, draft: /^mtp\./ },
+  },
+  QWEN35: Adapter = {
+    ...HYBRID,
+    defaults: defaults(4096, 32, 16, 4, 256, 32_768, LINEAR_DEFAULTS),
+    language: config => config.text_config ?? config,
+    caches: hybridCaches('in_proj_qkv'),
+    layer: (layer, c) => hybridLayer(SPLIT, layer, c, true),
+    idle: /^((model\.)?visual|vision_tower)\./,
+  },
+  QWEN35_MOE: Adapter = {
+    ...QWEN35,
+    defaults: defaults(2048, 40, 16, 2, 256, 32_768, { ...LINEAR_DEFAULTS, num_experts: 256, num_experts_per_tok: 8 }),
+    experts: c => c.num_experts,
+    layer: (layer, c) => hybridLayer(SPLIT, layer, c, false),
+  };
+
 const GEMMA3: Adapter = {
     ...LIKE_LLAMA,
     defaults: defaults(2304, 26, 8, 4, 256, 131_072, { sliding_window: 4096, sliding_window_pattern: 6, tie_word_embeddings: true }),
@@ -437,10 +533,24 @@ const ADAPTERS: Record<string, Adapter> = {
     fixed: true,
     experts: c => c.num_experts,
     layer: (layer, c) =>
-      c.mlp_only_layers?.includes(layer) || (layer + 1) % c.decoder_sparse_step !== 0
+      denseQwen(layer, c)
         ? [QWEN3]
         : experts({ ...NORMS, ...ATTENTION, ...QK_NORMS }, 'mlp.gate', ['mlp.experts.*.', GATED], ['mlp.switch_mlp.', GATED]),
   },
+  qwen3_next: {
+    ...HYBRID,
+    defaults: defaults(2048, 48, 16, 2, 256, 32_768, {
+      ...LINEAR_DEFAULTS,
+      ...{ num_experts: 512, num_experts_per_tok: 10, decoder_sparse_step: 1, mlp_only_layers: null },
+    }),
+    caches: hybridCaches('in_proj_qkvz'),
+    experts: c => c.num_experts,
+    layer: (layer, c) => hybridLayer(JOINT, layer, c, denseQwen(layer, c)),
+  },
+  qwen3_5: QWEN35,
+  qwen3_5_text: QWEN35,
+  qwen3_5_moe: QWEN35_MOE,
+  qwen3_5_moe_text: QWEN35_MOE,
   gemma2: {
     ...LIKE_LLAMA,
     defaults: defaults(2304, 26, 8, 4, 256, 8192, { sliding_window: 4096, tie_word_embeddings: true }),
@@ -587,18 +697,22 @@ const ADAPTERS: Record<string, Adapter> = {
 const ROOT = /^(model\.language_model|language_model\.model|language_model|model|transformer)\./;
 const n = (x: number) => x.toLocaleString('en-US');
 
-function layerWindows(a: Adapter, c: Config): number[] | string {
+/** The attention of each layer, with the names that configs use. */
+function layerTypes(a: Adapter, c: Config): string[] | string {
   const layers: number = c.num_hidden_layers,
     size = a.window?.(c) ?? null,
+    known = ['full_attention', ...(a.window ? ['sliding_attention'] : []), ...(a.linear ? ['linear_attention'] : [])],
     types: string[] =
-      (a.window && !a.fixed && c.layer_types) ||
-      Array.from({ length: layers }, (_, i) => (size !== null && a.slides?.(i, c) ? 'sliding_attention' : 'full_attention'));
+      ((a.window || a.linear) && !a.fixed && c.layer_types) ||
+      Array.from({ length: layers }, (_, i) =>
+        a.linear?.(i, c) ? 'linear_attention' : size !== null && a.slides?.(i, c) ? 'sliding_attention' : 'full_attention',
+      );
   if (types.length !== layers) return `config.json lists the types of ${types.length} layers, but describes ${layers}.`;
   for (const t of types) {
-    if (t !== 'sliding_attention' && t !== 'full_attention') return `Layers of the type ${t} are not supported.`;
+    if (!known.includes(t)) return `Layers of the type ${t} are not supported.`;
     if (t === 'sliding_attention' && !size) return 'config.json lists layers with a sliding window, but does not state its size.';
   }
-  return types.map(t => (t === 'sliding_attention' ? size! : Infinity));
+  return types;
 }
 
 /** Everything that estimates need to know about a model, or a sentence with the reason why there can be none. */
@@ -652,8 +766,11 @@ function fit(m: Model): Architecture | string {
     }
   }
   if (inside.length !== layers) return `config.json describes ${layers} layers, but the files have ${inside.length}.`;
-  const windows = layerWindows(a, c);
-  if (typeof windows === 'string') return windows;
+  const types = layerTypes(a, c);
+  if (typeof types === 'string') return types;
+  c.layer_types = types;
+  if (a.linear && !Object.hasOwn(STATE_BITS, c.mamba_ssm_dtype))
+    return `config.json asks for a state of the type ${c.mamba_ssm_dtype}, which is not supported.`;
 
   const embedding = outside.get(a.embedding)?.find(x => x.t.params)?.t.params ?? 0,
     vocab: number = c.vocab_size ?? Math.floor(embedding / hidden),
@@ -697,7 +814,8 @@ function fit(m: Model): Architecture | string {
         {
           kind: 'kv',
           from: [...found.keys()].filter(k => design.d[k] === 'cache'),
-          ...{ numbers: 2 * kvHeads * headDim, tokens: 1, window: windows[layer], reads: Infinity, ops: 4 * heads * headDim },
+          ...{ numbers: 2 * kvHeads * headDim, tokens: 1, reads: Infinity, ops: 4 * heads * headDim },
+          window: types[layer] === 'sliding_attention' ? a.window!(c)! : Infinity,
         },
       ];
     return null;
@@ -708,11 +826,13 @@ function fit(m: Model): Architecture | string {
   let reason = assign(outside, tied ? [shared, { ...shared, [output]: 'unused' }] : [untied]);
   for (let i = 0; i < layers && !reason; i++) reason = assign(inside[i] ?? new Map(), a.layer(i, c), ` for layer ${i}`, i);
   if (reason) return reason;
+  const usual = kvHeads === 1 && heads > 1 ? 'Multi-query' : kvHeads < heads ? 'Grouped-query' : 'Multi-head';
   return {
     ...{ layers, hidden, heads, headDim, vocab, moe, tied, roles, caches },
-    attention: a.attention ?? (kvHeads === 1 && heads > 1 ? 'Multi-query' : kvHeads < heads ? 'Grouped-query' : 'Multi-head'),
-    kvHeads: a.caches ? null : kvHeads,
+    attention: a.attention ?? (types.includes('linear_attention') ? `Linear and ${usual.toLowerCase()}` : usual),
+    kvHeads: a.caches && !a.linear ? null : kvHeads,
     maxContext: c.max_position_embeddings,
-    windows: caches.map(layer => Math.max(...layer.map(x => x.window))),
+    // A state depends on all earlier tokens.
+    windows: caches.map(layer => Math.max(...layer.map(x => (x.kind === 'state' ? Infinity : x.window)))),
   };
 }

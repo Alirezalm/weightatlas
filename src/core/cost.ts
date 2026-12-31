@@ -103,6 +103,8 @@ function firstUsers(test: (users: number) => boolean): number | null {
 }
 
 const share = (x: number) => (x < 0.01 ? 'under 1%' : `${Math.round(x * 100)}%`);
+/** Layers with linear attention. Their cache does not grow with the tokens. */
+export const linearLayers = (s: Shape): number => s.caches.filter(layer => layer.some(c => c.kind === 'state')).length;
 
 /** At most three sentences on what decides the speed under this load. */
 export function insights(s: Shape, hw: Setup, l: Load): string[] {
@@ -119,10 +121,12 @@ export function insights(s: Shape, hw: Setup, l: Load): string[] {
     );
   if (e.limit === 'compute')
     out.push(`Decode${how} is compute-bound here: memory traffic takes ${share(e.stepMemory / e.stepCompute!)} of the compute time.`);
-  const cross = firstUsers(users => at(users).cachePerStep > at(users).bytesPerStep / 2);
+  const cross = firstUsers(users => at(users).cachePerStep > at(users).bytesPerStep / 2),
+    // A state has the same size for any context.
+    remedy = linearLayers(s) ? '' : `; ${s.kvHeads === null ? 'a shorter context' : 'shorter context or fewer KV heads'} can remove more`;
   if (kv > e.bytesPerStep / 2)
     out.push(
-      `KV cache is ${share(kv / e.bytesPerStep)} of memory traffic, more than all weights. Weight quantization can remove at most ${share(1 - kv / e.bytesPerStep)}; ${s.kvHeads === null ? 'a shorter context' : 'shorter context or fewer KV heads'} can remove more.`,
+      `KV cache is ${share(kv / e.bytesPerStep)} of memory traffic, more than all weights. Weight quantization can remove at most ${share(1 - kv / e.bytesPerStep)}${remedy}.`,
     );
   else if (cross && cross <= e.maxUsers)
     out.push(
@@ -162,14 +166,18 @@ export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup |
       /** Tokens that a layer keeps, on average. */
       perLayer = (s: Shape) => sum(s, c => kept(c, end)) / s.layers,
       windows = few.windows.filter(w => w < tokens),
-      heads = few.kvHeads !== null && many.kvHeads !== null ? [few.kvHeads, many.kvHeads] : null;
+      linear = linearLayers(few),
+      heads = few.kvHeads !== null && many.kvHeads !== null && !linear && !linearLayers(many) ? [few.kvHeads, many.kvHeads] : null;
     if (heads) {
       if (heads[0] < heads[1]) why.push(`${plural(heads[0], 'KV head')} instead of ${heads[1]}`);
       if (few.headDim < many.headDim) why.push(`head dim ${few.headDim} instead of ${many.headDim}`);
     } else {
       const [x, y] = [few, many].map(s => numbers(s) / end / s.layers).map(x => (x < 100 ? round(x) : Math.round(x)));
-      if (x < y) why.push(`${x.toLocaleString('en-US')} numbers per token and layer instead of ${y.toLocaleString('en-US')}`);
+      // A state does not belong to single tokens.
+      const average = linear || linearLayers(many) ? ' on average' : '';
+      if (x < y) why.push(`${x.toLocaleString('en-US')} numbers per token and layer${average} instead of ${y.toLocaleString('en-US')}`);
     }
+    if (linear && !linearLayers(many)) why.push(`linear attention in ${plural(linear, 'layer')}`);
     if (few.layers < many.layers) why.push(`${few.layers} layers instead of ${many.layers}`);
     if (fewBits < manyBits) why.push(`${fewBits} bits instead of ${manyBits}`);
     if (heads && perLayer(few) < perLayer(many))
@@ -233,7 +241,7 @@ export function costFacts(hw: Setup | null, l: Load): Fact[] {
       label: 'FLOPs per decode step',
       get: s => {
         const w = work(s, l);
-        return w.opsPerStep + w.indexOps.step;
+        return w.opsPerStep + w.otherOps.step;
       },
       format: v => `${count(Math.round(v))} FLOP`,
       note: `concurrency ${l.users}`,

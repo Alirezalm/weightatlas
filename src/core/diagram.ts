@@ -3,7 +3,7 @@
  * Face Transformers 5.27.1, and for DeepSeek V4 and V4.1 the code of the authors. If a layer has any other parts, there is no
  * diagram.
  */
-import { architecture, type Architecture, type Role } from './arch.ts';
+import { architecture, LINEAR_DEFAULTS, type Architecture, type Role } from './arch.ts';
 import type { Model, Tensor } from './model.ts';
 import { splitName } from './packed.ts';
 
@@ -49,6 +49,10 @@ const n = (x: number) => x.toLocaleString('en-US'),
     gelu: 'GELU',
     gelu_new: 'GELU (tanh)',
     gelu_pytorch_tanh: 'GELU (tanh)',
+  },
+  activationOf = (config: Record<string, any>): string => {
+    const stated: string | undefined = config.hidden_activation ?? config.hidden_act ?? config.activation_function;
+    return stated ? (ACTIVATIONS[stated] ?? stated) : 'Activation function';
   },
   ROTARY = 'Rotary position embedding',
   ATTENTION = 'Scaled dot-product attention';
@@ -129,6 +133,76 @@ function headAttention({ a, config, layer, normName, has, use }: Kit): Rows | nu
       headsOf(a),
       ...(kvHeads < a.heads ? [`${n(kvHeads)} ${kvHeads === 1 ? 'head' : 'heads'} for keys and values`] : []),
       Number.isFinite(window) ? `sees the last ${n(window)} tokens` : 'sees all earlier tokens',
+    ],
+  };
+}
+
+/** The full attention of Qwen3-Next and Qwen3.5: one matrix makes the queries and a gate for the result. */
+function gatedAttention({ a, normName, has, use }: Kit): Rows | null {
+  const p = 'self_attn.',
+    kvHeads = a.kvHeads;
+  if (!has(...['q_proj', 'k_proj', 'v_proj', 'o_proj', 'q_norm', 'k_norm'].map(x => p + x)) || kvHeads === null) return null;
+  return {
+    lanes: 4,
+    rows: [
+      [
+        use(`${p}q_proj`, 'Gate and queries', 'out', [0, 2]),
+        use(`${p}k_proj`, 'Keys', 'out', [2, 3]),
+        use(`${p}v_proj`, 'Values', 'out', [3, 4]),
+      ],
+      [plain('Sigmoid', [0, 1]), use(`${p}q_norm`, normName, 'norm', [1, 2]), use(`${p}k_norm`, normName, 'norm', [2, 3])],
+      [plain(ROTARY, [1, 3])],
+      [plain(ATTENTION, [1, 4])],
+      [plain('Multiply', [0, 4])],
+      [use(`${p}o_proj`, 'Output', 'in', [0, 4])],
+    ],
+    after: [],
+    facts: [headsOf(a), `${n(kvHeads)} heads for keys and values`, 'sees all earlier tokens'],
+  };
+}
+
+/** Linear attention of Qwen3-Next and Qwen3.5: every token changes a matrix for each head, and reads its result from it. */
+function linearAttention({ config, normName, has, use }: Kit): Rows | null {
+  const p = 'linear_attn.',
+    // Qwen3-Next has one matrix where Qwen3.5 has two.
+    joint = has(`${p}in_proj_qkvz`, `${p}in_proj_ba`);
+  if (!joint && !has(...['in_proj_qkv', 'in_proj_z', 'in_proj_a', 'in_proj_b'].map(x => p + x))) return null;
+  if (!has(...['conv1d', 'norm', 'out_proj'].map(x => p + x))) return null;
+  const rates = joint ? 1 : 2,
+    all: Lanes = [0, rates + 4],
+    inputs: Lanes = [rates, rates + 3],
+    gate: Lanes = [rates + 3, rates + 4],
+    c = { ...LINEAR_DEFAULTS, ...config },
+    tokens: number = c.linear_conv_kernel_dim,
+    convolution = use(`${p}conv1d`, `Convolution over ${n(tokens)} tokens`, 'out', inputs, tokens),
+    numbers = convolution.size![1];
+  return {
+    lanes: all[1],
+    rows: [
+      joint
+        ? [
+            use(`${p}in_proj_ba`, 'Decay and learning rate', 'out', [0, 1]),
+            use(`${p}in_proj_qkvz`, 'Queries, keys, values and gate', 'out', [1, 5]),
+          ]
+        : [
+            use(`${p}in_proj_a`, 'Decay', 'out', [0, 1]),
+            use(`${p}in_proj_b`, 'Learning rate', 'out', [1, 2]),
+            use(`${p}in_proj_qkv`, 'Queries, keys and values', 'out', inputs),
+            use(`${p}in_proj_z`, 'Gate', 'out', gate),
+          ],
+      // Each number has its own weights for the last tokens.
+      [{ ...convolution, size: [numbers, numbers] }, plain('SiLU', gate)],
+      [plain(activationOf(config), inputs)],
+      [plain('Queries and keys to length 1', [rates, rates + 2])],
+      [plain('Update the state, then multiply it with the queries', [0, rates + 3])],
+      [use(`${p}norm`, normName, 'norm', [0, rates + 3])],
+      [plain('Multiply', all)],
+      [use(`${p}out_proj`, 'Output', 'in', all)],
+    ],
+    after: [],
+    facts: [
+      `${n(c.linear_num_value_heads)} heads, each with a state of ${n(c.linear_key_head_dim)} × ${n(c.linear_value_head_dim)} numbers`,
+      'the state depends on all earlier tokens and does not grow',
     ],
   };
 }
@@ -312,16 +386,17 @@ function engram({ config, left, use }: Kit): Branch {
 
 /** The feed-forward part, dense or with experts. */
 function feedForward({ a, config, normName, left, has, use }: Kit, fixedExperts: boolean): Rows & { title: string } {
-  const stated: string | undefined = config.hidden_activation ?? config.hidden_act ?? config.activation_function,
-    activation = stated ? (ACTIVATIONS[stated] ?? stated) : 'Activation function',
+  const activation = activationOf(config),
     limit: number = config.swiglu_limit ?? 0,
     router = ['block_sparse_moe.gate', 'mlp.gate', 'mlp.router', 'ffn.gate'].find(x => has(x)),
-    isShared = (x: string) => x.includes('.shared_experts.'),
+    isShared = (x: string) => /\.shared_experts?\./.test(x),
+    // In Qwen3-Next, a gate decides how much the shared expert counts.
+    sharedGate = has('mlp.shared_expert_gate'),
     downs = [...left.keys()].filter(x => /(^|\.)(down_proj|w2)$/.test(x)),
     down = downs.find(x => !isShared(x)),
     shared = downs.find(isShared),
     // The router runs next to the experts, so it has a lane of its own.
-    lanes = shared ? 5 : router ? 3 : 2,
+    lanes = shared ? (sharedGate ? 6 : 5) : router ? 3 : 2,
     rows: Step[][] = [];
   /** Matrices with a gate, in two lanes. Muse Spark has shorter vectors between its experts and the rest of the layer. */
   const gatedRows = (down: string, lane: number, known: number, each: number): Step[][] => {
@@ -358,10 +433,18 @@ function feedForward({ a, config, normName, left, has, use }: Kit, fixedExperts:
       );
     if (router) rows[0].push(use(router, 'Router', 'out', [2, 3]));
     if (shared) for (const [i, row] of gatedRows(shared, 3, a.hidden, 1).entries()) rows[i].push(...row);
+    if (sharedGate) {
+      rows[0].push(use('mlp.shared_expert_gate', 'Gate', 'out', [5, 6]));
+      rows[1].push(plain('Sigmoid', [5, 6]));
+    }
     if (has('mlp.experts.post_expert_norm')) rows.push([use('mlp.experts.post_expert_norm', normName, 'norm', [0, 2])]);
-    if (router) rows.push([plain(`Sum of the ${n(a.moe!.used)} selected experts, weighted by the router`, [0, 3])]);
+    if (router)
+      rows.push([
+        plain(`Sum of the ${n(a.moe!.used)} selected experts, weighted by the router`, [0, 3]),
+        ...(sharedGate ? [plain('Multiply', [3, 6])] : []),
+      ]);
     if (short) rows.push([use('mlp.post_expert_proj', 'Output of the experts', 'in', [0, 3])]);
-    if (shared) rows.push([plain('Add', [0, 5])]);
+    if (shared) rows.push([plain('Add', [0, lanes])]);
   }
   return {
     title: router ? 'Mixture of experts' : 'Feed-forward network',
@@ -377,8 +460,9 @@ function feedForward({ a, config, normName, left, has, use }: Kit, fixedExperts:
   };
 }
 
-/** Numbers that belong to a step: added to the keys of a head, to the score of an expert, or to the weight of a position. */
+/** Numbers that belong to a step: added to the keys of a head, to the score of an expert, to the weight of a position, or to a decay. */
 const BESIDE = [
+  ...['linear_attn.A_log', 'linear_attn.dt_bias'],
   ...['self_attn.sinks', 'attn.attn_sink', 'attn.compressor.ape', 'attn.indexer.compressor.ape'],
   ...['mlp.gate.e_score_correction_bias', 'block_sparse_moe.e_score_correction_bias', 'ffn.gate.bias_vl'],
   ...['hc_attn_base', 'hc_attn_scale', 'hc_ffn_base', 'hc_ffn_scale'],
@@ -428,7 +512,20 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
         [`add_${short}_beta`, 'Factor for the result'],
       ].flatMap(([name, label]) => (has(name) ? [use(name, label, 'norm', [0, 1])] : [])),
     weightless = !places[1] && (has('self_attn.qkvg_proj') || has('self_attn.gate_proj')),
-    attention = (has('attn.wq_a') ? compressedAttention : has('self_attn.kv_a_proj_with_mqa') ? latentAttention : headAttention)(kit);
+    linear = has('linear_attn.out_proj'),
+    // Only the full layers of hybrid models have twice as many numbers in this matrix.
+    queries = left.get('self_attn.q_proj')?.t.params === 2 * a.heads * a.headDim * a.hidden,
+    attention = (
+      linear
+        ? linearAttention
+        : has('attn.wq_a')
+          ? compressedAttention
+          : has('self_attn.kv_a_proj_with_mqa')
+            ? latentAttention
+            : queries
+              ? gatedAttention
+              : headAttention
+    )(kit);
   if (!attention) return order;
   const forward = feedForward(
       kit,
@@ -437,7 +534,7 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
     branches: Branch[] = [
       ...(has('engram.embed', 'engram.wkv', 'engram.k_weight', 'engram.q_weight') ? [engram(kit)] : []),
       {
-        title: 'Self-attention',
+        title: linear ? 'Linear attention' : 'Self-attention',
         ...attention,
         before: [...mix('hc_attn_fn'), ...norm(places[0])],
         after: [...(weightless ? [plain(normName, [0, 1])] : norm(places[1])), ...factors('attention', 'attn')],

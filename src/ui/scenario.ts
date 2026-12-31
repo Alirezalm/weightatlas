@@ -112,7 +112,7 @@ export function cachePrecision(s: Shape): HTMLElement {
   return seg(
     'KV cache precision',
     String(cacheBits(s, loadNow().cache) ?? 'stored'),
-    s.kvBits === null ? [['stored', 'As trained'], ...bits] : bits,
+    s.kvBits === null ? [['stored', 'As published'], ...bits] : bits,
     v => put({ cache: v === 'stored' || Number(v) === s.kvBits ? 'stored' : v }),
   );
 }
