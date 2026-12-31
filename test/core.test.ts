@@ -143,7 +143,7 @@ test('eigenvalues and spectrum', async () => {
   const n = 30, g = new Float64Array(n * n);
   for (let i = 0; i < n; i++) { g[i * n + i] = 2; if (i) g[i * n + i - 1] = g[(i - 1) * n + i] = -1; }
   const e = symmetricEigenvalues(g.slice(), n).sort();
-  e.forEach((x, k) => near(x, 2 - 2 * Math.cos((k + 1) * Math.PI / (n + 1)), 1e-9));
+  e.forEach((x, k) => { near(x, 2 - 2 * Math.cos((k + 1) * Math.PI / (n + 1)), 1e-9); });
   // Dense case: trace and squared Frobenius norm must be preserved.
   const a = new Float64Array(n * n);
   for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) a[i * n + j] = a[j * n + i] = Math.sin(i * 3 + j * 5 + i * j);

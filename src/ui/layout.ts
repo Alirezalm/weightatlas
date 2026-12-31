@@ -32,7 +32,7 @@ export function buildTree(tensors: Tensor[], sizeOf: (t: Tensor) => number, path
     const children = [...r.kids].map(([k, c]) => make(k, c));
     const size = r.tensor ? sizeOf(r.tensor) : children.reduce((s, c) => s + c.size, 0);
     if (children.length && children.every(c => /^\d+/.test(c.label))) {
-      children.sort((a, b) => parseInt(a.label) - parseInt(b.label));
+      children.sort((a, b) => parseInt(a.label, 10) - parseInt(b.label, 10));
       for (const c of children) c.label = `${label.split('.').at(-1)}.${c.label}`;
     } else children.sort((a, b) => b.size - a.size);
     return { label, size, children, tensor: r.tensor, x: 0, y: 0, w: 0, h: 0 };

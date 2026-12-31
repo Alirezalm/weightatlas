@@ -83,10 +83,10 @@ export function demoTensors(tuned: boolean): { name: string; shape: number[]; da
 }
 
 export function demoModels(): ModelEntry[] {
-  return groupModels(([['demo-base', false], ['demo-finetuned', true]] as const).map(([dir, tuned]) => {
+  return groupModels(([['demo-base', false], ['demo-finetuned', true]] as const).flatMap(([dir, tuned]) => {
     const data = encodeSafetensors(demoTensors(tuned), { note: 'Synthetic demo data. Not a trained model.' });
     const file = new Blob([data as BlobPart]);
     const config = new Blob([JSON.stringify({ model_type: 'demo', num_hidden_layers: LAYERS, hidden_size: D, intermediate_size: FF, num_attention_heads: 8, num_key_value_heads: 8, vocab_size: VOCAB, max_position_embeddings: 4096, tie_word_embeddings: false })]);
     return ([['model.safetensors', file], ['config.json', config]] as const).map(([name, f]) => ({ path: `${dir}/${name}`, desc: { kind: 'file', name, size: f.size, mtime: 1, file: f } as const }));
-  }).flat());
+  }));
 }

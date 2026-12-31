@@ -74,7 +74,7 @@ export function clip(ctx: CanvasRenderingContext2D, text: string, max: number, k
     return w;
   };
   if (measure(text) <= max) return text;
-  const cut = (n: number) => (keep === 'end' ? '…' + text.slice(-n) : text.slice(0, n) + '…');
+  const cut = (n: number) => (keep === 'end' ? `…${text.slice(-n)}` : `${text.slice(0, n)}…`);
   let lo = 0, hi = text.length;
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (measure(cut(m)) <= max) lo = m; else hi = m - 1; }
   return lo > 2 ? cut(lo) : '';

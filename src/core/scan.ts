@@ -152,7 +152,10 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
       let rowSum = 0, rMax = 0, rowBad = 0;
       for (let c = 0; c < cols; c++, i++) {
         const x = v[i];
-        if (x - x !== 0) { if (x !== x) nan++; else inf++; rowBad++; continue; }
+        if (x - x !== 0) {
+          if (Number.isNaN(x)) nan++; else inf++;
+          rowBad++; continue;
+        }
         let e: number;
         if (bitsView) e = (bitsView[i] >>> 23) & 255;
         else { f32[0] = x; e = (u32[0] >>> 23) & 255; }

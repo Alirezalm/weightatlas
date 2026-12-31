@@ -107,6 +107,7 @@ export function nvidiaLive(csv: string, fields = NV_LIVE): GpuLive[] {
 }
 /** The matrix printed by `nvidia-smi topo -m`. */
 export function parseTopology(text: string): Machine['topology'] {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: nvidia-smi prints ANSI escape codes
   const lines = text.replace(/\x1b\[[0-9;]*m/g, '').split('\n'), at = lines.findIndex(l => /\bGPU0\b/.test(l));
   if (at < 0) return null;
   const labels = lines[at].trim().split(/\s+/).filter(x => /^(GPU|NIC|mlx)/.test(x)), cells: string[][] = [];

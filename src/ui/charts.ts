@@ -52,7 +52,7 @@ export function standing(m: Metric, all: number[], mine: number): HTMLElement | 
     svg('svg', { viewBox: `0 0 ${W} 16`, 'aria-hidden': 'true' }, svg('path', { d: v.map(x => `M${X(x).toFixed(1)} 4V12`).join(''), class: 'ticks' }), svg('path', { d: `M${X(mine).toFixed(1)} 0V16`, class: 'me' })));
 }
 
-const pow2 = (e: number) => '2' + String(e).replace(/./g, c => (c === '-' ? '⁻' : '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(c)]));
+const pow2 = (e: number) => `2${String(e).replace(/./g, c => (c === '-' ? '⁻' : '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(c)]))}`;
 
 /** What fraction of non-zero values a format cannot hold: too small (rounds to zero) or too large. */
 const FORMATS: [name: string, minExp: number, maxExp: number][] = [['F16', -25, 15], ['FP8 E4M3', -11, 8], ['FP8 E5M2', -18, 15]];
