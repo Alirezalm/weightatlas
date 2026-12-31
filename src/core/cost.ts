@@ -1,7 +1,7 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
 import { bytes, count, plural } from './format.ts';
 import type { Model, Tensor } from './model.ts';
-import { cacheBytes, estimate, roleOf, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
+import { attendedPerStep, cacheBytes, estimate, roleOf, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
 import { componentOf } from './structure.ts';
 
 export type Part = 'attention' | 'mlp' | 'experts' | 'head' | 'other';
@@ -41,7 +41,6 @@ function cacheOwners(m: Model): Map<number, Tensor[]> {
 export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
   const out = new Map<string, Cost>(),
     owners = cacheOwners(m),
-    mid = l.prompt + l.output / 2,
     hasHead = m.tensors.some(t => roleOf(t, !!s.moe) === 'head');
   for (const t of m.tensors) {
     let r = roleOf(t, !!s.moe);
@@ -66,10 +65,11 @@ export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
     const own = owners.get(t.layer),
       w = s.windows[t.layer];
     if (own?.includes(t) && w) {
-      cost.readCache = (l.users * Math.min(w, mid) * s.kvPerLayerToken) / own.length;
+      const attended = (l.users * attendedPerStep(w, l)) / own.length;
+      cost.readCache = attended * s.kvPerLayerToken;
       cost.read += cost.readCache;
       cost.cache = (l.users * Math.min(w, l.prompt + l.output) * s.kvPerLayerToken) / own.length;
-      cost.ops += (l.users * 4 * Math.min(w, mid) * s.heads * s.headDim) / own.length;
+      cost.ops += attended * 4 * s.heads * s.headDim;
     }
     out.set(t.name, cost);
   }
@@ -103,14 +103,13 @@ function firstUsers(test: (users: number) => boolean): number | null {
   return hi;
 }
 
-const cacheRead = (s: Shape, l: Load) => l.users * cacheBytes(s, l.prompt + l.output / 2);
 const share = (x: number) => (x < 0.01 ? 'under 1%' : `${Math.round(x * 100)}%`);
 
 /** At most three sentences on what decides the speed under this load. */
 export function insights(s: Shape, hw: Setup, l: Load): string[] {
   const e = estimate(s, hw, l),
     out: string[] = [],
-    kv = cacheRead(s, l),
+    kv = e.cachePerStep,
     at = (users: number) => estimate(s, hw, { ...l, users });
   if (s.moe)
     out.push(
@@ -118,10 +117,7 @@ export function insights(s: Shape, hw: Setup, l: Load): string[] {
     );
   if (e.limit === 'compute')
     out.push(`Decode is compute-bound here: memory traffic takes ${share(e.stepMemory / e.stepCompute!)} of the compute time.`);
-  const cross = firstUsers(users => {
-    const k = cacheRead(s, { ...l, users });
-    return k > at(users).bytesPerStep - k;
-  });
+  const cross = firstUsers(users => at(users).cachePerStep > at(users).bytesPerStep / 2);
   if (kv > e.bytesPerStep / 2)
     out.push(
       `KV cache is ${share(kv / e.bytesPerStep)} of memory traffic, more than all weights. Weight quantization can remove at most ${share(1 - kv / e.bytesPerStep)}; shorter context or fewer KV heads can remove more.`,

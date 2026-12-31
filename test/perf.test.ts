@@ -160,20 +160,52 @@ test('a prompt reads the weights its tokens need, and never the embedding table'
   assert.ok(Math.abs(read(moe, 'stored', 1000) - 18200) < 1e-9);
 });
 
+test('attention and cache equal the sum over every single token', () => {
+  const windows = [Infinity, 100, 7],
+    s: Shape = { ...shape, layers: 3, windows };
+  // A token attends to itself and to the earlier tokens that are still in the window of the layer.
+  const lookBack = (from: number, to: number) => {
+    let sum = 0;
+    for (let i = from; i <= to; i++) for (const w of windows) sum += Math.min(w, i);
+    return sum;
+  };
+  const near = (a: number, b: number, what: string) => assert.ok(Math.abs(a - b) <= 1e-9 * b, `${what}: ${a} is not ${b}`);
+  // The windows are left during the prompt, during the reply, or not at all.
+  for (const [prompt, output] of [
+    [1, 1],
+    [3, 2],
+    [50, 30],
+    [90, 41],
+    [250, 100],
+    [300, 1],
+  ])
+    for (const users of [1, 5]) {
+      const e = estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6, usable: 1 }, { precision: 'stored', prompt, output, users }),
+        // The pass over the prompt yields the first token. With one output token, the numbers describe the step after it.
+        steps = Math.max(1, output - 1),
+        used = lookBack(prompt + 1, prompt + steps) / steps,
+        name = `${prompt} + ${output}, ${users} users`;
+      near(e.prefillOps, prompt * 2 * 1000 + 2 * 100 + lookBack(1, prompt) * 4 * 8, `${name}, prompt operations`);
+      near(e.cachePerStep, users * used * 10, `${name}, cache`);
+      near(e.bytesPerStep, 2200 + users * used * 10, `${name}, bytes per step`);
+      near(e.opsPerStep, users * (2 * 1100 + used * 4 * 8), `${name}, operations per step`);
+    }
+});
+
 test('a request takes one pass over its prompt and one step for each further token', () => {
   const at = (users: number, flops: number | null) =>
     estimate(shape, { bandwidth: 1000, flops, memory: 1e6, usable: 1 }, { precision: 'stored', prompt: 100, output: 101, users });
-  // By hand. Prompt: 100 tokens × (2 × 1000 + 2 layers × 4 × 50 × 8), and 2 × 100 for the output layer, which only the
-  // last token needs. That is 520,200 operations, 5.202 s at 1e5 per second.
+  // By hand. Prompt: 100 tokens × 2 × 1000, plus 2 layers × 5050 attended tokens × 4 × 8, plus 2 × 100 for the output
+  // layer, which only the last token needs. That is 523,400 operations, 5.234 s at 1e5 per second.
   // Step: 2200 bytes of weights and (150.5 + 100) × 10 bytes of cache per user, 1000 per second.
   const one = at(1, 1e5);
-  assert.equal(one.prefill, 5.202);
+  assert.equal(one.prefill, 5.234);
   assert.ok(Math.abs(one.step - 4.705) < 1e-9);
-  assert.ok(Math.abs(one.latency - (5.202 + 100 * 4.705)) < 1e-9, `${one.latency}`);
+  assert.ok(Math.abs(one.latency - (5.234 + 100 * 4.705)) < 1e-9, `${one.latency}`);
   assert.ok(Math.abs(one.perUser - 101 / one.latency) < 1e-9);
   // Two users wait for both prompts and share every step.
   const two = at(2, 1e5);
-  assert.ok(Math.abs(two.latency - (2 * 5.202 + 100 * 7.21)) < 1e-9, `${two.latency}`);
+  assert.ok(Math.abs(two.latency - (2 * 5.234 + 100 * 7.21)) < 1e-9, `${two.latency}`);
   assert.ok(Math.abs(two.total - (2 * 101) / two.latency) < 1e-9);
   // Without a compute speed, the prompt still has to read the weights once.
   assert.equal(at(1, null).prefill, null);

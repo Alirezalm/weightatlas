@@ -123,6 +123,18 @@ export function weightBytes(s: Shape, p: Precision): number {
 /** Cache for one sequence that is `tokens` long. */
 export const cacheBytes = (s: Shape, tokens: number): number => s.windows.reduce((a, w) => a + Math.min(w, tokens), 0) * s.kvPerLayerToken;
 
+/** How many tokens the first `n` tokens attend to together. Each one sees itself and what is still in the window. */
+const attendedBy = (n: number, window: number): number =>
+  n <= window ? (n * (n + 1)) / 2 : (window * (window + 1)) / 2 + (n - window) * window;
+/**
+ * Tokens that a layer attends to in one decode step, averaged over the steps of a reply. The window shortens every step
+ * on its own, so this can be less than the average length cut to the window.
+ */
+export function attendedPerStep(window: number, l: Load): number {
+  const steps = Math.max(1, l.output - 1); // The pass over the prompt yields the first token.
+  return (attendedBy(l.prompt + steps, window) - attendedBy(l.prompt, window)) / steps;
+}
+
 /** Expected share of experts that at least one of `n` tokens needs, if routing were even. */
 export const touched = (s: Shape, n: number) => (s.moe ? 1 - (1 - s.moe.used / s.moe.total) ** n : 0);
 const activePerToken = (s: Shape) => s.dense + (s.moe ? (s.experts * s.moe.used) / s.moe.total : s.experts);
@@ -148,6 +160,8 @@ export interface Estimate {
   total: number;
   limit: 'memory bandwidth' | 'compute';
   bytesPerStep: number;
+  /** The part of `bytesPerStep` that is cache. */
+  cachePerStep: number;
   opsPerStep: number;
   /** Processing one prompt: the operations, and the weights they are done with, which are read once. */
   prefillOps: number;
@@ -160,16 +174,17 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
     cachePerUser = cacheBytes(s, length),
     room = hw.memory * hw.usable - weights;
   const maxUsers = Math.max(0, Math.floor(room / cachePerUser));
-  // Averaged over a reply, the cache is as long as the prompt plus half of the output.
-  const mid = l.prompt + l.output / 2;
-  const bytesPerStep = readBytes(s, l.precision, l.users) + l.users * cacheBytes(s, mid);
-  const attention = (tokens: number) => s.windows.reduce((a, w) => a + 4 * Math.min(w, tokens) * s.heads * s.headDim, 0);
-  const opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attention(mid));
+  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
+    opsPerAttended = 4 * s.heads * s.headDim;
+  const attended = allLayers(w => attendedPerStep(w, l)),
+    cachePerStep = l.users * attended * s.kvPerLayerToken,
+    bytesPerStep = readBytes(s, l.precision, l.users) + cachePerStep,
+    opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attended * opsPerAttended);
   const stepMemory = bytesPerStep / hw.bandwidth,
     stepCompute = hw.flops ? opsPerStep / hw.flops : null;
   const step = Math.max(stepMemory, stepCompute ?? 0);
-  // Causal attention looks back over half the prompt on average. Only the last token needs the output layer.
-  const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)) + 2 * s.head,
+  // Only the last token of the prompt needs the output layer.
+  const prefillOps = 2 * (l.prompt * activePerToken(s) + s.head) + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
     prefillBytes = readBytes(s, l.precision, l.prompt);
   const prefillMemory = prefillBytes / hw.bandwidth,
     prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillMemory) : null;
@@ -191,6 +206,7 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
     total: (l.users * l.output) / latency,
     limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth',
     bytesPerStep,
+    cachePerStep,
     opsPerStep,
     prefillOps,
     prefillBytes,

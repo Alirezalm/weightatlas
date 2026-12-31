@@ -3,7 +3,7 @@ import type { ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { GPU_SPECS } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
-import { attainable, cacheBytes, estimate, modelShape, sweep, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
+import { attainable, estimate, modelShape, sweep, type Estimate, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { block, duration, speed } from './hardware.ts';
@@ -165,7 +165,7 @@ export class SpeedView {
           h('span', {}, h('i', { class: 'm-free' }), `free ${bytes(Math.max(0, usable - e.weights - cache))} of ${bytes(usable)} usable`),
         ),
       ),
-      this.step(shape, hw.setup, e.stepCompute, e.bytesPerStep, load.users, e.step),
+      this.step(shape, hw.setup, e),
       this.roofline(shape, hw, load, entry!.name) ?? '',
       this.curves(shape, hw.setup, load, e.maxUsers, entry!.name) ?? '',
       this.others(shape, load),
@@ -177,10 +177,10 @@ export class SpeedView {
     );
   }
 
-  private step(s: Shape, hw: Setup, compute: number | null, total: number, users: number, step: number): HTMLElement {
-    const kv = (users * cacheBytes(s, st.prompt + st.output / 2)) / hw.bandwidth,
-      w = total / hw.bandwidth - kv,
-      max = Math.max(w + kv, compute ?? 0);
+  private step(s: Shape, hw: Setup, e: Estimate): HTMLElement {
+    const kv = e.cachePerStep / hw.bandwidth,
+      w = e.stepMemory - kv,
+      compute = e.stepCompute;
     const line = (name: string, parts: [number, string][], v: number) =>
       h(
         'div',
@@ -189,20 +189,20 @@ export class SpeedView {
         h(
           'span',
           { class: 'time-bar' },
-          parts.map(([p, c]) => h('i', { class: c, style: `width:${(p / max) * 100}%` })),
+          parts.map(([p, c]) => h('i', { class: c, style: `width:${(p / e.step) * 100}%` })),
         ),
         h('b', { class: 'num' }, duration(v)),
       );
     return block(
       'Decode step',
-      `One token for every request in the batch. Memory access and compute overlap, so the slower one sets the step time: ${duration(step)}, ${(compute ?? 0) > w + kv ? 'compute-bound' : 'memory-bound'}.`,
+      `One token for every request in the batch. Memory access and compute overlap, so the slower one sets the step time: ${duration(e.step)}, ${e.limit === 'compute' ? 'compute-bound' : 'memory-bound'}.`,
       line(
         'Memory traffic',
         [
           [w, 'm-w'],
           [kv, 'm-kv'],
         ],
-        w + kv,
+        e.stepMemory,
       ),
       compute === null
         ? h('p', { class: 'muted' }, 'Compute: unknown until you run the benchmark in Hardware.')
