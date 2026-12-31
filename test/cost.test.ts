@@ -1,23 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { contrast, costFacts, insights, readParts, tensorCosts } from '../src/core/cost.ts';
-import { cacheBytes, estimate, modelShape, type Load, type Setup, type Shape } from '../src/core/perf.ts';
+import { cacheBytes, estimate, modelShape, type Load, type Precision, type Setup, type Shape } from '../src/core/perf.ts';
 import { published, SUPPORTED } from './models/load.ts';
 
-const hw: Setup = { bandwidth: 1e9, flops: 1e12, memory: 1e11, usable: 0.9 };
+const hw: Setup = { bandwidth: 1e9, flops: 1e12, memory: 9e10 };
 const shapeOf = async (name: string) => modelShape(await published(name)) as Shape;
 
 test('costs of single tensors add up to the estimate of the whole model', async () => {
   for (const name of SUPPORTED) {
     const m = await published(name),
       s = await shapeOf(name);
-    for (const [users, prompt, precision] of [
-      [1, 200, 'stored'],
-      [7, 200, 4],
-      [7, 100, 'stored'], // The reply leaves the window of 128 tokens in gpt-oss.
-      [3, 5000, 16],
-    ] as [number, number, Load['precision']][]) {
-      const l: Load = { precision, prompt, output: 40, users },
+    for (const [users, prompt, precision, cache] of [
+      [1, 200, 'stored', 'stored'],
+      [7, 200, 4, 8],
+      [7, 100, 'stored', 'stored'], // The reply leaves the window of 128 tokens in gpt-oss.
+      [3, 5000, 16, 4],
+    ] as [number, number, Precision, Precision][]) {
+      const l: Load = { precision, cache, prompt, output: 40, users },
         costs = tensorCosts(m, s, l),
         all = [...costs.values()],
         parts = readParts(costs),
@@ -25,7 +25,7 @@ test('costs of single tensors add up to the estimate of the whole model', async 
       for (const [what, a, b] of [
         ['read', all.reduce((n, x) => n + x.read, 0), e.bytesPerStep],
         ['operations', all.reduce((n, x) => n + x.ops, 0), e.opsPerStep],
-        ['cache', all.reduce((n, x) => n + x.cache, 0), users * cacheBytes(s, prompt + 40)],
+        ['cache', all.reduce((n, x) => n + x.cache, 0), users * e.cachePerUser],
         ['parts', parts.reduce((n, x) => n + x.bytes, 0), e.bytesPerStep],
         ['cache per step', parts.find(x => x.id === 'kv')!.bytes, e.cachePerStep],
       ] as [string, number, number][])
@@ -36,7 +36,13 @@ test('costs of single tensors add up to the estimate of the whole model', async 
 
 test('mixed precision: each tensor reads the bytes it is stored in', async () => {
   const name = 'gpt-oss-20b',
-    c = tensorCosts(await published(name), await shapeOf(name), { precision: 'stored', prompt: 200, output: 40, users: 1 }),
+    c = tensorCosts(await published(name), await shapeOf(name), {
+      precision: 'stored',
+      cache: 'stored',
+      prompt: 200,
+      output: 40,
+      users: 1,
+    }),
     layer = 'model.layers.0.';
   assert.equal(c.get('model.norm.weight')!.read, 2880 * 2);
   assert.equal(c.get(`${layer}self_attn.q_proj.weight`)!.read, 4096 * 2880 * 2);
@@ -47,7 +53,13 @@ test('mixed precision: each tensor reads the bytes it is stored in', async () =>
 
 test('cache belongs to keys and values, and embeddings that are only looked up cost nothing', async () => {
   const name = 'mistral-7b-instruct-v0.3',
-    c = tensorCosts(await published(name), await shapeOf(name), { precision: 'stored', prompt: 200, output: 40, users: 1 }),
+    c = tensorCosts(await published(name), await shapeOf(name), {
+      precision: 'stored',
+      cache: 'stored',
+      prompt: 200,
+      output: 40,
+      users: 1,
+    }),
     owners = [...c].filter(x => x[1].cache > 0).map(x => x[0]);
   assert.deepEqual(
     owners,
@@ -57,7 +69,13 @@ test('cache belongs to keys and values, and embeddings that are only looked up c
   assert.equal(c.get('lm_head.weight')!.part, 'head');
   // Here the embedding is the output layer, and the file has a second copy of it.
   const tied = 'qwen3-0.6b',
-    t = tensorCosts(await published(tied), await shapeOf(tied), { precision: 'stored', prompt: 200, output: 40, users: 1 });
+    t = tensorCosts(await published(tied), await shapeOf(tied), {
+      precision: 'stored',
+      cache: 'stored',
+      prompt: 200,
+      output: 40,
+      users: 1,
+    });
   assert.equal(t.get('model.embed_tokens.weight')!.part, 'head');
   assert.equal(t.get('model.embed_tokens.weight')!.read, 151_936 * 1024 * 2);
   assert.equal(t.get('lm_head.weight')!.read, 0);
@@ -65,10 +83,10 @@ test('cache belongs to keys and values, and embeddings that are only looked up c
 
 test('sentences state where the cache overtakes the weights', async () => {
   const s = await shapeOf('mistral-7b-instruct-v0.3'),
-    l: Load = { precision: 'stored', prompt: 200, output: 40, users: 1 },
+    l: Load = { precision: 'stored', cache: 'stored', prompt: 200, output: 40, users: 1 },
     big = { ...hw, flops: null, memory: 1e12 };
   const n = Number(/Above concurrency (\d+), KV cache traffic exceeds/.exec(insights(s, big, l).join(' '))![1]);
-  const kv = (users: number) => (users * cacheBytes(s, 220)) / estimate(s, big, { ...l, users }).bytesPerStep;
+  const kv = (users: number) => (users * cacheBytes(s, 220, 'stored')) / estimate(s, big, { ...l, users }).bytesPerStep;
   assert.ok(kv(n) <= 0.5 && kv(n + 1) > 0.5);
   assert.match(insights(s, big, { ...l, users: n + 1 }).join(' '), /more than all weights/);
   assert.match(insights(await shapeOf('mixtral-8x7b'), big, l)[0], /2 of 8 experts/);
@@ -76,17 +94,47 @@ test('sentences state where the cache overtakes the weights', async () => {
 
 test('contrast names the reason for a smaller cache', async () => {
   const s = await shapeOf('mistral-7b-instruct-v0.3'),
-    wide = { ...s, kvHeads: 16, kvPerLayerToken: s.kvPerLayerToken * 2 },
-    l: Load = { precision: 16, prompt: 200, output: 40, users: 1 };
+    wide = { ...s, kvHeads: 16, kvPerToken: s.kvPerToken * 2 },
+    l: Load = { precision: 16, cache: 'stored', prompt: 200, output: 40, users: 1 };
   assert.match(contrast(s, wide, 'A', 'B', hw, l)[0], /^A needs 2× less KV cache than B for 240 tokens: 8 KV heads instead of 16\./);
   assert.match(contrast(s, s, 'A', 'B', hw, l).join(' '), /about the same KV cache.*same throughput bound/);
   assert.match(contrast(s, wide, 'A', 'B', { ...hw, memory: 10 }, l).at(-1)!, /A and B do not fit/);
 });
 
+test('a limit that counts compute is not compared with one that cannot', async () => {
+  const original = await shapeOf('qwen3-0.6b'),
+    fp8 = await shapeOf('qwen3-0.6b-fp8'),
+    l: Load = { precision: 'stored', cache: 'stored', prompt: 200, output: 40, users: 1 },
+    say = (hw: Setup, l: Load) => contrast(original, fp8, 'A', 'B', hw, l).at(-1)!,
+    speed = costFacts(hw, l).find(f => f.label.startsWith('Throughput'))!;
+  assert.equal(
+    say(hw, l),
+    'The throughput bounds cannot be compared. Engines compute B with fewer than 16 bits, and the benchmark measures only 16.',
+  );
+  assert.deepEqual([speed.comparable!(original, fp8), speed.comparable!(original, original)], [false, true]);
+  // With the same precision for both, or when compute is not measured at all, both limits count the same.
+  assert.match(say(hw, { ...l, precision: 16 }), /have about the same throughput bound/);
+  assert.match(say({ ...hw, flops: null }, l), /the throughput bound of B is .*× that of A/);
+});
+
+test('sentences on compute say for which arithmetic they hold', async () => {
+  const s = await shapeOf('qwen3-0.6b'),
+    say = (more: Partial<Load>, flops = 2e10) =>
+      insights(
+        s,
+        { ...hw, flops, memory: 1e13 },
+        { precision: 'stored', cache: 'stored', prompt: 200, output: 40, users: 1, ...more },
+      ).join(' ');
+  assert.match(say({}), /Decode becomes compute-bound from concurrency \d+\.$/);
+  assert.match(say({ precision: 4 }), /Decode becomes compute-bound from concurrency \d+ with 16-bit arithmetic\.$/);
+  assert.match(say({}, 1e9), /^Decode is compute-bound here: /);
+  assert.match(say({ cache: 8 }, 1e9), /^Decode with 16-bit arithmetic is compute-bound here: /);
+});
+
 test('a sliding window makes the cache smaller, but only from its size on', async () => {
   const gemma = await shapeOf('gemma-3-1b'),
     qwen = await shapeOf('qwen3-0.6b'),
-    load = (prompt: number): Load => ({ precision: 'stored', prompt, output: 192, users: 1 }),
+    load = (prompt: number): Load => ({ precision: 'stored', cache: 'stored', prompt, output: 192, users: 1 }),
     perToken = (s: Shape, prompt: number) =>
       costFacts(null, load(prompt))
         .find(f => f.label === 'KV cache per token')!
@@ -94,7 +142,7 @@ test('a sliding window makes the cache smaller, but only from its size on', asyn
   // 16-bit keys and values: 1 head of 256 in each layer of Gemma, 8 heads of 128 in each of the 28 layers of Qwen.
   const inGemma = 2 * 256 * 2,
     inQwen = 28 * 2 * 8 * 128 * 2;
-  assert.deepEqual([perToken(gemma, 300), perToken(gemma, 8000)], [26 * inGemma, ((22 * 512 + 4 * 8192) * inGemma) / 8192]);
+  assert.deepEqual([perToken(gemma, 300), perToken(gemma, 8000)], [26 * inGemma, ((22 * 511 + 4 * 8191) * inGemma) / 8191]);
   assert.deepEqual([perToken(qwen, 300), perToken(qwen, 8000)], [inQwen, inQwen]);
   const say = (prompt: number) => contrast(gemma, qwen, 'Gemma', 'Qwen', null, load(prompt))[0];
   assert.equal(

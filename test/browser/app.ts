@@ -78,6 +78,12 @@ export async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null): 
   });
 }
 
+/** Loads the page again as if it had kept this from an earlier visit. */
+export async function reloadWith(page: Page, key: string, value: object): Promise<void> {
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, JSON.stringify(value)]);
+  await page.reload();
+}
+
 /** The table cell of one tensor in the column with this title. */
 export async function cell(page: Page, tensor: string, column: string): Promise<Locator> {
   await page.getByLabel('Filter tensors').fill(tensor);

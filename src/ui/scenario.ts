@@ -2,7 +2,8 @@
 import { tensorCosts, type Cost } from '../core/cost.ts';
 import { measuredSetup } from '../core/hardware.ts';
 import type { Model } from '../core/model.ts';
-import { modelShape, type Load, type Precision, type Shape } from '../core/perf.ts';
+import { cacheBits, modelShape, type Estimate, type Load, type Precision, type Shape } from '../core/perf.ts';
+import { cacheType, type ServerState } from '../core/serving.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { gpuNames } from './hardware.ts';
@@ -18,7 +19,9 @@ const SLIDERS = {
 } as const;
 interface Scenario {
   model: string;
+  /** Bits, or "stored". */
   precision: string;
+  cache: string;
   prompt: number;
   output: number;
   users: number;
@@ -28,6 +31,7 @@ interface Scenario {
 export const st: Scenario = {
   model: '',
   precision: 'stored',
+  cache: 'stored',
   prompt: 1024,
   output: 256,
   users: 1,
@@ -40,8 +44,10 @@ export const put = (p: Partial<Scenario>): void => {
   app.changed();
 };
 
+const bits = (x: string) => (x === 'stored' ? x : Number(x)) as Precision;
 export const loadNow = (): Load => ({
-  precision: (st.precision === 'stored' ? 'stored' : Number(st.precision)) as Precision,
+  precision: bits(st.precision),
+  cache: bits(st.cache),
   prompt: st.prompt,
   output: st.output,
   users: st.users,
@@ -90,7 +96,7 @@ export function select(id: string, value: string, opts: [string, string][], set:
 }
 export const precision = (): HTMLElement =>
   seg(
-    'Precision',
+    'Weight precision',
     st.precision,
     [
       ['stored', 'As stored'],
@@ -100,6 +106,34 @@ export const precision = (): HTMLElement =>
     ],
     v => put({ precision: v }),
   );
+/** Follows the checkpoint until the user chooses, like the default setting of vLLM. */
+export function cachePrecision(s: Shape): HTMLElement {
+  const all = [...new Set([16, 8, 4, s.kvBits])].sort((a, b) => b - a);
+  return seg(
+    'KV cache precision',
+    String(cacheBits(s, loadNow().cache)),
+    all.map((x, i) => [String(x), i < all.length - 1 ? String(x) : `${x}-bit`]),
+    v => put({ cache: Number(v) === s.kvBits ? 'stored' : v }),
+  );
+}
+/** "upper bound", and what it takes for granted. */
+export const bound = (kind: 'upper' | 'lower', e: Estimate): string => `${kind} bound${e.for16Bit ? ' for 16-bit arithmetic' : ''}`;
+export const ttft = (e: Estimate): string => `TTFT, ${e.prefill === null ? 'unknown' : bound('lower', e)}`;
+/** Why the limits leave out compute. Null when they do not. */
+export function onlyMemory(e: Estimate, s: Shape, l: Load): string | null {
+  if (e.prefill !== null) return null;
+  const why = !hardware()?.setup.flops
+    ? 'The benchmark could not measure compute.'
+    : s.quantizedMath && l.precision === 'stored'
+      ? 'Engines compute this checkpoint with fewer than 16 bits, and the benchmark measures only 16.'
+      : 'With this KV cache, engines can compute with fewer than 16 bits, and the benchmark measures only 16.';
+  return `The limits count only memory traffic. ${why}`;
+}
+/** The KV cache of a server: what it reports, or what the user chose if it reports nothing. Null for a type that is unknown here. */
+export function servedCache(state: ServerState | null): Precision | null {
+  const name = state?.config.cache_dtype;
+  return name === undefined ? loadNow().cache : cacheType(name);
+}
 /** Null when there is nothing to choose. */
 export function gpuCount(id = 'gpus'): HTMLElement | null {
   const all = (box.machine && measuredSetup(box.machine, box.bench)?.gpus.length) ?? 0;

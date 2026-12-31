@@ -2,7 +2,7 @@
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
 import { cells, type Tensor } from '../core/model.ts';
-import { cacheBytes, loadedParams, type Shape } from '../core/perf.ts';
+import { cacheBits, cacheBytes, loadedParams, type Shape } from '../core/perf.ts';
 import { byChange } from '../core/report.ts';
 import { identical } from '../core/scan.ts';
 import { MAX_SIDE, type Spectrum } from '../core/spectrum.ts';
@@ -12,7 +12,7 @@ import { componentColor, css, DTYPES, dtypeColor, dtypeLabel } from './color.ts'
 import { exponents, histogram, lineChart, spectrumChart, standing } from './charts.ts';
 import { h, icon, rows } from './dom.ts';
 import { seg } from './rail.ts';
-import { shapeNow } from './scenario.ts';
+import { loadNow, shapeNow } from './scenario.ts';
 
 const section = (title: string, ...body: (Node | string | null | false)[]) => h('section', {}, h('h3', {}, title), ...body);
 const note = (s: string) => h('p', { class: 'muted' }, s);
@@ -221,7 +221,7 @@ function memory(params: number, stored: number, s: Shape | string): HTMLElement 
   const draw = () => {
     const tokens = Math.min(2 ** Number(slider.value), limit),
       w = (params * Number(plan.bits)) / 8,
-      kv = typeof s === 'string' ? 0 : cacheBytes(s, tokens);
+      kv = typeof s === 'string' ? 0 : cacheBytes(s, tokens, loadNow().cache);
     ctx.textContent = `${tokens.toLocaleString('en-US')} tokens`;
     result.replaceChildren(
       h('div', { class: 'mem-total' }, h('b', {}, bytes(w + kv)), h('span', { class: 'muted' }, kv ? 'weights + KV cache' : 'weights')),
@@ -272,7 +272,7 @@ function memory(params: number, stored: number, s: Shape | string): HTMLElement 
       `${
         typeof s === 'string'
           ? `No estimate of the KV cache. ${s}`
-          : `One sequence, FP16 KV cache.${short.length ? ` ${short.length} of ${s.layers} layers keep only the last ${short[0].toLocaleString('en-US')} tokens.` : ''}`
+          : `One sequence, ${cacheBits(s, loadNow().cache)}-bit KV cache.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}`
       } Excludes quantization scales, activations and runtime overhead.`,
     ),
     params < stored ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,

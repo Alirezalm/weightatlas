@@ -962,6 +962,10 @@ figcaption b span + span {
 .against {
   margin-bottom: 14px;
 }
+.against + .muted,
+.keys + .muted {
+  margin-bottom: 10px;
+}
 .against .field > span {
   margin: 0;
 }
@@ -1397,13 +1401,14 @@ figcaption b span + span {
 }
 .whatif-result {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px 30px;
   margin-top: 11px;
 }
 .whatif-stats {
   display: flex;
-  gap: 24px;
-  flex: none;
+  flex-wrap: wrap;
+  gap: 12px 24px;
 }
 .whatif-stats b {
   display: block;
@@ -1417,7 +1422,7 @@ figcaption b span + span {
   font-size: 12px;
 }
 .whatif-why {
-  flex: 1;
+  flex: 1 1 260px;
   display: grid;
   gap: 3px;
   min-width: 0;

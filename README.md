@@ -77,7 +77,7 @@ The metrics under **Per decode step** color the atlas by memory traffic, FLOPs o
 
 ![Memory traffic per matrix of Llama 3.2 3B at concurrency 32](docs/cost.png)
 
-**Roofline** shows what the model needs: memory, bytes read and FLOPs for a prompt and for each decode step. After the benchmark it also shows the limits of your machine: maximum concurrency, throughput, TTFT, end-to-end latency, and throughput against concurrency.
+**Roofline** shows what the model needs: memory, bytes read and FLOPs for a prompt and for each decode step. After the benchmark it also shows the limits of your machine: maximum concurrency, throughput, TTFT, end-to-end latency, and throughput against concurrency. Choose the precision of weights and KV cache to see what quantization could gain.
 
 Speed limits need the benchmark, because a spec sheet states what a GPU could reach, not what yours does. There is no estimate for hardware that you do not have.
 
@@ -105,7 +105,7 @@ The result stays on the machine that was measured: in `~/Library/Application Sup
 
 ### Test a vLLM server
 
-**Serving** connects to vLLM and shows throughput, TTFT, ITL, queue and KV cache usage. The load test raises concurrency step by step, finds the highest throughput within your TTFT and ITL targets, and compares each level with the roofline. It also works with other OpenAI-compatible servers, without the live metrics.
+**Serving** connects to vLLM and shows throughput, TTFT, ITL, queue and KV cache usage. The load test raises concurrency step by step, finds the highest throughput within your TTFT and ITL targets, and compares each level with the roofline. It also works with other OpenAI-compatible servers, without the live metrics. For these, choose the precision of the KV cache yourself.
 
 ![Load test of vLLM compared with the roofline](docs/server.png)
 
@@ -150,21 +150,40 @@ Spec-sheet figures for reference are included for Apple M1 to M5, B200, H200, H1
 
 **Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. The browser keeps the 40 newest results, and scans a file again when it has changed. For files opened from the page, the browser hides their folder, so their results are kept only until the page is closed.
 
-**Roofline model.** A decode step reads all active weights and the KV cache from GPU memory once, and performs a known number of FLOPs. The step time is at least the larger of the two:
+**Roofline model.** Each pass over the model reads the weights and the KV cache from GPU memory once, and performs a known number of FLOPs. It takes at least the longer of the two times:
 
 ```
-t_step ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
+t_pass ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
 ```
 
-The prompt is processed in one pass that follows the same rule. It reads all weights except the embedding table and, in an MoE, the experts that no token of the prompt is routed to. This pass already yields the first token, so a request with *n* output tokens takes *n* − 1 further steps. When several requests are in flight, each of them also waits for the prompts of the others:
+The pass over the prompt already yields the first token. So a request with *n* output tokens needs this pass and *n* − 1 decode steps, one after another:
 
 ```
-t_request ≥ concurrency × t_prompt + (n − 1) × t_step
+t_alone ≥ t_prompt + (n − 1) × t_step
 ```
 
-Throughput per request is *n* / t_request. It includes the time for the prompt, so decoding alone can be faster.
+When *c* requests are in flight, an engine can put the prompts of some and the replies of others into the same pass, as vLLM does by default. Memory and compute are then busy at the same time, and only the totals count. While one request makes its *n* passes, the weights are read *n* times, and on average each of the *c* users has one request processed:
 
-Bandwidth and compute come from the benchmark. The estimates assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
+```
+t_together ≥ max( (n × weight bytes + c × (n − 1) × KV cache bytes) / memory bandwidth,
+                  c × (prompt FLOPs + (n − 1) × FLOPs per token) / compute )
+```
+
+The average latency is at least the longer of `t_alone` and `t_together`. Throughput per request is *n* divided by the latency. It includes the time for the prompt, so decoding alone can be faster.
+
+Bandwidth and compute come from the benchmark. These are limits, not predictions. A test lets simulated engines try to beat them. None does, and the best ones come within 5%. The limits take for granted that:
+
+- No engine uses the GPU better than the best run of the benchmark. Several GPUs count with the sum of their speeds.
+- A pass yields one token for each request, so there is no speculative decoding.
+- No prompt is in the prefix cache already.
+- The model is much larger than the caches of the GPU.
+
+Where something is not known, the limit uses the fastest case or leaves it out:
+
+- **MoE**: a step reads at least the experts of one token, because all requests can be routed to the same ones. The app also shows what a step reads when they share as few as possible.
+- **KV cache**: 16 bits for each number, unless the checkpoint asks for fewer or you choose another precision. For a load test, the type that vLLM reports counts.
+- **Arithmetic with fewer than 16 bits**: the benchmark measures only 16 bits. Engines compute FP8, int8 and NVFP4 checkpoints with fewer, so their limits count only memory traffic. When you choose 8 or 4 bits yourself, the limits say that they are for 16-bit arithmetic.
+- **Memory**: the engine also needs some for itself, so fewer requests fit than the app shows. On a Mac, what macOS recommends for the GPU counts as available.
 
 **Validation so far.** vLLM 0.36 on an Apple M5 Pro reached 81 to 89% of the single-request bound with Llama 3.2 3B (4-bit), depending on prompt and output length. With Qwen3 0.6B (4-bit) it reached about 50%, and the analysis attributed the gap to a fixed overhead of about 1.5 ms per step.
 
@@ -172,7 +191,7 @@ Bandwidth and compute come from the benchmark. The estimates assume an FP16 KV c
 <summary>Method details</summary>
 
 - **Architectures**: the model type in `config.json` decides what each tensor does and how far each layer looks back. The sizes in the config must agree with the tensors, and every tensor needs a known purpose. Otherwise there is no estimate.
-- **Cost per tensor** follows the same rules and adds up to the model total. KV cache traffic and attention FLOPs are attributed to the K and V projections. MoE experts count with their expected activation. Embedding lookups count as zero.
+- **Cost per tensor** follows the same rules and adds up to the model total. KV cache traffic and attention FLOPs are attributed to the K and V projections. All experts of a layer share the least that a step reads. Embedding lookups count as zero.
 - **SQNR** is `10 log10(signal energy / error energy)`; about 6 dB corresponds to one bit.
 - **Simulated quantization**: int4 is asymmetric with group size 32, int8 is symmetric per row. Both use plain rounding, so GPTQ or AWQ will do better. The numbers describe weight error, not model accuracy.
 - **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
@@ -188,6 +207,7 @@ Bandwidth and compute come from the benchmark. The estimates assume an FP16 KV c
 - Packed weights are only decoded for MLX. For GPTQ, AWQ, bitsandbytes 4-bit, compressed-tensors and MXFP4, the app shows their size and number, but no values.
 - For any other packing, such as BitNet, the number of weights is unknown and there is no estimate.
 - Estimates of speed and cost need a supported architecture: Llama, Mistral, Mixtral, Qwen2, Qwen2.5-VL, Qwen3, Qwen3-MoE, Gemma 2, Gemma 3, gpt-oss or GPT-2. For other models, such as DeepSeek V3 or Qwen3-Next, the app states why there is no estimate. Statistics, findings and comparisons work for every model.
+- For checkpoints that engines compute with fewer than 16 bits, such as FP8, int8 and NVFP4, the limits count only memory traffic, and TTFT is unknown.
 - For models that also read images, the estimate covers text only. The vision tower counts as memory, but not as work.
 - Folders opened from the browser may miss symbolic links. Pass the Hugging Face cache on the command line instead.
 

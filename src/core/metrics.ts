@@ -135,7 +135,7 @@ export const METRICS: Metric[] = [
     log: true,
     format: bytes,
     get: (_, __, ___, c) => c?.cache || NaN,
-    help: 'KV cache allocated for the whole batch at full sequence length. Sliding-window layers hold less.',
+    help: 'KV cache for the whole batch at full sequence length. Layers with a sliding window hold less.',
   },
 ];
 

@@ -6,7 +6,7 @@ import { app } from './app.ts';
 import { h } from './dom.ts';
 import { duration, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
-import { gpuCount, hardware, loadNow, precision, put, shapeNow, slider, st } from './scenario.ts';
+import { bound, gpuCount, hardware, loadNow, onlyMemory, precision, put, shapeNow, slider, st, ttft } from './scenario.ts';
 import { rateText } from './speed.ts';
 
 const controls = h('div', { class: 'whatif-controls' }),
@@ -24,13 +24,22 @@ export function readBar(parts: ReturnType<typeof readParts>, scale: number): HTM
   );
 }
 export const readKeys = (parts: ReturnType<typeof readParts>): HTMLElement => {
-  const total = parts.reduce((a, p) => a + p.bytes, 0);
+  const total = parts.reduce((a, p) => a + p.bytes, 0),
+    { cache } = loadNow();
   return h(
     'div',
     { class: 'keys' },
     parts
       .filter(p => p.bytes >= total * 0.002)
-      .map(p => h('span', {}, h('i', { class: `p-${p.id}` }), `${p.label} `, h('b', { class: 'num' }, bytes(p.bytes)))),
+      .map(p =>
+        h(
+          'span',
+          {},
+          h('i', { class: `p-${p.id}` }),
+          `${p.label}${p.id === 'kv' && cache !== 'stored' ? `, ${cache}-bit` : ''} `,
+          h('b', { class: 'num' }, bytes(p.bytes)),
+        ),
+      ),
   );
 };
 
@@ -83,25 +92,20 @@ export function renderWhatIf(versus: boolean): void {
             stat(
               e.fits ? `${rateText(e.perUser)} tok/s` : 'Does not fit',
               e.fits
-                ? 'per request, TTFT included, upper bound'
+                ? `per request, TTFT included, ${bound('upper', e)}`
                 : e.room <= 0
                   ? 'weights exceed GPU memory'
-                  : `max. concurrency ${e.maxUsers}`,
+                  : `at most ${e.maxUsers} at the same time`,
             ),
-            e.fits
-              ? stat(
-                  e.prefill === null ? '–' : duration(e.prefill),
-                  e.prefill === null ? 'TTFT: the benchmark could not measure compute' : 'TTFT, lower bound',
-                )
-              : null,
-            e.fits ? stat(count(e.maxUsers), 'max. concurrency') : null,
+            e.fits ? stat(e.prefill === null ? '–' : duration(e.prefill), ttft(e)) : null,
+            e.fits ? stat(count(e.maxUsers), 'max. concurrency, upper bound') : null,
           )
         : noSpeed(),
       hw
         ? h(
             'ul',
             { class: 'whatif-why' },
-            insights(s, hw.setup, l).map(x => h('li', {}, x)),
+            [e && onlyMemory(e, s, l), ...insights(s, hw.setup, l)].map(x => x && h('li', {}, x)),
           )
         : null,
     ),

@@ -2,7 +2,7 @@
 import { attentionKind, contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { sizeOf, type Model, type Tensor } from '../core/model.ts';
-import type { Shape } from '../core/perf.ts';
+import { estimate, type Shape } from '../core/perf.ts';
 import { componentOf, flowRank } from '../core/structure.ts';
 import { app } from './app.ts';
 import { shortRole } from './atlas.ts';
@@ -10,7 +10,7 @@ import { componentColor } from './color.ts';
 import { h, svg, tooltip } from './dom.ts';
 import { block, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
-import { hardware, loadNow, shapeNow } from './scenario.ts';
+import { bound, hardware, loadNow, shapeNow } from './scenario.ts';
 import { readBar, readKeys } from './whatif.ts';
 
 const ratio = (r: number) => {
@@ -82,7 +82,8 @@ export class VersusView {
       const pa = readParts(tensorCosts(a, sa, l)),
         pb = readParts(tensorCosts(b, sb, l)),
         sum = (p: typeof pa) => p.reduce((x, y) => x + y.bytes, 0),
-        max = Math.max(sum(pa), sum(pb));
+        max = Math.max(sum(pa), sum(pb)),
+        limits = hw ? [sa, sb].map(s => estimate(s, hw.setup, l)) : [];
       const line = (n: string, p: typeof pa) =>
         h(
           'div',
@@ -100,7 +101,7 @@ export class VersusView {
         ),
         block(
           'Inference cost',
-          hw ? `Throughput is the roofline upper bound on ${hw.name}.` : '',
+          hw ? `Throughput is the roofline ${bound('upper', limits.find(e => e.for16Bit) ?? limits[0])} on ${hw.name}.` : '',
           hw ? null : noSpeed(),
           this.facts(costFacts(hw?.setup ?? null, l), sa, sb, na, nb),
         ),
@@ -167,7 +168,7 @@ export class VersusView {
               h('th', {}, f.label, f.note ? h('small', { class: 'muted' }, f.note) : null),
               cell(x),
               cell(y),
-              h('td', {}, x && y ? (Math.abs(x / y - 1) < 0.02 ? 'the same' : ratio(x / y)) : '–'),
+              h('td', {}, x && y && f.comparable?.(a, b) !== false ? (Math.abs(x / y - 1) < 0.02 ? 'the same' : ratio(x / y)) : '–'),
             );
           }),
         ),

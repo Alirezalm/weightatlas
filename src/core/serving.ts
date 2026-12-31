@@ -1,6 +1,6 @@
 /** Reading an inference server's metrics, summarising load tests, and explaining the result. */
 import type { Advice, Live, Machine } from './hardware.ts';
-import type { Estimate } from './perf.ts';
+import type { Estimate, Precision } from './perf.ts';
 
 export interface Sample {
   name: string;
@@ -205,6 +205,17 @@ export interface Target {
 export const bestWithin = (levels: Level[], t: Target): Level | null =>
   levels.filter(l => !l.failed && l.ttft.p95 <= t.ttft && l.itl.p95 <= t.perToken).sort((a, b) => b.total - a.total)[0] ?? null;
 
+/**
+ * Bits of the KV cache by the name that vLLM reports. "auto" follows the checkpoint. Null for a name that is unknown here.
+ * Some layers can have more bits than the name says. Then the limit is too high, but still a limit.
+ */
+export function cacheType(name: string): Precision | null {
+  if (name === 'auto') return 'stored';
+  if (/^b?float16$/.test(name)) return 16;
+  if (/^(fp8|int8)(_|$)/.test(name)) return 8;
+  return /^(nvfp4|int4)(_|$)/.test(name) ? 4 : null;
+}
+
 /** Compare a load test with the limits for the same model and hardware. */
 export function diagnose(
   levels: Level[],
@@ -224,16 +235,20 @@ export function diagnose(
     p = (x: number) => `${Math.round(x * 100)}%`;
   if (lost) add('critical', `${lost} request${lost > 1 ? 's' : ''} failed`, levels.find(l => l.error)!.error!);
   const first = good[0],
-    e1 = est(first.users, first.prompt, first.output);
-  if (e1) {
-    const got = e1.step / first.perToken;
-    if (got > 1.1)
-      add(
-        'warning',
-        `Measured throughput exceeds the roofline (${p(got)})`,
-        'The selected model or hardware does not match the server. Check the checkpoint, its precision and the number of GPUs.',
-      );
-    else if (got > 0.65)
+    limits = good.map(l => est(l.users, l.prompt, l.output)),
+    // With several requests, a server can be faster than one step for all of them, because some can wait. The total has a limit.
+    decode = first.users === 1 && first.perToken > 0 && limits[0] ? limits[0].step / first.perToken : 0,
+    most = Math.max(decode, ...good.map((l, i) => l.total / (limits[i]?.total ?? Infinity)));
+  if (most > 1.1)
+    add(
+      'warning',
+      `Measured throughput exceeds the roofline (${p(most)})`,
+      'The selected model or hardware does not match the server. Check the checkpoint, its precision and the number of GPUs.',
+    );
+  else if (decode) {
+    const got = decode,
+      e1 = limits[0]!;
+    if (got > 0.65)
       add(
         'info',
         `Single-request decode reaches ${p(got)} of the ${e1.limit} bound`,
@@ -254,17 +269,16 @@ export function diagnose(
           : 'GPU utilization was high but efficiency low. Check clocks, other processes on the GPU, and whether the engine has optimized kernels for this precision.',
       );
   }
-  // The same loss at every batch size is a fixed cost per step, not a slow computation.
-  const gaps = good
-      .map(l => ({ l, e: est(l.users, l.prompt, l.output) }))
-      .filter(x => x.e && x.l.itl.p50 > 0)
-      .map(x => x.l.itl.p50 - x.e!.step),
-    least = Math.min(...gaps),
-    most = Math.max(...gaps);
-  if (gaps.length >= 3 && least > 0.15 * first.itl.p50 && most < 2 * least)
+  // The same loss at every batch size is a fixed cost per step, not a slow computation. This leaves out an MoE, because its
+  // steps can also take longer when more requests need more experts.
+  const known = (e: Estimate | null) => e && e.mostPerPass === e.weightsPerPass,
+    gaps = good.flatMap((l, i) => (known(limits[i]) && l.itl.p50 > 0 ? [l.itl.p50 - limits[i]!.step] : [])),
+    shortest = Math.min(...gaps),
+    longest = Math.max(...gaps);
+  if (gaps.length >= 3 && shortest > 0.15 * first.itl.p50 && longest < 2 * shortest)
     add(
       'info',
-      `Fixed overhead of about ${((least + most) * 500).toFixed(1)} ms per step, independent of concurrency`,
+      `Fixed overhead of about ${((shortest + longest) * 500).toFixed(1)} ms per step, independent of concurrency`,
       'Points to work between steps, such as scheduling, sampling and kernel launch. Larger models and batches amortize it.',
     );
   const peak = good.reduce((a, l) => (l.total > a.total ? l : a)),

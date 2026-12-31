@@ -76,7 +76,7 @@ test('the cache holds what the key and value matrices produce', async () => {
       );
     // GPT-2 has one matrix for queries, keys and values, and bitsandbytes does not keep the shape.
     const outputs = name === 'gpt2' ? 12 * 2 * 768 : name.includes('bnb-4bit') ? 16 * 2 * 512 : kv.reduce((n, t) => n + t.rows, 0);
-    assert.equal(s.layers * s.kvPerLayerToken, outputs * 2, `${name}, 2 bytes for each number`);
+    assert.equal(s.layers * s.kvPerToken, outputs, name);
   }
 });
 
@@ -135,7 +135,7 @@ test('fields that a config leaves out have the default value of the architecture
 });
 
 test('scales are read with their weights, and notes about the format are not', async () => {
-  const load = { precision: 'stored', prompt: 100, output: 10, users: 1 } as const;
+  const load = { precision: 'stored', cache: 'stored', prompt: 100, output: 10, users: 1 } as const;
   for (const [name, read, not] of [
     ['qwen2.5-0.5b-gptq', /self_attn\.o_proj\.(qweight|scales)$/, /\.g_idx$/],
     ['llama-3.2-1b-bnb-4bit', /self_attn\.o_proj\.weight(\.(absmax|quant_map|nested_absmax))?$/, /\.quant_state\./],

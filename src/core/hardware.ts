@@ -175,19 +175,18 @@ export function measuredSetup(m: Machine, b: Bench | null, count = Infinity): (S
     })
     .sort((x, y) => y.bandwidth - x.bandwidth);
   if (!all.length) return null;
-  // A limit for some of the GPUs must hold for every choice, so each number is the sum of the highest ones.
+  // A limit for some of the GPUs must hold for every choice, so each number is the sum of the highest ones. macOS recommends how
+  // much memory the GPU should use at most. Otherwise all of it counts, because how much an engine takes is up to its settings.
   const top = (v: number[]) =>
     v
       .sort((x, y) => y - x)
       .slice(0, count)
       .reduce((x, y) => x + y, 0);
-  const memory = top(all.map(x => x.gpu.memory));
   return {
     gpus: all.slice(0, count).map(x => x.gpu),
     bandwidth: top(all.map(x => x.bandwidth)),
     flops: all.every(x => x.flops !== null) ? top(all.map(x => x.flops!)) : null,
-    memory,
-    usable: all.every(x => x.usable) ? top(all.map(x => x.usable!)) / memory : 0.9,
+    memory: top(all.map(x => x.usable ?? x.gpu.memory)),
   };
 }
 

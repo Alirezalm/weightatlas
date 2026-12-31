@@ -39,7 +39,7 @@ npm run dev                        # live reload, but without the local server
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
 - `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
 - `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
-- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/bench.test.ts` takes about 8 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 4 seconds because of one large matrix. The other files take 2 seconds or less.
+- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/bench.test.ts` takes about 8 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 4 seconds because of one large matrix, and `test/arch.test.ts` about 3 seconds because it loads every published model. The other files take 2 seconds or less.
 
 ## Layout
 
@@ -54,7 +54,7 @@ npm run dev                        # live reload, but without the local server
 
 How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
 
-How an estimate flows: `arch.ts` has an adapter for each supported `model_type`. It gives every tensor a role and every layer an attention window, and checks the sizes in the config against the tensors. If something does not fit, it returns the reason as a sentence, and the app shows it instead of an estimate. `perf.ts` turns the result into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it.
+How an estimate flows: `arch.ts` has an adapter for each supported `model_type`. It gives every tensor a role and every layer an attention window, and checks the sizes in the config against the tensors. If something does not fit, it returns the reason as a sentence, and the app shows it instead of an estimate. `perf.ts` turns the result into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it. In `test/bounds.test.ts`, simulated engines try to beat the limits. Extend it when a limit changes.
 
 To support another architecture:
 

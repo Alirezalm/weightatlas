@@ -1,7 +1,7 @@
 /** A running inference server: live metrics, a load test, and what holds it back. */
 import { fingerprint } from '../core/discover.ts';
 import { count, pct, plural } from '../core/format.ts';
-import { estimate } from '../core/perf.ts';
+import { cacheBits, estimate, type Load } from '../core/perf.ts';
 import {
   bestWithin,
   diagnose,
@@ -18,7 +18,7 @@ import { h } from './dom.ts';
 import { advice, block, duration, noSpeed } from './hardware.ts';
 import { api, box, KEEP } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
-import { gpuCount, hardware } from './scenario.ts';
+import { cachePrecision, gpuCount, hardware, onlyMemory, servedCache } from './scenario.ts';
 import { rateText, shapeOf } from './speed.ts';
 
 interface LoadState {
@@ -438,12 +438,15 @@ export class ServerView {
     const entry = app.entries.find(e => fingerprint(e) === r.files),
       shape = entry ? shapeOf(entry) : null,
       setup = hardware()?.setup,
+      cache = servedCache(r.before),
+      reported = r.before?.config.cache_dtype,
       local = /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(r.plan.url);
     const key = JSON.stringify([
       r,
       typeof shape,
       shape === null,
       setup ?? [box.machine?.gpus.length, box.bench, box.benching, box.error],
+      cache,
       st.ttft,
       st.itl,
       app.entries.length,
@@ -451,9 +454,18 @@ export class ServerView {
     ]);
     if (key === this.resultKey || (this.result.contains(document.activeElement) && document.activeElement?.tagName === 'SELECT')) return;
     this.resultKey = key;
-    const ok = shape && typeof shape !== 'string' && setup && local ? shape : null,
-      est = (u: number, prompt: number, output: number) =>
-        ok ? estimate(ok, setup!, { precision: 'stored', prompt: Math.round(prompt), output: Math.round(output), users: u }) : null;
+    const ready = shape && typeof shape !== 'string' && setup && local ? shape : null,
+      ok = cache === null ? null : ready,
+      load = (u: number, prompt: number, output: number): Load => ({
+        precision: 'stored',
+        cache: cache!,
+        prompt: Math.round(prompt),
+        output: Math.round(output),
+        users: u,
+      }),
+      // With fewer bits in the cache, engines can also compute with fewer bits. The benchmark measures only 16.
+      hw = ok && setup ? { ...setup, flops: cacheBits(ok, cache!) < 16 ? null : setup.flops } : null,
+      est = (u: number, prompt: number, output: number) => (ok && hw ? estimate(ok, hw, load(u, prompt, output)) : null);
     const L = r.levels,
       best = bestWithin(L, { ttft: st.ttft / 1000, perToken: st.itl / 1000 }),
       e = L.map(l => est(l.users, l.prompt || r.plan.prompt, l.output || r.plan.output)),
@@ -512,7 +524,12 @@ export class ServerView {
       app.entries.map(x => h('option', { value: fingerprint(x) }, x.name)),
     );
     pick.value = entry ? r.files : '';
-    const gpus = ok ? gpuCount('server-gpus') : null;
+    const gpus = ready ? gpuCount('server-gpus') : null,
+      kv = !ready
+        ? null
+        : reported === undefined
+          ? h('span', { class: 'field' }, h('span', { class: 'muted' }, 'KV cache'), cachePrecision(ready))
+          : h('span', { class: 'muted' }, `KV cache: ${ok ? `${cacheBits(ok, cache!)}-bit, the server reports ${reported}` : reported}`);
     // The results are not redrawn while a list is open, and a list with focus counts as open.
     gpus?.addEventListener('change', () => (document.activeElement as HTMLElement).blur());
     const done = !this.load?.running,
@@ -522,12 +539,16 @@ export class ServerView {
           ? `No roofline for this checkpoint. ${shape}`
           : !entry
             ? 'Select the checkpoint the server runs to compare with the roofline.'
-            : '';
+            : shape === null
+              ? 'Reading the model…'
+              : cache === null
+                ? `No roofline, because the KV cache type ${reported} is not supported.`
+                : ((ok && e[0] && onlyMemory(e[0], ok, load(1, 1, 1))) ?? '');
     this.result.replaceChildren(
       block(
         'Bottleneck analysis',
         '',
-        h('p', { class: 'against' }, h('span', { class: 'muted' }, 'Roofline for'), pick, gpus),
+        h('div', { class: 'against' }, h('span', { class: 'muted' }, 'Roofline for'), pick, gpus, kv),
         why ? h('p', { class: 'muted' }, why) : setup ? null : noSpeed(),
         done
           ? advice(diagnose(L, est, local ? box.machine : null, r.before, r.after))
@@ -567,6 +588,13 @@ export class ServerView {
           ),
         ),
         h('div', { class: 'keys' }, lineKey('s1', 'measured'), ok ? lineKey('limit', 'roofline') : null),
+        ok
+          ? h(
+              'p',
+              { class: 'muted' },
+              'For ITL, the roofline is the time of one step that serves all requests. A server that lets some of them wait can be faster than that.',
+            )
+          : null,
         h(
           'div',
           { class: 'scroll' },

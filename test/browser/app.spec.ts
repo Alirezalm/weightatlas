@@ -12,6 +12,7 @@ import {
   pretendGpu,
   Q8,
   reached,
+  reloadWith,
   section,
   tab,
   test,
@@ -138,6 +139,117 @@ test('speed limit from a measured GPU', async ({ page }) => {
   await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
+test('the KV cache precision counts on every page', async ({ page }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const cache = page.getByRole('group', { name: 'KV cache precision' }),
+    result = page.locator('.page-host');
+  await expect(cache.getByRole('button', { pressed: true })).toHaveText('16');
+  await expect(result).toContainText('TTFT, lower bound');
+  await expect(result).not.toContainText('16-bit arithmetic');
+  await cache.getByRole('button', { name: '8', exact: true }).click();
+  // By hand: with half the cache of the test above, a step reads 45,114,368 + 1,152 × 6,144 bytes in 522 µs. 27.4 ms for the
+  // prompt and 255 steps are 160 ms for 256 tokens. Some engines also calculate with 8 bits then, and the benchmark did not.
+  await expect(result).toContainText('1,595 tokens/sper request, TTFT included, upper bound for 16-bit arithmetic');
+  await expect(result).toContainText('160 msend-to-end latency for 256 output tokens, lower bound for 16-bit arithmetic');
+
+  await section(page, 'Models').click();
+  await page.getByLabel('Lenses').getByText('Memory traffic').click();
+  await expect(page.getByLabel('Workload')).toContainText('KV cache, 8-bit 7.08 MB');
+  await expect(page.getByLabel('Workload')).toContainText('1,595 tok/s');
+  await expect(page.getByLabel('Details')).toContainText('One sequence, 8-bit KV cache.');
+});
+
+test('says what does not fit in memory', async ({ page, serve }) => {
+  const s = await serve(async folder => {
+      await writeLlama(join(folder, 'llama'));
+      return [folder];
+    }),
+    result = page.locator('.page-host');
+  await page.goto(s.link);
+  await expect(model(page, 'llama')).toBeVisible();
+  // The weights are 13,664 numbers of 4 bytes, 54,656 bytes. The cache of a request holds 1,279 tokens of 128 bytes, 163,712 bytes.
+  for (const [memory, users, text] of [
+    [40e3, 1, 'Out of memory: the weights need 54.7 KB, and only 40.0 KB are available.'],
+    [100e3, 1, 'Out of memory: the weights fit, but not the KV cache of a request of this length.'],
+    [250e3, 1, 'At most 1 request of this length fits in GPU memory.'],
+    [250e3, 2, 'Out of memory at concurrency 2: at most 1 request of this length fits.'],
+    [600e3, 4, 'Out of memory at concurrency 4: at most 3 requests of this length fit.'],
+  ] as const) {
+    await page.unrouteAll();
+    await pretendGpu(page, [{ ...GPU, memory }], BENCH);
+    await reloadWith(page, 'speed', { users });
+    await section(page, 'Roofline').click();
+    await expect(result).toContainText(text);
+  }
+});
+
+test('a checkpoint that engines compute with 8 bits has no limit for compute', async ({ page, serve }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  const s = await serve(async folder => {
+    await writeLlama(join(folder, 'fp8'), { quantization_config: { quant_method: 'fp8' } });
+    return [folder];
+  });
+  await page.goto(s.link);
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  await expect(result).toContainText('TTFT, unknown');
+  await expect(result).toContainText('The limits count only memory traffic. Engines compute this checkpoint with fewer than 16 bits');
+  await expect(result.getByRole('heading', { name: 'Roofline' })).toHaveCount(0); // No diagram without a ceiling for compute.
+  await page.getByRole('group', { name: 'Weight precision' }).getByRole('button', { name: '16' }).click();
+  await expect(result).toContainText('TTFT, lower bound');
+  await expect(result.getByRole('heading', { name: 'Roofline' })).toBeVisible();
+});
+
+test('the roofline of a server uses the KV cache that the server reports', async ({ page, serve }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  const s = await serve(async folder => {
+    await writeLlama(join(folder, 'llama'));
+    return [folder];
+  });
+  /** The page after a load test with this cache type. The server is not needed for that. */
+  const results = async (cache: string | null) => {
+    const p = (x: number) => ({ p50: x, p95: x }),
+      gpu = { util: 90, memUtil: null, power: null, memUsed: null, slowed: [] },
+      size = { prompt: 512, output: 128 };
+    await reloadWith(page, 'run', {
+      plan: { url: 'http://localhost:8000', model: 'llama', ...size, users: [1], vocab: 100 },
+      levels: [{ users: 1, requests: 8, failed: 0, seconds: 5, ...size, total: 637_500, ttft: p(1e-5), itl: p(2e-6), perToken: 2e-6, gpu }],
+      before: { t: 0, engine: 'vLLM', config: cache === null ? {} : { cache_dtype: cache }, preemptions: null },
+      after: null,
+      at: 0,
+      engine: 'vLLM',
+      files: '',
+    });
+    await section(page, 'Serving').click();
+    await page.getByLabel('Model files').selectOption({ label: 'llama' });
+  };
+  const host = page.locator('.page-host'),
+    share = host.locator('tbody td').nth(2);
+  await page.goto(s.link);
+  await expect(model(page, 'llama')).toBeVisible();
+  // By hand. A pass reads 10,464 weights of 4 bytes. The 127 steps after the prompt read 576 tokens on average, 128 bytes each
+  // with 16 bits. With the 24.2 µs that 1 TFLOPS needs for the prompt, 128 tokens take 171 µs.
+  await results('auto');
+  await expect(host).toContainText('KV cache: 16-bit, the server reports auto');
+  await expect(share).toHaveText('85.1%');
+  // With half of the cache and without a limit for compute: 128 × 41,856 + 127 × 36,864 bytes, 100 µs.
+  await results('fp8');
+  await expect(host).toContainText('KV cache: 8-bit, the server reports fp8');
+  await expect(host).toContainText('The limits count only memory traffic. With this KV cache, engines can compute with fewer than 16 bits');
+  await expect(share).toHaveText('50%');
+
+  await results('octave_k3v4');
+  await expect(host).toContainText('No roofline, because the KV cache type octave_k3v4 is not supported.');
+  await expect(share).toHaveText('–');
+  // Other servers do not report it, so the user has to say what it is.
+  await results(null);
+  await expect(share).toHaveText('85.1%');
+  await page.getByRole('group', { name: 'KV cache precision' }).getByRole('button', { name: '4-bit' }).click();
+  await expect(share).toHaveText('38.3%');
+});
+
 test('speed limits need a benchmark, a spec sheet is not enough', async ({ page }) => {
   await pretendGpu(page, [{ ...GPU, spec: { bandwidth: 3350e9, flops: 989.5e12 } }], null);
   await page.route('**/api/bench', route => route.fulfill({ json: BENCH }));
@@ -260,10 +372,11 @@ test('the side panel counts the cache like the estimate, and does not guess it f
   });
   await page.goto(s.link);
   const details = page.getByLabel('Details');
-  // 2 heads of 16 for keys and for values, 2 bytes each: 128 bytes per token in the only layer.
+  // 2 heads of 16 for keys and for values, 2 bytes each: 128 bytes per token in the only layer. With a window of 512 tokens, the
+  // next token needs 511 earlier ones.
   for (const [name, cache] of [
     ['full', '1.05 MB'],
-    ['window', '65.5 KB'],
+    ['window', '65.4 KB'],
   ]) {
     await model(page, name).click();
     await expect(details).toContainText('8,192 tokens');

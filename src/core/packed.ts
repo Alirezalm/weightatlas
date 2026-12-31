@@ -55,6 +55,16 @@ function symmetric(config: Config): boolean {
   return q?.sym === true || (groups.length > 0 && groups.every(g => g.weights?.symmetric !== false));
 }
 
+/**
+ * Whether engines also quantize what the weights are multiplied with, and so calculate with 8 or 4 bits. With other formats,
+ * such as GPTQ, AWQ, NF4 and MLX, they unpack the weights and calculate with 16 bits.
+ */
+export function quantizedMath({ config, tensors }: { config: Config; tensors: { dtype: string }[] }): boolean {
+  const q = config?.quantization_config,
+    groups = Object.values(q?.config_groups ?? {}) as { input_activations?: object | null }[];
+  return q?.quant_method === 'fp8' || !!q?.load_in_8bit || groups.some(g => g.input_activations) || tensors.some(t => /^F8_/.test(t.dtype));
+}
+
 /** GPTQ packs along the inputs and AWQ along the outputs. Both store the weight transposed. */
 function gptqOrAwq(w: RawTensor, base: string, find: Find, config: Config): Packing {
   const outputs = find(`${base}.scales`)?.shape[1],
