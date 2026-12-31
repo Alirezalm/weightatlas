@@ -3,6 +3,8 @@ import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
 import type { Tensor } from '../core/model.ts';
 import { loadedParams } from '../core/perf.ts';
+import { byChange } from '../core/report.ts';
+import { identical } from '../core/scan.ts';
 import { MAX_SIDE, type Spectrum } from '../core/spectrum.ts';
 import { cachePerToken, COMPONENTS, componentOf } from '../core/structure.ts';
 import { app } from './app.ts';
@@ -116,21 +118,23 @@ function modelPanel(): Node[] {
   }
   if (c) {
     const d = [...c.diff],
-      same = d.filter(x => x[1].changed === 0).length;
+      same = d.filter(x => identical(x[1])).length,
+      changed = d.filter(x => x[1].changed > 0).length,
+      open = d.length - same - changed;
     out.push(
       section(
         `Compared with ${c.model.name}`,
         rows([
           ['Tensors matched', `${c.pairs.size} of ${m.tensors.length}`],
           ['Identical', String(same)],
-          ['Changed', String(d.length - same)],
+          ['Changed', String(changed)],
+          ...(open ? [['Unknown because of NaN or ∞', String(open)] as [string, string]] : []),
         ]),
         h('h4', { class: 'sub' }, 'Changed most'),
         h(
           'div',
           { class: 'list' },
-          d
-            .sort((a, b) => b[1].relative - a[1].relative)
+          byChange(d)
             .slice(0, 5)
             .map(([n, x]) => link(m.byName.get(n)!, pct(x.relative))),
         ),
@@ -348,8 +352,8 @@ function tensorPanel(t: Tensor): Node[] {
     out.push(
       section(
         `Change to ${c!.model.name}`,
-        d.changed === 0
-          ? note('Bitwise identical values.')
+        identical(d)
+          ? note('All values are equal.')
           : rows([
               ['Relative change', pct(d.relative)],
               ['SQNR', db(d.sqnr)],
@@ -493,7 +497,6 @@ function spectrumSection(t: Tensor): HTMLElement {
           ['Above noise edge', String(s.aboveNoise)],
           ['Largest singular value', num(s.values[0])],
         ]),
-        s.sampled < 1 ? note(`Estimated from ${pct(s.sampled)} of the long side.`) : null,
       );
     return h(
       'button',
@@ -519,6 +522,8 @@ function spectrumSection(t: Tensor): HTMLElement {
     note(
       other ? 'A low-rank delta is the signature of a merged LoRA adapter.' : 'Singular value spectrum and effective rank of the matrix.',
     ),
+    // The number of multiplications, which takes 10 seconds or more.
+    (t.params * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
     h('div', { class: 'buttons' }, block('W', null), other && changed !== 0 ? block('ΔW', other) : null),
   );
 }

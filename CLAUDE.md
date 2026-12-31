@@ -38,7 +38,7 @@ npm run dev                        # live reload, but without the local server
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
 - `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
 - `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
-- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. The other files take 2 seconds or less.
+- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/core.test.ts` takes about 4 seconds because of one large matrix. The other files take 2 seconds or less.
 
 ## Layout
 
@@ -85,6 +85,7 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 
 - The server listens on `127.0.0.1` only and rejects foreign `Host` headers.
 - Model files are addressed by index. Absolute paths never reach the browser.
-- Every action is a POST request with the `X-Weight-Atlas` header, which other websites cannot send.
+- Every `/api` request needs the access token in the `X-Weight-Atlas` header, which other websites cannot send. Actions are POST requests.
+- The token is random for every start and part of the printed link. Never put it on a command line, because other users can read those, or in the path or query of a URL. The link uses `127.0.0.1`, because Chrome tries `::1` first for `localhost`, and there another user could listen.
 - API keys stay in memory. Never write them to disk, `localStorage`, or logs.
 - The app contacts no server except the inference server the user enters.

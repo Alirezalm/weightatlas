@@ -1,73 +1,7 @@
-/** Runs the built app in a real browser. Run `npm run build` first. */
-import { test as base, expect, type Locator, type Page } from '@playwright/test';
-import type { Bench, Gpu } from '../../src/core/hardware.ts';
-
-const Q8 = 'model.layers.8.self_attn.q_proj.weight';
-
-/** Every test also fails on a console error, an uncaught exception, or an error message in the app. */
-const test = base.extend({
-  page: async ({ page }, use) => {
-    const errors: string[] = [];
-    page.on('console', m => {
-      if (m.type() === 'error') errors.push(`console: ${m.text()}`);
-    });
-    page.on('pageerror', e => errors.push(`uncaught: ${e.message}`));
-    await use(page);
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
-    for (const text of await page.locator('.error:visible').allInnerTexts()) errors.push(`shown in the app: ${text}`);
-    expect(errors).toEqual([]);
-  },
-});
-
-const tab = (page: Page, name: string) => page.locator('.tabs').getByRole('button', { name });
-const section = (page: Page, name: string) => page.getByRole('navigation', { name: 'Sections' }).getByRole('button', { name });
-
-async function openDemo(page: Page): Promise<void> {
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Load demo model' }).click();
-  await expect(page).toHaveTitle('demo-base · Weight Atlas');
-  // The badge counts critical findings and warnings, so it reaches 3 only when the scan has found all planted defects.
-  await expect(page.locator('[data-view=findings] .badge')).toHaveText('3');
-  await expect(page.getByRole('status')).toBeHidden();
-}
-
-async function compareWithTuned(page: Page): Promise<void> {
-  await page.getByLabel('Compare with').selectOption({ label: 'demo-finetuned (49.3 MB)' });
-  await expect(page.getByLabel('Color by').locator('option', { hasText: 'Relative change' })).toHaveCount(1);
-  await expect(page.getByRole('status')).toBeHidden();
-}
-
-/** Replaces the GPU of this machine, so estimates can be tested on any machine. Everything else is read as usual. */
-async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null): Promise<void> {
-  await page.route('**/api/machine', async route => {
-    const response = await route.fetch();
-    const { machine } = await response.json();
-    await route.fulfill({ response, json: { machine: { ...machine, gpus }, bench } });
-  });
-}
-
-/** The table cell of one tensor in the column with this title. */
-async function cell(page: Page, tensor: string, column: string): Promise<Locator> {
-  await page.getByLabel('Filter tensors').fill(tensor);
-  const titles = page.locator('thead th');
-  await expect(titles.filter({ hasText: column })).toHaveCount(1);
-  const at = (await titles.allInnerTexts()).findIndex(t => t.includes(column));
-  return page.locator('tbody tr', { hasText: tensor }).locator('th, td').nth(at);
-}
-
-/** A canvas that failed to draw is one flat color. */
-const colors = (canvas: Locator) =>
-  canvas.evaluate((c: HTMLCanvasElement) => {
-    const copy = document.createElement('canvas');
-    copy.width = c.width;
-    copy.height = c.height;
-    const g = copy.getContext('2d')!;
-    g.drawImage(c, 0, 0);
-    return new Set(new Uint32Array(g.getImageData(0, 0, c.width, c.height).data.buffer)).size;
-  });
+import { BENCH, cell, colors, compareWithTuned, expect, GPU, openApp, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
 
 test('home page', async ({ page }) => {
-  await page.goto('/');
+  await openApp(page);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Inspect LLM weights and inference cost');
   await expect(page.getByRole('button', { name: 'Open folder' })).toBeEnabled();
 });
@@ -103,7 +37,12 @@ test('comparing two models', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base and demo-finetuned');
   await expect(page.locator('.stage-host')).toContainText('111 tensors match by name and shape');
 
-  // The demo adapter changes the q and o projections from layer 6 on, and nothing else.
+  // The demo adapter changes the q and o projections from layer 6 on, and nothing else. One tensor holds 16 NaN.
+  const details = page.getByLabel('Details');
+  await tab(page, 'Atlas').click();
+  await expect(details).toContainText('Identical98');
+  await expect(details).toContainText('Changed12');
+  await expect(details).toContainText('Unknown because of NaN or ∞1');
   await tab(page, 'Tensors').click();
   await expect(await cell(page, Q8, 'Relative change')).toHaveText(/^[1-9][\d.]*%$/);
   await expect(await cell(page, 'model.layers.8.self_attn.k_proj.weight', 'Relative change')).toHaveText('0%');
@@ -127,6 +66,25 @@ test('looking inside a tensor', async ({ page }) => {
   await expect(heatmap).toBeHidden();
 });
 
+test('singular values of a matrix', async ({ page }) => {
+  await openDemo(page);
+  await compareWithTuned(page);
+  const select = async (tensor: string) => {
+      await page.getByLabel('Filter tensors').fill(tensor);
+      await page.getByLabel('Filter tensors').press('Enter');
+    },
+    details = page.getByLabel('Details');
+  // The demo adapter adds four directions to this matrix, and nothing else.
+  await select(Q8);
+  await details.getByRole('button', { name: 'Compute SVD of ΔW' }).click();
+  await expect(details).toContainText('Rank for 90% energy4 of 256');
+  await expect(details).toContainText('Above noise edge4');
+
+  await select('model.layers.7.self_attn.v_proj.weight');
+  await details.getByRole('button', { name: 'Compute SVD of W', exact: true }).click();
+  await expect(details).toContainText('16 values are NaN or infinity, so the matrix has no singular values');
+});
+
 test('every section', async ({ page }) => {
   await openDemo(page);
   const title = page.getByRole('heading', { level: 1 });
@@ -148,8 +106,7 @@ test('every section', async ({ page }) => {
 });
 
 test('speed limit from a measured GPU', async ({ page }) => {
-  const gpu: Gpu = { index: 0, name: 'Test GPU', vendor: 'nvidia', memory: 80e9, spec: null };
-  await pretendGpu(page, [gpu], { gpuBandwidth: 100e9, gpuFlops: 1e12, at: 0, notes: [] });
+  await pretendGpu(page, [GPU], BENCH);
   await openDemo(page);
   await section(page, 'Roofline').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base');
@@ -158,6 +115,9 @@ test('speed limit from a measured GPU', async ({ page }) => {
   // By hand, for 1,024 prompt and 256 output tokens: a step reads all weights except the embedding table, 45,114,368 bytes,
   // and the KV cache of 1,152 tokens on average, 12,288 bytes each. The sum divided by 100 GB/s is 593 µs.
   await expect(result).toContainText('the slower one sets the step time: 590 µs, memory-bound');
+  // The prompt takes 1,024 × 26,751,488 operations, 27.4 ms at 1 TFLOPS, and yields the first token. 255 steps follow.
+  await expect(result).toContainText('179 msend-to-end latency for 256 output tokens, lower bound');
+  await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
 test('no speed limit without a GPU', async ({ page }) => {

@@ -5,7 +5,7 @@ const wanted = (n: string) => n.endsWith('.safetensors') || n === 'config.json' 
 const SKIP = /^(node_modules|\.git|\.venv|venv|__pycache__)$/;
 const found = (path: string, file: File): FoundFile => ({
   path,
-  desc: { kind: 'file', name: file.name, size: file.size, mtime: file.lastModified, file },
+  desc: { kind: 'file', id: crypto.randomUUID(), name: file.name, size: file.size, mtime: file.lastModified, file },
 });
 
 /** Resolves to null when the user cancels. */

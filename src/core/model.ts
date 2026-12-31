@@ -1,6 +1,6 @@
 /** A model: tensors from all shards, with quantized parts folded into one logical tensor. */
 import { dtypeKind } from './dtype.ts';
-import type { ModelEntry } from './discover.ts';
+import { fingerprint, type ModelEntry } from './discover.ts';
 import { readHeader, type RawTensor } from './safetensors.ts';
 import { readText, type SourceDesc } from './source.ts';
 
@@ -140,7 +140,7 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
     config,
     metadata,
     issues,
-    fingerprint: entry.files.map(f => `${f.name}:${f.size}:${f.mtime}`).join('|'),
+    fingerprint: fingerprint(entry),
   };
 }
 

@@ -58,14 +58,18 @@ const MODELS: [string, Model][] = [
 ];
 test('costs of single tensors add up to the estimate of the whole model', () => {
   for (const [name, m] of MODELS)
-    for (const users of [1, 7])
+    for (const [users, prompt] of [
+      [1, 200],
+      [7, 200],
+      [7, 30], // The reply leaves the sliding window of 50 tokens.
+    ])
       for (const precision of ['stored', 4] as const) {
         const s = modelShape(m) as Shape,
-          l: Load = { precision, prompt: 200, output: 40, users },
+          l: Load = { precision, prompt, output: 40, users },
           c = [...tensorCosts(m, s, l).values()],
           e = estimate(s, hw, l);
         const near = (a: number, b: number, what: string) =>
-          assert.ok(Math.abs(a - b) <= 1e-9 * b, `${name}, ${users} users, ${what}: ${a} is not ${b}`);
+          assert.ok(Math.abs(a - b) <= 1e-9 * b, `${name}, ${users} users, prompt ${prompt}, ${what}: ${a} is not ${b}`);
         near(
           c.reduce((a, x) => a + x.read, 0),
           e.bytesPerStep,
@@ -78,7 +82,7 @@ test('costs of single tensors add up to the estimate of the whole model', () => 
         );
         near(
           c.reduce((a, x) => a + x.cache, 0),
-          users * cacheBytes(s, 240),
+          users * cacheBytes(s, prompt + 40),
           'cache',
         );
         near(
@@ -86,6 +90,7 @@ test('costs of single tensors add up to the estimate of the whole model', () => 
           e.bytesPerStep,
           'parts',
         );
+        near(readParts(tensorCosts(m, s, l)).find(x => x.id === 'kv')!.bytes, e.cachePerStep, 'cache per step');
       }
 });
 

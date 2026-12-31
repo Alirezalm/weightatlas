@@ -2,13 +2,14 @@
 import type { Bench, Live, Machine } from '../core/hardware.ts';
 import type { Setup } from '../core/perf.ts';
 import { app } from './app.ts';
+import { auth } from './auth.ts';
 
 export async function api<T>(path: string, body: unknown = {}): Promise<T> {
   let r: Response;
   try {
     r = await fetch(`/api/${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Weight-Atlas': '1' },
+      headers: { 'Content-Type': 'application/json', ...auth() },
       body: JSON.stringify(body),
     });
   } catch {

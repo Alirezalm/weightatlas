@@ -1,12 +1,14 @@
 /** Local-only file server: the built app plus byte ranges of the model files that were found. */
+import { timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
 import type { FoundFile } from '../core/discover.ts';
 import type { Bench, Machine } from '../core/hardware.ts';
-import type { SourceDesc } from '../core/source.ts';
+import { NO_ACCESS, TOKEN_HEADER, type SourceDesc } from '../core/source.ts';
 import { runBench } from './bench.ts';
+import { describeFile } from './fs-source.ts';
 import { readLive, readMachine } from './machine.ts';
 import { LoadTest, readMetrics } from './serving.ts';
 
@@ -30,12 +32,30 @@ async function body(req: IncomingMessage): Promise<any> {
   return s ? JSON.parse(s) : {};
 }
 
-export function makeServer(webRoot: string, files: FoundFile[]): Server {
+/** Everything below /api needs the token. The app itself does not, because it has to tell how to get access. */
+export function makeServer(webRoot: string, files: FoundFile[], token: string): Server {
+  const secret = Buffer.from(token);
+  const allowed = (req: IncomingMessage) => {
+    const given = Buffer.from(String(req.headers[TOKEN_HEADER.toLowerCase()]));
+    return given.length === secret.length && timingSafeEqual(given, secret);
+  };
   // Files are addressed by index only, so a request can never name a path on disk.
-  const list = files.map((f, i) => {
-    const { name, size, mtime } = f.desc;
-    return { path: f.path, desc: { kind: 'http', name, size, mtime, url: `/api/file/${i}` } satisfies SourceDesc };
-  });
+  const current = async (i: number) => {
+    const d = files[i]?.desc;
+    return d?.kind === 'fs' ? describeFile(d.path) : null;
+  };
+  // The URL names the version that was listed. A page must not mix it with one that was written later.
+  const version = (d: SourceDesc) => `${d.size}-${d.mtime}`;
+  const list = async () => {
+    const now = await Promise.all(files.map((_, i) => current(i)));
+    return files.flatMap((f, i) => {
+      const d = now[i];
+      if (!d) return [];
+      const { id, name, size, mtime } = d;
+      const desc: SourceDesc = { kind: 'http', id, name, size, mtime, url: `/api/file/${i}?v=${version(d)}`, token };
+      return [{ path: f.path, folder: f.folder, chosen: f.chosen, desc }];
+    });
+  };
   let machine: Promise<Machine> | null = null,
     bench: Promise<Bench> | null = null,
     measured: Bench | null = null;
@@ -80,11 +100,20 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
     };
     // Rejecting foreign Host headers stops other websites from reaching us through DNS rebinding.
     if (!LOCAL.test(req.headers.host ?? '')) return fail(403, 'Forbidden');
-    const name = /^\/api\/(.+)$/.exec(req.url ?? '')?.[1] ?? '',
+    let path: string, wanted: string | null;
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      path = url.pathname;
+      wanted = url.searchParams.get('v');
+    } catch {
+      return fail(400, 'Bad path');
+    }
+    // Everything below uses this path. A check of req.url would miss other spellings, such as /x/../api/files.
+    if (path.startsWith('/api/') && !allowed(req))
+      return void res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: NO_ACCESS }));
+    const name = /^\/api\/(.+)$/.exec(path)?.[1] ?? '',
       act = req.method === 'POST' && Object.hasOwn(actions, name) ? actions[name] : undefined;
     if (act) {
-      // Browsers do not let other websites send this header without permission, which is never given.
-      if (req.headers['x-weight-atlas'] !== '1') return fail(403, 'Forbidden');
       try {
         const r = JSON.stringify(await act(await body(req)));
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(r);
@@ -96,19 +125,14 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method not allowed');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    let path: string;
-    try {
-      path = new URL(req.url ?? '/', 'http://localhost').pathname;
-    } catch {
-      return fail(400, 'Bad path');
-    }
 
     if (path === '/api/files')
-      return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(list));
+      return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(await list()));
     const hit = /^\/api\/file\/(\d+)$/.exec(path);
     if (hit) {
-      const desc = files[Number(hit[1])]?.desc;
-      if (desc?.kind !== 'fs') return fail(404, 'Not found');
+      const desc = await current(Number(hit[1]));
+      if (!desc) return fail(404, 'Not found');
+      if (wanted !== version(desc)) return fail(409, 'The file has changed');
       const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
       const start = m ? Number(m[1]) : 0,
         end = m ? Math.min(Number(m[2]), desc.size - 1) : desc.size - 1;

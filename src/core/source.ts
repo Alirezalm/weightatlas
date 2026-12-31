@@ -1,9 +1,18 @@
 /** Random-access byte sources. Descriptors are structured-cloneable so workers can reopen them. */
 
-export type SourceDesc =
-  | { kind: 'file'; name: string; size: number; mtime: number; file: Blob }
-  | { kind: 'http'; name: string; size: number; mtime: number; url: string }
-  | { kind: 'fs'; name: string; size: number; mtime: number; path: string };
+interface FileInfo {
+  /** Differs for every file on this machine, even when name, size and time are the same. */
+  id: string;
+  name: string;
+  size: number;
+  mtime: number;
+}
+export type SourceDesc = FileInfo &
+  ({ kind: 'file'; file: Blob } | { kind: 'http'; url: string; token: string } | { kind: 'fs'; path: string });
+
+/** The local server answers only requests with its access token in this header. Browsers do not let other websites send it. */
+export const TOKEN_HEADER = 'X-Weight-Atlas';
+export const NO_ACCESS = 'No access to this machine. Open the link that Weight Atlas printed in the terminal.';
 
 export type ReadFn = (desc: SourceDesc, start: number, end: number) => Promise<ArrayBuffer>;
 
@@ -11,13 +20,14 @@ const readers: Partial<Record<SourceDesc['kind'], ReadFn>> = {
   file: (d, start, end) => (d as Extract<SourceDesc, { kind: 'file' }>).file.slice(start, end).arrayBuffer(),
   http: async (d, start, end) => {
     if (end <= start) return new ArrayBuffer(0);
+    const { url, token } = d as Extract<SourceDesc, { kind: 'http' }>;
     // Under heavy parallel load Chrome sometimes cancels every new worker request for a few
     // milliseconds. Reads are idempotent, so wait it out instead of losing the tensor.
     for (let attempt = 0; ; attempt++) {
       let res: Response;
       try {
-        res = await fetch((d as Extract<SourceDesc, { kind: 'http' }>).url, {
-          headers: { Range: `bytes=${start}-${end - 1}` },
+        res = await fetch(url, {
+          headers: { Range: `bytes=${start}-${end - 1}`, [TOKEN_HEADER]: token },
           cache: 'no-store',
         });
         if (res.status === 206) return await res.arrayBuffer();
@@ -26,6 +36,8 @@ const readers: Partial<Record<SourceDesc['kind'], ReadFn>> = {
         await new Promise(r => setTimeout(r, 20 * 2 ** attempt));
         continue;
       }
+      if (res.status === 401) throw new Error(NO_ACCESS);
+      if (res.status === 409) throw new Error(`${d.name} has changed on disk. Reload the page to read it again.`);
       throw new Error(`Range read failed (${res.status}) for ${d.name}`);
     }
   },

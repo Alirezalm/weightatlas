@@ -89,7 +89,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     n => `${plural(n, 'tensor')} constant`,
     'Every value is the same, so this tensor probably never trained.',
     pick(
-      (s, t) => s.min === s.max && s.min !== 0 && t.params > 1,
+      (s, t) => s.min === s.max && s.min !== 0 && s.nan + s.inf === 0 && t.params > 1,
       s => `all values ${num(s.min)}`,
     ),
   );

@@ -11,7 +11,7 @@
 - **Model diff**: relative change, SQNR and cosine distance between two checkpoints, for example a base model and its fine-tuned or quantized version.
 - **Checkpoint validation**: NaN and Inf, missing shards, dead rows and columns, duplicate tensors. Also runs in CI from the command line.
 - **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length, concurrency and GPU.
-- **Roofline estimates**: upper bounds for decode throughput and lower bounds for TTFT, including MoE and sliding-window models.
+- **Roofline estimates**: upper bounds for throughput and lower bounds for TTFT and end-to-end latency, including MoE and sliding-window models.
 - **Hardware view**: GPU, CPU, NUMA, interconnect and network, with a benchmark that measures the GPU's roofline.
 - **Serving**: live vLLM metrics, a closed-loop load test, and bottleneck analysis against the roofline.
 
@@ -29,17 +29,23 @@ npm install    # installs the build tools and builds the app
 
 ```sh
 npm start                  # opens your Hugging Face cache
-npm start -- ~/models      # or any folder with .safetensors files
+npm start -- ~/models      # or any folders and .safetensors files
 ```
 
-The app opens at `http://localhost:4747`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
+Folders with the same name are listed with their parent folder, such as `run1/ckpt` and `run2/ckpt`.
+
+On macOS the app opens in your browser. On Linux, open the link that is printed in the terminal, such as `http://127.0.0.1:4747/#token=…`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
+
+The token in the link is new for every start. Without it, other users of the same machine could read your checkpoints through the port. The page keeps it until you close the tab, so use the link again for a second tab.
 
 To run it on a remote GPU server:
 
 ```sh
 npm start -- --no-open --port 4747          # on the server
-ssh -L 4747:localhost:4747 user@server      # on your machine
+ssh -L 4747:127.0.0.1:4747 user@server      # on your machine
 ```
+
+Then open the link from the server's terminal on your machine.
 
 ## Usage
 
@@ -71,7 +77,7 @@ The metrics under **Per decode step** color the atlas by memory traffic, FLOPs o
 
 ![Memory traffic per matrix of Llama 3.2 3B at concurrency 32](docs/cost.png)
 
-**Roofline** gives the full estimate: GPU memory, maximum concurrency, TTFT, decode throughput, throughput against concurrency, and the same workload on other GPUs.
+**Roofline** gives the full estimate: GPU memory, maximum concurrency, throughput, TTFT, end-to-end latency, throughput against concurrency, and the same workload on other GPUs.
 
 ![Roofline estimate for Llama 3.2 3B](docs/speed.png)
 
@@ -94,10 +100,12 @@ The roofline diagram places decode and prefill of the selected model on the ceil
 ### Command line
 
 ```sh
-npm start -- check ./my-model                          # print findings
-npm start -- check ./my-model --baseline ./original    # and compare with another checkpoint
-npm start -- check ./my-model --json > report.json     # all statistics
+npm start -- check ./my-model                                # print findings
+npm start -- check ./my-model --baseline ./original          # and compare with another checkpoint
+npm start -- check ./my-model --json --output report.json    # and save all statistics
 ```
+
+To pass the report to another program, use `npm start --silent -- check ./my-model --json`. Without `--silent`, npm prints two lines of its own before it.
 
 `check` exits with code 1 on a critical finding, so it can gate a CI pipeline. Change this with `--fail-on warning` or `--fail-on never`. Run `npm link` once to get a `weightatlas` command.
 
@@ -128,13 +136,21 @@ Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40
 
 ## How it works
 
-**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. Results are cached in the browser until a file changes.
+**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. The browser keeps the 40 newest results, and scans a file again when it has changed. For files opened from the page, the browser hides their folder, so their results are kept only until the page is closed.
 
 **Roofline model.** A decode step reads all active weights and the KV cache from GPU memory once, and performs a known number of FLOPs. The step time is at least the larger of the two:
 
 ```
 t_step ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
 ```
+
+The prompt is processed in one pass that follows the same rule. It reads all weights except the embedding table and, in an MoE, the experts that no token of the prompt is routed to. This pass already yields the first token, so a request with *n* output tokens takes *n* − 1 further steps. When several requests are in flight, each of them also waits for the prompts of the others:
+
+```
+t_request ≥ concurrency × t_prompt + (n − 1) × t_step
+```
+
+Throughput per request is *n* / t_request. It includes the time for the prompt, so decoding alone can be faster.
 
 Estimates use benchmark results when available, otherwise spec-sheet figures. They assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
 
@@ -149,7 +165,7 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 - **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
 - **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
 - **Quantiles** in the Layers view come from exponent histograms, interpolated within each power of two.
-- **Singular values** are available for matrices whose short side is at most 2048. For very long matrices the long side is sampled, and the result says so.
+- **Singular values** use every value of the matrix. They are available when the short side is at most 2048 and no value is NaN or infinity. A large embedding table can take a few minutes. The noise edge is the largest singular value that random noise of the same size and variance would have.
 
 </details>
 

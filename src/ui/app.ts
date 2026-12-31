@@ -1,6 +1,6 @@
 /** Application state and the background work that fills it. Views subscribe and redraw. */
 import type { Cost } from '../core/cost.ts';
-import { groupModels, type FoundFile, type ModelEntry } from '../core/discover.ts';
+import { byName, groupModels, recognisable, tellApart, type FoundFile, type ModelEntry } from '../core/discover.ts';
 import { findFindings, type Finding, type Severity } from '../core/findings.ts';
 import { METRICS, metricById, metricRange, type Metric } from '../core/metrics.ts';
 import { loadModel, matchTensors, type Model, type Tensor } from '../core/model.ts';
@@ -17,8 +17,8 @@ export interface Compare {
   diff: Map<string, DiffStats>;
 }
 
-/** Bump when Stats or DiffStats change shape. */
-const CACHE = 'v1';
+/** Bump when Stats or DiffStats change shape or meaning. */
+const CACHE = 'v3';
 
 class App {
   entries: ModelEntry[] = [];
@@ -127,12 +127,20 @@ class App {
       .every(w => t.name.toLowerCase().includes(w));
   }
 
+  /** The name without its folders, unless another listed model would then look the same. */
+  shortName(name: string): string {
+    const end = (x: string) => x.slice(x.lastIndexOf('/') + 1).trim();
+    return this.entries.some(e => e.name !== name && end(e.name) === end(name)) ? name : end(name);
+  }
+
   addFiles(files: FoundFile[]): ModelEntry[] {
     const added = groupModels(files);
-    const known = new Set(added.map(e => e.id));
-    this.entries = [...this.entries.filter(e => !known.has(e.id)), ...added].sort((a, b) =>
-      a.name.localeCompare(b.name, 'en', { numeric: true }),
-    );
+    // The same names, sizes and times mean that the same folder was opened again. Its old entries are replaced.
+    const look = (e: ModelEntry) => JSON.stringify([e.location, e.files.map(f => [f.name, f.size, f.mtime])]),
+      again = new Set(added.map(look)),
+      others = this.entries.filter(e => !again.has(look(e)));
+    tellApart(added, others);
+    this.entries = [...others, ...added].sort(byName);
     this.error = added.length
       ? ''
       : 'No .safetensors files found there. If this is a Hugging Face cache folder, start with "weightatlas <folder>" instead: browsers may not follow its symbolic links.';
@@ -193,6 +201,7 @@ class App {
     const model = this.model!;
     await this.batch({
       key: `${CACHE}|scan|${model.fingerprint}`,
+      lasting: recognisable(model.entry),
       label: 'Scanning',
       group: 'scan',
       into: this.stats,
@@ -236,6 +245,7 @@ class App {
       this.changed();
       await this.batch({
         key: `${CACHE}|diff|${a.fingerprint}|${b.fingerprint}`,
+        lasting: recognisable(a.entry) && recognisable(b.entry),
         label: 'Comparing',
         group: 'diff',
         into: diff,
@@ -253,6 +263,7 @@ class App {
 
   private async batch<R>(o: {
     key: string;
+    lasting: boolean;
     label: string;
     group: string;
     into: Map<string, R>;
@@ -289,7 +300,7 @@ class App {
     );
     if (this.progress === progress) this.progress = null;
     if (!o.alive()) return;
-    if (!failed) void cachePut(o.key, o.into);
+    if (!failed) void cachePut(o.key, o.into, o.lasting);
     this.changed();
   }
 

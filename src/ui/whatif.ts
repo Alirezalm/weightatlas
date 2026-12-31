@@ -81,7 +81,11 @@ export function renderWhatIf(versus: boolean): void {
             { class: 'whatif-stats' },
             stat(
               e.fits ? `${rateText(e.perUser)} tok/s` : 'Does not fit',
-              e.fits ? 'per request, upper bound' : e.room <= 0 ? 'weights exceed GPU memory' : `max. concurrency ${e.maxUsers}`,
+              e.fits
+                ? 'per request, TTFT included, upper bound'
+                : e.room <= 0
+                  ? 'weights exceed GPU memory'
+                  : `max. concurrency ${e.maxUsers}`,
             ),
             e.fits
               ? stat(

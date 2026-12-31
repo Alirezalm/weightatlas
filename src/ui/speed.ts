@@ -1,9 +1,9 @@
 /** Best possible speed of a model on a machine, before anything is installed. */
-import type { ModelEntry } from '../core/discover.ts';
+import { fingerprint, type ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { GPU_SPECS } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
-import { attainable, cacheBytes, estimate, modelShape, sweep, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
+import { attainable, estimate, modelShape, sweep, type Estimate, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { block, duration, speed } from './hardware.ts';
@@ -12,21 +12,21 @@ import { lineKey, Plot } from './plot.ts';
 import { Roofline, type Mark } from './roofline.ts';
 import { gpuSelect, hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
 
-const shapes = new Map<string, Shape | string | Promise<void>>();
+const shapes = new WeakMap<ModelEntry, Shape | string | Promise<void>>();
 /** The shape of a listed model, read from its headers the first time. */
 export function shapeOf(e: ModelEntry): Shape | string | null {
-  const s = shapes.get(e.id);
+  const s = shapes.get(e);
   if (s && !(s instanceof Promise)) return s;
   if (!s)
     shapes.set(
-      e.id,
+      e,
       loadModel(e)
         .then(
           m => {
-            shapes.set(e.id, modelShape(m));
+            shapes.set(e, modelShape(m));
           },
           x => {
-            shapes.set(e.id, (x as Error).message);
+            shapes.set(e, (x as Error).message);
           },
         )
         .finally(() => app.changed()),
@@ -121,14 +121,14 @@ export class SpeedView {
         h(
           'div',
           {},
-          h('h1', {}, shape.name.slice(shape.name.lastIndexOf('/') + 1)),
+          h('h1', {}, app.shortName(shape.name)),
           h('p', { class: 'muted' }, `Roofline estimate on ${hw.name}. Memory bandwidth ${speed(hw.setup.bandwidth)}, ${hw.source}.`),
         ),
       ),
       h(
         'div',
         { class: 'stats' },
-        stat(rateText(e.perUser), 'tokens/s', 'per request, upper bound'),
+        stat(rateText(e.perUser), 'tokens/s', 'per request, TTFT included, upper bound'),
         st.users > 1 ? stat(rateText(e.total), 'tokens/s', 'total output throughput, upper bound') : null,
         stat(
           e.prefill === null ? '–' : duration(e.prefill),
@@ -136,9 +136,9 @@ export class SpeedView {
           e.prefill === null ? 'TTFT: run the benchmark in Hardware to estimate it' : 'TTFT, lower bound',
         ),
         stat(
-          duration(st.output * e.perToken + (e.prefill ?? 0)),
+          duration(e.latency),
           '',
-          `end-to-end latency for ${count(st.output)} output tokens, lower bound`,
+          `${st.users > 1 ? 'average ' : ''}end-to-end latency for ${count(st.output)} output tokens, lower bound`,
         ),
       ),
       h(
@@ -165,9 +165,9 @@ export class SpeedView {
           h('span', {}, h('i', { class: 'm-free' }), `free ${bytes(Math.max(0, usable - e.weights - cache))} of ${bytes(usable)} usable`),
         ),
       ),
-      this.step(shape, hw.setup, e.stepCompute, e.bytesPerStep, load.users, e.step),
-      this.roofline(shape, hw, load, entry!.name) ?? '',
-      this.curves(shape, hw.setup, load, e.maxUsers, entry!.name) ?? '',
+      this.step(shape, hw.setup, e),
+      this.roofline(shape, hw, load, fingerprint(entry!)) ?? '',
+      this.curves(shape, hw.setup, load, e.maxUsers, fingerprint(entry!)) ?? '',
       this.others(shape, load),
       h(
         'p',
@@ -177,10 +177,10 @@ export class SpeedView {
     );
   }
 
-  private step(s: Shape, hw: Setup, compute: number | null, total: number, users: number, step: number): HTMLElement {
-    const kv = (users * cacheBytes(s, st.prompt + st.output / 2)) / hw.bandwidth,
-      w = total / hw.bandwidth - kv,
-      max = Math.max(w + kv, compute ?? 0);
+  private step(s: Shape, hw: Setup, e: Estimate): HTMLElement {
+    const kv = e.cachePerStep / hw.bandwidth,
+      w = e.stepMemory - kv,
+      compute = e.stepCompute;
     const line = (name: string, parts: [number, string][], v: number) =>
       h(
         'div',
@@ -189,20 +189,20 @@ export class SpeedView {
         h(
           'span',
           { class: 'time-bar' },
-          parts.map(([p, c]) => h('i', { class: c, style: `width:${(p / max) * 100}%` })),
+          parts.map(([p, c]) => h('i', { class: c, style: `width:${(p / e.step) * 100}%` })),
         ),
         h('b', { class: 'num' }, duration(v)),
       );
     return block(
       'Decode step',
-      `One token for every request in the batch. Memory access and compute overlap, so the slower one sets the step time: ${duration(step)}, ${(compute ?? 0) > w + kv ? 'compute-bound' : 'memory-bound'}.`,
+      `One token for every request in the batch. Memory access and compute overlap, so the slower one sets the step time: ${duration(e.step)}, ${e.limit === 'compute' ? 'compute-bound' : 'memory-bound'}.`,
       line(
         'Memory traffic',
         [
           [w, 'm-w'],
           [kv, 'm-kv'],
         ],
-        w + kv,
+        e.stepMemory,
       ),
       compute === null
         ? h('p', { class: 'muted' }, 'Compute: unknown until you run the benchmark in Hardware.')
@@ -218,7 +218,7 @@ export class SpeedView {
   }
 
   /** Where this workload sits on the roofline of the chosen hardware, and how close the last load test came. */
-  private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, model: string): HTMLElement | null {
+  private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, files: string): HTMLElement | null {
     if (!hw.setup.flops) return null;
     const here = st.hw === 'here',
       b = here ? box.bench : null,
@@ -235,7 +235,7 @@ export class SpeedView {
     const marks = [at(`decode, concurrency ${l.users}`, e.opsPerStep, e.bytesPerStep), at('prefill', e.prefillOps, e.prefillBytes)],
       run = here ? JSON.parse(localStorage.getItem('run') ?? 'null') : null;
     const levels =
-      run?.shape === model && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
+      run?.files === files && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
         ? run.levels.filter((x: any) => x.itl?.p50 > 0)
         : [];
     // A step of the server does the work of this model once, in the time between two tokens.
@@ -276,7 +276,7 @@ export class SpeedView {
     hw: Setup,
     l: { precision: Precision; prompt: number; output: number },
     room: number,
-    model: string,
+    files: string,
   ): HTMLElement | null {
     if (room < 1) return null;
     const most = Math.min(512, room),
@@ -286,7 +286,7 @@ export class SpeedView {
     const best = e.reduce((a, x, i) => (x.total > e[a].total ? i : a), 0),
       run = JSON.parse(localStorage.getItem('run') ?? 'null');
     // A load test of the same model on this machine belongs in the same picture.
-    const got = st.hw === 'here' && run?.shape === model && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
+    const got = st.hw === 'here' && run?.files === files && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
       ticks = [...new Set([...xs, ...got.map((x: any) => x.users)])].sort((a, b) => a - b);
     this.total.set(
       [
@@ -309,7 +309,7 @@ export class SpeedView {
         'div',
         { class: 'cols two' },
         h('figure', {}, h('figcaption', {}, 'Total output tok/s'), this.total.el),
-        h('figure', {}, h('figcaption', {}, 'Output tok/s per request'), this.each.el),
+        h('figure', {}, h('figcaption', {}, 'Output tok/s per request, TTFT included'), this.each.el),
       ),
       h('div', { class: 'keys' }, lineKey('limit', 'upper bound'), got.length ? lineKey('s1', 'measured in your last load test') : null),
     );

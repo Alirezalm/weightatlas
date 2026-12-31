@@ -1,7 +1,5 @@
 import { defineConfig } from '@playwright/test';
 
-const PORT = 4797;
-
 export default defineConfig({
   testDir: 'test/browser',
   outputDir: 'test-results',
@@ -12,15 +10,15 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 15_000 },
   use: {
-    baseURL: `http://localhost:${PORT}`,
     // The installed Google Chrome, so nothing has to be downloaded. GitHub's Linux and macOS runners have it too.
     channel: 'chrome',
     viewport: { width: 1400, height: 900 },
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: `node dist/cli.mjs --no-open --port ${PORT}`,
-    url: `http://localhost:${PORT}`,
+    command: 'node dist/cli.mjs --no-open --port 0',
+    // The link holds a random token, so the tests have to read it. They get it as process.env.APP_LINK.
+    wait: { stdout: /running at (?<app_link>\S+)/ },
     // An empty cache folder, so the tests never depend on the models of this machine.
     env: { HF_HUB_CACHE: '/nonexistent' },
     reuseExistingServer: false,

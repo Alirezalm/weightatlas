@@ -1,4 +1,5 @@
 /** A running inference server: live metrics, a load test, and what holds it back. */
+import { fingerprint } from '../core/discover.ts';
 import { count, pct, plural } from '../core/format.ts';
 import { estimate } from '../core/perf.ts';
 import {
@@ -41,7 +42,8 @@ interface Run {
   after: ServerState | null;
   at: number;
   engine: string;
-  shape: string;
+  /** Fingerprint of the files that the server ran, or empty when unknown. A name can mean other files tomorrow. */
+  files: string;
 }
 
 const saved = JSON.parse(localStorage.getItem('server') ?? '{}');
@@ -399,7 +401,7 @@ export class ServerView {
       after: null,
       at: Date.now(),
       engine: this.info?.state?.engine ?? 'unknown',
-      shape: guess?.name ?? '',
+      files: guess ? fingerprint(guess) : '',
     };
     void this.follow();
   }
@@ -432,7 +434,7 @@ export class ServerView {
       this.resultKey = '';
       return;
     }
-    const entry = app.entries.find(e => e.name === r.shape),
+    const entry = app.entries.find(e => fingerprint(e) === r.files),
       shape = entry ? shapeOf(entry) : null,
       setup = box.setup(),
       local = /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(r.plan.url);
@@ -489,7 +491,7 @@ export class ServerView {
       {
         'aria-label': 'Model files',
         onchange: () => {
-          r.shape = pick.value;
+          r.files = pick.value;
           localStorage.setItem('run', JSON.stringify(r));
           pick.blur();
           app.changed();
@@ -497,9 +499,9 @@ export class ServerView {
         },
       },
       h('option', { value: '' }, 'none'),
-      app.entries.map(x => h('option', { value: x.name }, x.name)),
+      app.entries.map(x => h('option', { value: fingerprint(x) }, x.name)),
     );
-    pick.value = r.shape;
+    pick.value = entry ? r.files : '';
     const done = !this.load?.running,
       why = !local
         ? 'The server runs on another host, so its roofline is unknown here. Start Weight Atlas on that host to compare.'

@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { demoModels, encodeSafetensors } from '../src/core/demo.ts';
-import { groupModels } from '../src/core/discover.ts';
+import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
 import { pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
 import { loadModel, matchTensors, matrixShape, parseName, type Model } from '../src/core/model.ts';
 import { readRows } from '../src/core/reader.ts';
 import { parseHeader } from '../src/core/safetensors.ts';
-import { HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
+import { diffMarginals, HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
 import type { SourceDesc } from '../src/core/source.ts';
 import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
@@ -16,6 +16,7 @@ import { computeTile } from '../src/core/tiles.ts';
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
 const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({
   kind: 'file',
+  id: name,
   name,
   size: data.length,
   mtime: 0,
@@ -45,6 +46,13 @@ const open = (data: Uint8Array, config?: object): Promise<Model> =>
       ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
     ])[0],
   );
+/** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
+const seeded = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+};
 const f32 = (shape: number[], data: number[]) => open(encodeSafetensors([{ name: 'x', shape, data: Float32Array.from(data) }]));
 
 test('decodes every small float format', () => {
@@ -92,6 +100,49 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
   );
 });
 
+test('models with the same folder name get names that differ', () => {
+  const d = blob(new Uint8Array(1)),
+    f = (path: string, chosen = false) => ({ path, chosen, desc: { ...d, name: path.split('/').at(-1)! } }),
+    names = (...files: ReturnType<typeof f>[]) => groupModels(files).map(m => m.name);
+  assert.deepEqual(names(f('models/run1/ckpt/model.safetensors'), f('models/run2/ckpt/model.safetensors')), ['run1/ckpt', 'run2/ckpt']);
+  // No more folders than it takes.
+  assert.deepEqual(names(f('a/run1/ckpt/model.safetensors'), f('b/run1/ckpt/model.safetensors'), f('a/run2/ckpt/model.safetensors')), [
+    'a/run1/ckpt',
+    'b/run1/ckpt',
+    'run2/ckpt',
+  ]);
+  assert.deepEqual(names(...['run1', 'run2'].flatMap(r => [f(`${r}/ckpt/a.safetensors`), f(`${r}/ckpt/b.safetensors`)])), [
+    'run1/ckpt / a',
+    'run1/ckpt / b',
+    'run2/ckpt / a',
+    'run2/ckpt / b',
+  ]);
+  // Two revisions of one model in the Hugging Face cache.
+  const hub = 'hub/models--org--big/snapshots';
+  assert.deepEqual(names(f(`${hub}/0123456789/model.safetensors`), f(`${hub}/abcdef0123/model.safetensors`)), [
+    'org/big (0123456)',
+    'org/big (abcdef0)',
+  ]);
+  // A file that was given directly is named after itself, not after its folder.
+  assert.deepEqual(names(f('Downloads/llama.safetensors', true)), ['llama']);
+  assert.deepEqual(names(f('run1/model.safetensors', true), f('run2/model.safetensors', true)), ['run1/model', 'run2/model']);
+});
+
+test('a second folder with a known name gets a number when its parents are unknown', () => {
+  const open = () => groupModels([{ path: 'ckpt/model.safetensors', desc: blob(new Uint8Array(1)) }]),
+    list = open();
+  for (let i = 0; i < 2; i++) {
+    const added = open();
+    tellApart(added, list);
+    list.push(...added);
+  }
+  assert.deepEqual(
+    list.map(m => m.name),
+    ['ckpt', 'ckpt (2)', 'ckpt (3)'],
+  );
+  assert.equal(new Set(list.map(m => m.id)).size, 3);
+});
+
 test('parses names and shapes', () => {
   assert.deepEqual(parseName('model.layers.12.mlp.experts.3.w1.weight'), {
     layer: 12,
@@ -132,6 +183,64 @@ test('counts NaN, infinity, dead rows and dead columns', async () => {
   const { stats: s } = await scanTensor((await f32([20, 20], data)).tensors[0].ref);
   assert.deepEqual([s.nan, s.inf, s.deadRows, s.deadCols], [1, 1, 1, 1]);
   assert.ok(Number.isFinite(s.mean) && Number.isFinite(s.max));
+});
+
+test('NaN is not zero: such rows and columns are not dead and have no magnitude', async () => {
+  // Line 0 is NaN, line 7 is zero, line 8 is zero except for one NaN. All others are ones, except for a four in place 9.
+  const at = (line: number, place: number) =>
+    line === 0 || (line === 8 && place === 2) ? NaN : line === 7 || line === 8 ? 0 : place === 9 ? 4 : 1;
+  for (const turned of [false, true]) {
+    const data = Array.from({ length: 400 }, (_, i) => (turned ? at(i % 20, Math.floor(i / 20)) : at(Math.floor(i / 20), i % 20))),
+      m = await f32([20, 20], data),
+      { stats: s, marginals } = await scanTensor(m.tensors[0].ref),
+      [lines, places] = turned ? [marginals.colRms, marginals.rowRms] : [marginals.rowRms, marginals.colRms];
+    assert.deepEqual([s.deadRows, s.deadCols], turned ? [0, 1] : [1, 0]);
+    assert.ok(Number.isNaN(lines[0]));
+    assert.equal(lines[8], 0);
+    near(lines[1], Math.sqrt((19 + 16) / 20));
+    // 17 ones and two zeros in the 19 finite lines, and one value less in place 2.
+    near(places[0], Math.sqrt(17 / 19));
+    near(places[2], Math.sqrt(17 / 18));
+    const [ratio, index] = turned ? [s.rowPeak, s.rowPeakIndex] : [s.colPeak, s.colPeakIndex],
+      [level, first] = turned ? [s.colPeak, s.colPeakIndex] : [s.rowPeak, s.rowPeakIndex];
+    near(ratio, 4);
+    assert.equal(index, 9);
+    near(level, 1);
+    assert.equal(first, 1); // line 0 has no magnitude
+    assert.deepEqual(
+      findFindings(m, new Map([['x', s]])).map(f => f.id),
+      ['nonfinite', 'dead'],
+    );
+  }
+});
+
+test('a tensor with NaN is neither constant nor zero', async () => {
+  for (const value of [0, 2]) {
+    const m = await f32([2, 2], [value, NaN, NaN, value]),
+      { stats } = await scanTensor(m.tensors[0].ref);
+    assert.deepEqual(
+      findFindings(m, new Map([['x', stats]])).map(f => f.id),
+      ['nonfinite'],
+    );
+  }
+});
+
+test('values that cannot be compared are left out, not counted as equal', async () => {
+  const ref = async (data: number[]) => (await f32([2, 4], data)).tensors[0].ref,
+    ones = await ref([1, 1, 1, 1, 1, 1, 1, 1]),
+    holes = await ref([NaN, NaN, NaN, Infinity, 1, 3, NaN, 1]),
+    d = await scanDiff(ones, holes);
+  assert.deepEqual([d.skipped, d.maxDelta], [5, 2]);
+  near(d.changed, 1 / 3);
+  near(d.relative, 2 / Math.sqrt(3));
+  const m = await diffMarginals(ones, holes);
+  assert.ok(Number.isNaN(m.rowRms[0]) && Number.isNaN(m.colRms[2]));
+  near(m.rowRms[1], Math.sqrt(4 / 3));
+  near(m.colRms[1], 2);
+  // Nothing is left to compare here, so nothing is known about the change.
+  const none = await scanDiff(ones, await ref(Array(8).fill(NaN)));
+  assert.equal(none.skipped, 8);
+  assert.deepEqual([none.relative, none.cosine, none.sqnr, none.changed, none.maxDelta], [NaN, NaN, NaN, NaN, NaN]);
 });
 
 test('histogram growth keeps exact counts', () => {
@@ -234,6 +343,55 @@ test('eigenvalues and spectrum', async () => {
     assert.equal(s.values.length, 40);
     assert.ok(s.values[1] > 1 && s.values[2] < 1e-2, `${s.values.slice(0, 4)}`);
   }
+});
+
+test('pure noise has no direction above the noise edge, however long the matrix is', async () => {
+  const rows = 1024,
+    cols = 12288,
+    rand = seeded(3),
+    x = Float32Array.from({ length: rows * cols }, () => 2 * rand() - 1),
+    s = await computeSpectrum((await open(encodeSafetensors([{ name: 'x', shape: [rows, cols], data: x }]))).tensors[0].ref, null);
+  assert.equal(s.aboveNoise, 0);
+  // Uniform values in [-1, 1] have a standard deviation of 1/√3. Theory puts the largest singular value at σ(√rows + √cols).
+  near(s.noiseEdge, (32 + Math.sqrt(12288)) / Math.sqrt(3), 1e-3);
+  near(s.values[0], s.noiseEdge, 0.01);
+  // Every value counts: the squares of the singular values add up to the squares of the matrix.
+  near(
+    s.values.reduce((a, v) => a + v * v, 0),
+    x.reduce((a, v) => a + v * v, 0),
+    1e-9,
+  );
+});
+
+test('singular values do not depend on orientation or on how the matrix is read', async () => {
+  const rows = 70,
+    cols = 45,
+    rand = seeded(5),
+    x = Float32Array.from({ length: rows * cols }, () => rand() - 0.3),
+    turned = Float32Array.from({ length: rows * cols }, (_, i) => x[(i % rows) * cols + Math.floor(i / rows)]);
+  const ref = async (shape: number[], data: Float32Array) => (await open(encodeSafetensors([{ name: 'x', shape, data }]))).tensors[0].ref;
+  const tall = await ref([rows, cols], x),
+    wide = await ref([cols, rows], turned),
+    expected = (await computeSpectrum(tall, null)).values;
+  assert.equal(expected.length, cols);
+  for (const [name, m, block] of [
+    ['wide', wide, undefined],
+    ['wide, in blocks of 7 columns', wide, 7 * cols],
+    ['tall, in blocks of 9 rows', tall, 9 * cols],
+  ] as const)
+    (await computeSpectrum(m, null, block)).values.forEach((v, i) => {
+      assert.ok(Math.abs(v - expected[i]) < 1e-9 * expected[0], `${name}, value ${i}: ${v} is not ${expected[i]}`);
+    });
+});
+
+test('a matrix with NaN or infinity has no singular values', async () => {
+  const x = Array.from({ length: 80 }, (_, i) => Math.sin(i));
+  x[13] = NaN;
+  x[14] = -Infinity;
+  await assert.rejects(
+    f32([8, 10], x).then(m => computeSpectrum(m.tensors[0].ref, null)),
+    /2 values are NaN or infinity/,
+  );
 });
 
 test('demo: planted problems are found, and the merged adapter shows as rank 4', async () => {
