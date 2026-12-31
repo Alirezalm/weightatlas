@@ -188,8 +188,10 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 - Qwen2, Qwen2.5-VL (text only), Qwen3 and Qwen3-MoE
 - Gemma 2 and Gemma 3
 - gpt-oss
+- DeepSeek V3, V3.1, V3.2 and R1
+- Kimi K2 and Kimi K2.5 (text only)
 - Muse Spark Open (text only)
-- GLM-4.5, GLM-4.6 and GLM-4.7
+- GLM-4.5, GLM-4.6, GLM-4.7, GLM-4.7-Flash and GLM-5
 - MiniMax M2
 - GPT-2
 
@@ -216,7 +218,7 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 ## Limitations
 
 - GGUF files and PyTorch `.bin` files are not supported.
-- Models such as DeepSeek V3 and Qwen3-Next have no speed estimate and no diagram yet, because they use other types of attention.
+- Models such as Qwen3-Next have no speed estimate and no diagram yet, because they use other types of attention.
 - For FP8, int8 and NVFP4 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 or 4 bits.
 - For checkpoints with 32-bit weights, such as GPT-2, select a weight precision of 16 bits on the Roofline page. Engines such as vLLM load them with 16 bits, so they can be faster than the limits for the stored precision.
 - For models that also read images or sound, the estimate covers only the text part.

@@ -27,7 +27,7 @@ export function expand(name: string): string[] {
  * For these there is no estimate: an unknown packing, architectures without an adapter, a model that reads in both directions,
  * and one with scales for a KV cache whose type is not in config.json.
  */
-const UNSUPPORTED = ['bitnet-2b', 'deepseek-v3', 'deepseek-v4-flash', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
+const UNSUPPORTED = ['bitnet-2b', 'deepseek-v4-flash', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
 export const SUPPORTED: string[] = readdirSync(new URL('.', import.meta.url))
   .filter(f => f.endsWith('.json'))
   .map(f => f.slice(0, -'.json'.length))

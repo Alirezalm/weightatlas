@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tensorCosts } from '../src/core/cost.ts';
-import { loadedParams, modelShape, type Shape } from '../src/core/perf.ts';
+import { cacheBytes, loadedParams, modelShape, work, type Shape } from '../src/core/perf.ts';
 import { published, SUPPORTED, type Published } from './models/load.ts';
 
 type Change = (p: Published) => void;
@@ -44,6 +44,9 @@ test('every layer looks back as far as the authors state', async () => {
     ['muse-spark-open-mlx-4bit', 46, 2048, 16],
     ['minimax-m2', 0, 0, 62],
     ['glm-4.6', 0, 0, 92],
+    ['deepseek-v3', 0, 0, 61],
+    ['kimi-k2.5', 0, 0, 61],
+    ['glm-4.7-flash', 0, 0, 47],
   ] as [string, number, number, number][]) {
     const { windows } = await shapeOf(name),
       limited = windows.filter(Number.isFinite);
@@ -73,25 +76,64 @@ test('layer types that a config leaves out are the ones that Transformers writes
   // Qwen can use the window from a certain layer on.
   const qwen = await shapeOf('qwen2.5-0.5b', p => Object.assign(p.config, { use_sliding_window: true, max_window_layers: 20 }));
   assert.deepEqual(qwen.windows, [...Array(20).fill(Infinity), ...Array(4).fill(32768)]);
+  // In GLM-5.3, some layers select the tokens, and the others use this selection.
+  let types: string[] = [];
+  const glm = await shapeOf('glm-5.3', p => (types = p.config.indexer_types)),
+    index = (s: Shape) => s.caches.map(layer => (layer.some(c => c.kind === 'index') ? 'full' : 'shared'));
+  assert.deepEqual(index(glm), types);
+  assert.deepEqual(index(await shapeOf('glm-5.3', p => delete p.config.indexer_types)), types);
 });
 
-test('the cache holds what the key and value matrices produce', async () => {
+test('the cache holds what the matrices for it produce', async () => {
   for (const name of SUPPORTED) {
     const m = await published(name),
       s = await shapeOf(name),
-      kv = m.tensors.filter(
-        t =>
-          /(^|\.)layers\.\d+\.self_attn\.[kv]_proj\.(q?weight|weight_packed)$/.test(t.name) &&
-          !/^vision/.test(t.name) &&
-          t.layer < s.layers,
-      ),
+      made = (module: string) =>
+        m.tensors
+          .filter(t => new RegExp(`(^|\\.)layers\\.\\d+\\.self_attn\\.${module}\\.(q?weight|weight_packed)$`).test(t.name))
+          .filter(t => !/^vision/.test(t.name) && t.layer < s.layers)
+          .reduce((n, t) => n + t.rows, 0),
+      kept = (kind: 'kv' | 'index') => s.caches.flat().reduce((n, c) => n + (c.kind === kind ? c.numbers : 0), 0),
       // Some files have one matrix for all of them, and bitsandbytes does not keep the shape.
       stated: Record<string, number> = {
         gpt2: 12 * 2 * 768,
         'llama-3.2-1b-bnb-4bit': 16 * 2 * 512,
         'muse-spark-open-mlx-4bit': 62 * 2 * 1024,
       };
-    assert.equal(s.layers * s.kvPerToken, stated[name] ?? kv.reduce((n, t) => n + t.rows, 0), name);
+    assert.equal(kept('kv'), stated[name] ?? made('([kv]_proj|kv_a_proj_with_mqa)'), name);
+    assert.equal(kept('index'), made('indexer\\.wk'), name);
+  }
+});
+
+test('cache and operations of DeepSeek V3 are the ones in the paper of its authors', async () => {
+  // "Insights into DeepSeek-V3", arXiv 2505.09343. Table 1: a token needs 70.272 KB of cache with BF16.
+  const s = await shapeOf('deepseek-v3');
+  assert.equal(cacheBytes(s, 1000, 16) / 1000, 70_272);
+  // Table 2: training takes about 250 GFLOP per token with sequences of 4096. The way back takes twice as many as the way
+  // there, and every token needs the output layer.
+  const sequence = work(s, { precision: 16, cache: 16, prompt: 4096, output: 1, users: 1 }).prefillOps,
+    training = 3 * (sequence / 4096 + 2 * s.matrices.head * (1 - 1 / 4096));
+  assert.ok(Math.abs(training / 250e9 - 1) < 0.01, `${training}`);
+});
+
+test('an index selects the tokens that attention reads', async () => {
+  // From the configs: the index has keys of size 128 and selects 2048 tokens.
+  for (const [name, layers, indexed] of [
+    ['deepseek-v3.2', 61, 61],
+    ['glm-5.3', 78, 21],
+  ] as [string, number, number][]) {
+    const { caches } = await shapeOf(name),
+      of = (kind: string) => caches.flat().filter(c => c.kind === kind);
+    assert.deepEqual([of('kv').length, of('index').length], [layers, indexed], name);
+    assert.ok(
+      of('kv').every(c => c.numbers === 576 && c.reads === 2048),
+      name,
+    );
+    // FP8 keys, and an FP32 scale for each of them.
+    assert.ok(
+      of('index').every(c => c.reads === Infinity && c.bits === 128 * 8 + 32),
+      name,
+    );
   }
 });
 
@@ -111,21 +153,31 @@ test('the active parameters of a mixture of experts are the ones the authors sta
       active = s.dense + s.head + (s.experts * s.moe!.used) / s.moe!.total + (withEmbedding ? s.resident.params : 0);
     assert.ok(Math.abs(active / 1e9 - stated) < 0.06, `${name}: ${active}`);
   }
-  // Others state whole billions. The active ones are those in the layers.
-  for (const [name, total, active] of [
+  // Others state whole billions. The active ones are those in the layers, and for some authors also in the output layer.
+  for (const [name, total, active, withHead] of [
     // "an 816B total/42B active parameter open weights model"
-    ['muse-spark-open', 816, 42],
-    ['muse-spark-open-nvfp4', 816, 42],
-    ['muse-spark-open-mlx-4bit', 816, 42],
+    ['muse-spark-open', 816, 42, false],
+    ['muse-spark-open-nvfp4', 816, 42, false],
+    ['muse-spark-open-mlx-4bit', 816, 42, false],
     // "230 billion total parameters with 10 billion active parameters"
-    ['minimax-m2', 230, 10],
+    ['minimax-m2', 230, 10, false],
     // "106 billion total parameters and 12 billion active parameters"
-    ['glm-4.5-air', 106, 12],
-  ] as [string, number, number][]) {
+    ['glm-4.5-air', 106, 12, false],
+    // "671B total parameters with 37B activated for each token"
+    ['deepseek-v3', 671, 37, true],
+    // "32 billion activated parameters and 1 trillion total parameters"
+    ['kimi-k2.5', 1000, 32, true],
+    // "744B parameters (40B active)"
+    ['glm-5.3', 744, 40, true],
+    // "a 30B-A3B MoE model"
+    ['glm-4.7-flash', 30, 3, true],
+    ['glm-4.7-flash-mlx-4bit', 30, 3, true],
+  ] as [string, number, number, boolean][]) {
     const s = await shapeOf(name),
       all = (s.dense + s.head + s.experts + s.vocab * s.hidden) / 1e9,
-      perToken = (s.dense + (s.experts * s.moe!.used) / s.moe!.total) / 1e9;
-    assert.ok(Math.abs(all / total - 1) < 0.01, `${name}: ${all}`);
+      perToken = (s.dense + (withHead ? s.head : 0) + (s.experts * s.moe!.used) / s.moe!.total) / 1e9;
+    // "1 trillion" is rounded more than the others.
+    assert.ok(Math.abs(all / total - 1) < (total === 1000 ? 0.03 : 0.01), `${name}: ${all}`);
     assert.ok(Math.abs(perToken - active) < 1, `${name}: ${perToken}`);
   }
 });
@@ -247,7 +299,16 @@ test('a model that does not fit an architecture exactly has no estimate, and the
     };
   for (const [name, change, expected] of [
     ['qwen3-next-80b', null, 'The architecture qwen3_next is not supported.'],
-    ['deepseek-v3', null, 'The architecture deepseek_v3 is not supported.'],
+    [
+      'glm-4.7-flash',
+      p => (p.config.kv_lora_rank = 256),
+      'model.layers.0.self_attn.kv_a_proj_with_mqa.weight has 1,179,648 weights, but config.json describes 655,360.',
+    ],
+    [
+      'glm-5.3',
+      p => (p.config.indexer_types[2] = 'shared'),
+      'model.layers.2.self_attn.indexer.k_norm.bias is not part of the architecture glm_moe_dsa.',
+    ],
     [LLAMA, p => (p.config.model_type = 'constructor'), 'The architecture constructor is not supported.'],
     [LLAMA, p => delete p.config.model_type, 'config.json does not state the model type.'],
     ['embeddinggemma-300m', null, 'This model reads text in both directions, so it does not generate it token by token.'],

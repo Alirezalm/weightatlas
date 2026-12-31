@@ -11,7 +11,7 @@ const diagram = async (name: string, layer = 0): Promise<LayerDiagram> => {
   },
   /** Everything in a branch from top to bottom, with steps side by side in one line. */
   lines = (b: Branch) =>
-    [[b.before], ...b.rows, ...b.after.map(x => [x])].map(row =>
+    [...b.before.map(x => [x]), ...b.rows, ...b.after.map(x => [x])].map(row =>
       row.map(s => [s.module ?? s.label, ...(s.size ? [s.size.join('→')] : [])].join(' ')).join(' | '),
     );
 
@@ -48,10 +48,10 @@ test('Qwen3 0.6B has two norms per layer, and norms for queries and keys', async
 test('Gemma has a second norm at the end of each part, and layers with two kinds of windows', async () => {
   const d = await diagram('gemma-3-1b');
   assert.deepEqual(
-    d.branches.map(b => [b.before.module, b.after.map(x => x.module)]),
+    d.branches.map(b => [b.before, b.after].map(x => x.map(s => s.module))),
     [
-      ['input_layernorm', ['post_attention_layernorm']],
-      ['pre_feedforward_layernorm', ['post_feedforward_layernorm']],
+      [['input_layernorm'], ['post_attention_layernorm']],
+      [['pre_feedforward_layernorm'], ['post_feedforward_layernorm']],
     ],
   );
   assert.ok(d.branches[0].facts.includes('sees the last 512 tokens'));
@@ -65,7 +65,7 @@ test('GPT-2 has one matrix for queries, keys and values, and no gate', async () 
   const d = await diagram('gpt2');
   assert.deepEqual(lines(d.branches[0]), ['ln_1 768→768', 'attn.c_attn 768→2304', 'Scaled dot-product attention', 'attn.c_proj 768→768']);
   assert.deepEqual(lines(d.branches[1]), ['ln_2 768→768', 'mlp.c_fc 768→3072', 'GELU (tanh)', 'mlp.c_proj 3072→768']);
-  assert.equal(d.branches[0].before.label, 'LayerNorm');
+  assert.equal(d.branches[0].before[0].label, 'LayerNorm');
   assert.deepEqual(
     d.input.map(s => s.module),
     ['wte', 'wpe'],
@@ -164,12 +164,57 @@ test('Muse Spark has a gate for the attention, and experts that work with shorte
   ]);
 });
 
+test('DeepSeek V3 makes keys and values from one short vector', async () => {
+  // Stated in the config: 128 heads, short vectors of 512 and 1536 numbers, and heads of 128 + 64 and 128 numbers.
+  const d = await diagram('deepseek-v3', 3);
+  assert.deepEqual(lines(d.branches[0]), [
+    'input_layernorm 7168→7168',
+    'self_attn.kv_a_proj_with_mqa 7168→576 | self_attn.q_a_proj 7168→1536',
+    'self_attn.kv_a_layernorm 512→512 | self_attn.q_a_layernorm 1536→1536',
+    'self_attn.kv_b_proj 512→32768 | self_attn.q_b_proj 1536→24576',
+    'Rotary position embedding',
+    'Scaled dot-product attention',
+    'self_attn.o_proj 16384→7168',
+  ]);
+  assert.deepEqual(d.branches[0].facts, ['128 heads of size 192', 'the cache holds 576 numbers for each token', 'sees all earlier tokens']);
+  assert.equal(d.same.length, 58);
+  // MLX files have two matrices for each head instead of the one that unpacks the short vector.
+  const mlx = await diagram('glm-4.7-flash-mlx-4bit');
+  assert.deepEqual(lines(mlx.branches[0]).slice(3), [
+    'self_attn.q_b_proj 768→5120',
+    'Rotary position embedding',
+    'self_attn.embed_q 192→512',
+    'Scaled dot-product attention',
+    'self_attn.unembed_out 512→256',
+    'self_attn.o_proj 5120→2048',
+  ]);
+});
+
+test('an index next to the attention selects the tokens, and layers without one say whose selection they use', async () => {
+  const d = await diagram('deepseek-v3.2');
+  assert.deepEqual(lines(d.branches[0]).slice(1, 6), [
+    'self_attn.kv_a_proj_with_mqa 7168→576 | self_attn.q_a_proj 7168→1536 | self_attn.indexer.wk 7168→128 | self_attn.indexer.weights_proj 7168→64',
+    'self_attn.kv_a_layernorm 512→512 | self_attn.q_a_layernorm 1536→1536 | self_attn.indexer.k_norm 128→128',
+    'self_attn.kv_b_proj 512→32768 | self_attn.q_b_proj 1536→24576 | self_attn.indexer.wq_b 1536→8192',
+    'Rotary position embedding | Rotary position embedding',
+    'Select 2,048 earlier tokens',
+  ]);
+  assert.equal(d.branches[0].facts[2], 'sees up to 2,048 of all earlier tokens');
+  // The config of GLM-5.3 lists full, full, full, shared, shared, shared, full, and so on.
+  for (const [layer, source] of [
+    [3, 2],
+    [5, 2],
+    [7, 6],
+  ])
+    assert.ok(lines((await diagram('glm-5.3', layer)).branches[0]).includes(`Use the 2,048 tokens that layer ${source} has selected`));
+});
+
 test('every supported model has a diagram that contains all of its weights', async () => {
   for (const name of SUPPORTED)
     for (const layer of [0, 1, 3]) {
       const d = await diagram(name, layer),
         m = await published(name),
-        steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [b.before, ...b.rows.flat(), ...b.after])];
+        steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [...b.before, ...b.rows.flat(), ...b.after])];
       for (const s of steps) if (s.size) assert.ok(s.size.every(Number.isInteger), `${name}, ${s.module}: ${s.size}`);
       // An independent count: the names in the file, without numbers, scales and biases.
       const drawn = new Set(steps.flatMap(s => (s.tensor && s.tensor.layer >= 0 ? [s.tensor.role] : []))),
@@ -183,5 +228,5 @@ test('every supported model has a diagram that contains all of its weights', asy
 });
 
 test('without a supported architecture there is a reason instead of a diagram', async () => {
-  assert.equal(layerDiagram(await published('deepseek-v3'), 0), 'The architecture deepseek_v3 is not supported.');
+  assert.equal(layerDiagram(await published('qwen3-next-80b'), 0), 'The architecture qwen3_next is not supported.');
 });

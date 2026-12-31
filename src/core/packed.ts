@@ -209,7 +209,11 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     find: Find = name => byName.get(name),
     even = symmetric(config),
     beside = new Map<string, string[]>(),
-    out = new Map<string, Packing>();
+    out = new Map<string, Packing>(),
+    last = (name: string) => name.slice(name.lastIndexOf('.') + 1),
+    parts = new Set(tensors.map(t => last(t.name))),
+    // A model can have 200,000 tensors, so this looks only for what the file has at all.
+    [scalesHere, zerosHere, notesHere] = [SCALES, ZEROS, NOTES].map(names => names.filter(x => parts.has(last(x))).map(x => `.${x}`));
   for (const { name } of tensors) {
     const cut = name.lastIndexOf('.'),
       module = name.slice(0, Math.max(0, cut));
@@ -218,13 +222,13 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
   }
   for (const t of tensors) {
     const [, base, kind] = /^(.*)([._](?:weight|qweight|weight_packed|blocks))$/.exec(t.name) ?? [t.name, t.name, ''];
-    const known = (p: Packing, scales = SCALES.map(x => `.${x}`), notes = NOTES.map(x => `.${x}`)) => {
+    const known = (p: Packing, scales = scalesHere, notes = notesHere) => {
       out.set(t.name, p);
       // In an unknown format nobody can say what is needed, but these are not weights in any of them.
       const unknown = p.params === null;
       for (const x of [...scales, ...(p.parts ?? []).map(n => n.slice(base.length))])
         if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
-      for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even && !unknown ? UNUSED : NOT_WEIGHTS);
+      for (const x of zerosHere) if (byName.has(base + x)) out.set(base + x, even && !unknown ? UNUSED : NOT_WEIGHTS);
       for (const x of notes) if (byName.has(base + x)) out.set(base + x, unknown ? NOT_WEIGHTS : UNUSED);
     };
     const has = (name: string) => byName.has(`${base}.${name}`);

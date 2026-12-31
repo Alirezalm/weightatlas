@@ -1,6 +1,7 @@
 /**
  * One layer of a model as a diagram: the steps that the data passes, in their order. The order follows the models of Hugging
- * Face Transformers 5.27.1. If a layer has any other parts, there is no diagram.
+ * Face Transformers 5.27.1, and for DeepSeek V4 and V4.1 the code of the authors. If a layer has any other parts, there is no
+ * diagram.
  */
 import { architecture, type Architecture } from './arch.ts';
 import type { Model, Tensor } from './model.ts';
@@ -15,13 +16,14 @@ export interface Step {
   /** Length of the vectors that go in and come out. For a norm, both are the same. */
   size: [from: number, to: number] | null;
   /** Steps that run side by side have a lane each. The others take all lanes. */
-  lanes: [first: number, end: number];
+  lanes: Lanes;
 }
+type Lanes = [first: number, end: number];
 /** A part of the layer whose result is added to its input. */
 export interface Branch {
   title: string;
   facts: string[];
-  before: Step;
+  before: Step[];
   lanes: number;
   rows: Step[][];
   /** What happens to the result before the input is added. */
@@ -30,9 +32,10 @@ export interface Branch {
 export interface LayerDiagram {
   layer: number;
   layers: number;
-  /** All layers with the same steps, sizes and attention window. */
+  /** All layers with the same steps, sizes and caches. */
   same: number[];
-  branches: [attention: Branch, feedForward: Branch];
+  /** The attention and the feed-forward part. Something else can come before them. */
+  branches: Branch[];
   /** What comes before the first layer and after the last one. */
   input: Step[];
   output: Step[];
@@ -44,7 +47,9 @@ const n = (x: number) => x.toLocaleString('en-US'),
     gelu: 'GELU',
     gelu_new: 'GELU (tanh)',
     gelu_pytorch_tanh: 'GELU (tanh)',
-  };
+  },
+  ROTARY = 'Rotary position embedding',
+  ATTENTION = 'Scaled dot-product attention';
 
 type Modules = Map<string, { t: Tensor; count: number }>;
 /** For each layer the main tensor of every module, and how many of them there are. */
@@ -62,117 +67,140 @@ function modulesByLayer(m: Model, a: Architecture): Modules[] {
   return out;
 }
 
-/** The steps of this layer, or a sentence with the reason why they are not known. */
-export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
-  const a = architecture(m);
-  if (typeof a === 'string') return a;
-  const all = modulesByLayer(m, a),
-    left = new Map(all[layer]),
-    has = (name: string) => left.has(name),
-    /**
-     * Uses up a module. One side of its matrix is known, by default the hidden size, so the number of weights states the other
-     * one. `each` is the number of matrices that are stored in one tensor.
-     */
-    use = (module: string, label: string, side: 'in' | 'out' | 'norm', lanes: [number, number], known = a.hidden, each = 1): Step => {
-      const { t } = left.get(module)!,
-        other = side === 'norm' ? t.params! : t.params! / each / known;
-      left.delete(module);
-      return { label, module, tensor: t, size: side === 'in' ? [other, known] : [side === 'norm' ? other : known, other], lanes };
-    },
-    plain = (label: string, lanes: [number, number]): Step => ({ label, module: null, tensor: null, size: null, lanes }),
-    config = m.config!.text_config ?? m.config!,
-    stated: string | undefined = config.hidden_activation ?? config.hidden_act ?? config.activation_function,
-    activation = stated ? (ACTIVATIONS[stated] ?? stated) : 'Activation function',
-    normName = has('ln_1') ? 'LayerNorm' : 'RMSNorm';
+/** What the parts of a layer are drawn with. */
+interface Kit {
+  a: Architecture;
+  config: Record<string, any>;
+  layer: number;
+  normName: string;
+  /** The modules that no step has used yet. */
+  left: Modules;
+  has: (...names: string[]) => boolean;
+  /**
+   * Uses up a module. One side of its matrix is known, by default the hidden size, so the number of weights states the other
+   * one. `each` is the number of matrices that are stored in one tensor.
+   */
+  use: (module: string, label: string, side: 'in' | 'out' | 'norm', lanes: Lanes, known?: number, each?: number) => Step;
+}
+const plain = (label: string, lanes: Lanes): Step => ({ label, module: null, tensor: null, size: null, lanes }),
+  headsOf = (a: Architecture) => `${n(a.heads)} heads of size ${n(a.headDim)}`;
 
-  // Where the norms are. The names are misleading: in Llama, the "post attention" norm comes before the feed-forward part.
-  const places = [
-      ['ln_1', null, 'ln_2', null],
-      ['input_layernorm', 'post_attention_layernorm', 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
-      // Here, the norm after the attention has no weights.
-      ['input_layernorm', null, 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
-      ['input_layernorm', null, 'post_attention_layernorm', null],
-    ].find(p => p.every(x => x === null || has(x))),
-    order = `The order of the steps in ${m.config!.model_type} is not known.`;
-  if (!places) return order;
+type Rows = Pick<Branch, 'facts' | 'lanes' | 'rows' | 'after'>;
 
-  const norm = (module: string, lanes: number) => use(module, normName, 'norm', [0, lanes]),
-    // Muse Spark weights the input and the result before it adds them.
-    factors = (part: string, short: string): Step[] =>
-      [
-        [`post_${part}_residual_gate.gate`, 'Gate for input and result'],
-        [`add_${short}_alpha`, 'Factor for the input'],
-        [`add_${short}_beta`, 'Factor for the result'],
-      ].flatMap(([name, label]) => (has(name) ? [use(name, label, 'norm', [0, 1])] : [])),
-    joint = has('attn.c_attn'),
+/** Keys and values for every token, in heads. Null if a step is missing. */
+function headAttention({ a, config, layer, normName, has, use }: Kit): Rows | null {
+  const joint = has('attn.c_attn'),
     fused = has('self_attn.qkvg_proj'),
     gated = fused || has('self_attn.gate_proj'),
-    needed = joint ? ['attn.c_proj'] : [...(fused ? [] : ['q', 'k', 'v'].map(x => `self_attn.${x}_proj`)), 'self_attn.o_proj'];
-  if (!needed.every(has)) return order;
-  const window = a.windows[layer],
-    grouped = a.kvHeads < a.heads,
-    width = gated ? 4 : 3,
-    attention: Branch = {
-      title: 'Self-attention',
-      facts: [
-        `${n(a.heads)} heads of size ${n(a.headDim)}`,
-        ...(grouped ? [`${n(a.kvHeads)} ${a.kvHeads === 1 ? 'head' : 'heads'} for keys and values`] : []),
-        Number.isFinite(window) ? `sees the last ${n(window)} tokens` : 'sees all earlier tokens',
-      ],
-      before: norm(places[0]!, width),
-      lanes: width,
-      rows: joint
-        ? [[use('attn.c_attn', 'Queries, keys and values', 'out', [0, 3])]]
-        : fused
-          ? [[use('self_attn.qkvg_proj', 'Queries, keys, values and gate', 'out', [0, 4])]]
-          : [
-              [
-                use('self_attn.q_proj', 'Queries', 'out', [0, 1]),
-                use('self_attn.k_proj', 'Keys', 'out', [1, 2]),
-                use('self_attn.v_proj', 'Values', 'out', [2, 3]),
-                ...(gated ? [use('self_attn.gate_proj', 'Gate', 'out', [3, 4])] : []),
-              ],
+    needed = joint ? ['attn.c_proj'] : [...(fused ? [] : ['q', 'k', 'v'].map(x => `self_attn.${x}_proj`)), 'self_attn.o_proj'],
+    window = a.windows[layer],
+    kvHeads = a.kvHeads;
+  if (!has(...needed) || kvHeads === null) return null;
+  const lanes = gated ? 4 : 3,
+    rows = joint
+      ? [[use('attn.c_attn', 'Queries, keys and values', 'out', [0, 3])]]
+      : fused
+        ? [[use('self_attn.qkvg_proj', 'Queries, keys, values and gate', 'out', [0, 4])]]
+        : [
+            [
+              use('self_attn.q_proj', 'Queries', 'out', [0, 1]),
+              use('self_attn.k_proj', 'Keys', 'out', [1, 2]),
+              use('self_attn.v_proj', 'Values', 'out', [2, 3]),
+              ...(gated ? [use('self_attn.gate_proj', 'Gate', 'out', [3, 4])] : []),
             ],
-      after: [],
-    };
-  if (gated) attention.rows.push([plain(normName, [0, 1]), plain(normName, [1, 2]), plain('Sigmoid', [3, 4])]);
-  else if (has('self_attn.q_norm') && has('self_attn.k_norm'))
-    attention.rows.push([use('self_attn.q_norm', normName, 'norm', [0, 1]), use('self_attn.k_norm', normName, 'norm', [1, 2])]);
+          ];
+  if (gated) rows.push([plain(normName, [0, 1]), plain(normName, [1, 2]), plain('Sigmoid', [3, 4])]);
+  else if (has('self_attn.q_norm', 'self_attn.k_norm'))
+    rows.push([use('self_attn.q_norm', normName, 'norm', [0, 1]), use('self_attn.k_norm', normName, 'norm', [1, 2])]);
   // GPT-2 adds the position to the input of the first layer instead. Muse Spark leaves it out in every fourth layer.
   const thetas: number[] | undefined = config.layer_rope_theta,
     rotary = gated ? (thetas ? thetas[layer] !== 0 : (a.layers - 1 - layer) % 4 !== 0) : !joint;
-  if (rotary) attention.rows.push([plain('Rotary position embedding', [0, 2])]);
-  attention.rows.push([plain('Scaled dot-product attention', [0, 3])]);
-  if (gated) attention.rows.push([plain(normName, [0, 3])], [plain('Multiply', [0, 4])]);
-  attention.rows.push([use(joint ? 'attn.c_proj' : 'self_attn.o_proj', 'Output', 'in', [0, width])]);
-  if (places[1]) attention.after.push(norm(places[1], width));
-  else if (gated) attention.after.push(plain(normName, [0, width]));
-  attention.after.push(...factors('attention', 'attn'));
-  // Numbers that belong to a step: one for each head, added to its keys, and one for each expert, added to its score.
-  for (const x of ['self_attn.sinks', 'mlp.gate.e_score_correction_bias', 'block_sparse_moe.e_score_correction_bias']) left.delete(x);
+  if (rotary) rows.push([plain(ROTARY, [0, 2])]);
+  rows.push([plain(ATTENTION, [0, 3])]);
+  if (gated) rows.push([plain(normName, [0, 3])], [plain('Multiply', [0, 4])]);
+  rows.push([use(joint ? 'attn.c_proj' : 'self_attn.o_proj', 'Output', 'in', [0, lanes])]);
+  return {
+    lanes,
+    rows,
+    after: [],
+    facts: [
+      headsOf(a),
+      ...(kvHeads < a.heads ? [`${n(kvHeads)} ${kvHeads === 1 ? 'head' : 'heads'} for keys and values`] : []),
+      Number.isFinite(window) ? `sees the last ${n(window)} tokens` : 'sees all earlier tokens',
+    ],
+  };
+}
 
-  const router = ['block_sparse_moe.gate', 'mlp.gate', 'mlp.router'].find(has),
-    isShared = (x: string) => x.startsWith('mlp.shared_experts.'),
+/** Keys and values of all heads from one short vector, as in DeepSeek V3. An index can select the tokens. */
+function latentAttention({ a, layer, normName, left, has, use }: Kit): Rows | null {
+  const p = 'self_attn.',
+    // MLX files have one matrix that brings the queries to the size of the short vector, and one for the result.
+    short = has(`${p}embed_q`, `${p}unembed_out`),
+    twice = has(`${p}q_a_proj`, `${p}q_a_layernorm`, `${p}q_b_proj`),
+    index = has(...['wk', 'k_norm', 'wq_b', 'weights_proj'].map(x => `${p}indexer.${x}`)),
+    [cache] = a.caches[layer],
+    sparse = Number.isFinite(cache.reads);
+  if (!has(`${p}kv_a_proj_with_mqa`, `${p}kv_a_layernorm`, `${p}o_proj`) || !(short || has(`${p}kv_b_proj`))) return null;
+  if (!(twice || has(`${p}q_proj`)) || (index && !(twice && sparse))) return null;
+  const lanes = index ? 5 : 2,
+    query: Lanes = [1, index ? 3 : 2],
+    rank = left.get(`${p}kv_a_layernorm`)!.t.params!,
+    queryRank = twice ? left.get(`${p}q_a_layernorm`)!.t.params! : a.hidden,
+    rows = [
+      [
+        use(`${p}kv_a_proj_with_mqa`, 'Compressed keys and values', 'out', [0, 1]),
+        ...(twice ? [use(`${p}q_a_proj`, 'Compressed queries', 'out', query)] : []),
+        ...(index
+          ? [
+              use(`${p}indexer.wk`, 'Keys of the index', 'out', [3, 4]),
+              use(`${p}indexer.weights_proj`, 'Weights of its heads', 'out', [4, 5]),
+            ]
+          : []),
+      ],
+      [
+        use(`${p}kv_a_layernorm`, normName, 'norm', [0, 1]),
+        ...(twice ? [use(`${p}q_a_layernorm`, normName, 'norm', query)] : []),
+        ...(index ? [use(`${p}indexer.k_norm`, 'LayerNorm', 'norm', [3, 4])] : []),
+      ],
+      [
+        ...(short ? [] : [use(`${p}kv_b_proj`, 'Keys and values', 'out', [0, 1], rank)]),
+        use(twice ? `${p}q_b_proj` : `${p}q_proj`, 'Queries', 'out', [1, 2], queryRank),
+        ...(index ? [use(`${p}indexer.wq_b`, 'Queries of the index', 'out', [2, 3], queryRank)] : []),
+      ],
+      [plain(ROTARY, [0, 2]), ...(index ? [plain(ROTARY, [2, 4])] : [])],
+    ];
+  if (short) rows.push([use(`${p}embed_q`, 'Queries for the compressed keys', 'in', [1, 2], rank, a.heads)]);
+  if (index) rows.push([plain(`Select ${n(cache.reads)} earlier tokens`, [2, 5])]);
+  else if (sparse) {
+    const source = a.caches.findLastIndex((x, i) => i < layer && x.some(c => c.kind === 'index'));
+    rows.push([plain(`Use the ${n(cache.reads)} tokens that layer ${source} has selected`, [0, 2])]);
+  }
+  rows.push([plain(ATTENTION, [0, lanes])]);
+  if (short) rows.push([use(`${p}unembed_out`, 'Values', 'out', [0, lanes], rank, a.heads)]);
+  rows.push([use(`${p}o_proj`, 'Output', 'in', [0, lanes])]);
+  return {
+    ...{ lanes, rows, after: [] },
+    facts: [
+      headsOf(a),
+      `the cache holds ${n(cache.numbers)} numbers for each token`,
+      sparse ? `sees up to ${n(cache.reads)} of all earlier tokens` : 'sees all earlier tokens',
+    ],
+  };
+}
+
+/** The feed-forward part, dense or with experts. */
+function feedForward({ a, config, normName, left, has, use }: Kit, fixedExperts: boolean): Rows & { title: string } {
+  const stated: string | undefined = config.hidden_activation ?? config.hidden_act ?? config.activation_function,
+    activation = stated ? (ACTIVATIONS[stated] ?? stated) : 'Activation function',
+    limit: number = config.swiglu_limit ?? 0,
+    router = ['block_sparse_moe.gate', 'mlp.gate', 'mlp.router', 'ffn.gate'].find(x => has(x)),
+    isShared = (x: string) => x.includes('.shared_experts.'),
     downs = [...left.keys()].filter(x => /(^|\.)(down_proj|w2)$/.test(x)),
     down = downs.find(x => !isShared(x)),
     shared = downs.find(isShared),
     // The router runs next to the experts, so it has a lane of its own.
     lanes = shared ? 5 : router ? 3 : 2,
-    feedForward: Branch = {
-      title: router ? 'Mixture of experts' : 'Feed-forward network',
-      facts:
-        router && a.moe
-          ? [
-              `${n(a.moe.total)} experts, one of them is drawn`,
-              `${n(a.moe.used)} of them work on each token`,
-              ...(shared ? ['a shared expert works on every token'] : []),
-            ]
-          : [],
-      before: norm(places[2]!, lanes),
-      lanes,
-      rows: [],
-      after: [],
-    };
+    rows: Step[][] = [];
   /** Matrices with a gate, in two lanes. Muse Spark has shorter vectors between its experts and the rest of the layer. */
   const gatedRows = (down: string, lane: number, known: number, each: number): Step[][] => {
     const path = down.slice(0, down.search(/[^.]+$/)),
@@ -187,18 +215,20 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
       // gpt-oss has a gate of its own, although its config names SiLU.
       router === 'mlp.router'
         ? [plain('Swish', [lane, lane + 1]), plain('Add 1', [lane + 1, lane + 2])]
-        : [plain(activation, [lane, lane + 1])],
+        : limit
+          ? [plain(`Cut above ${limit}, ${activation}`, [lane, lane + 1]), plain(`Cut beyond ±${limit}`, [lane + 1, lane + 2])]
+          : [plain(activation, [lane, lane + 1])],
       [plain('Multiply', [lane, lane + 2])],
       [use(down, 'Down', 'in', [lane, lane + 2], known, each)],
     ];
   };
-  if (has('mlp.c_fc') && has('mlp.c_proj'))
-    feedForward.rows.push([use('mlp.c_fc', 'Up', 'out', [0, 2])], [plain(activation, [0, 2])], [use('mlp.c_proj', 'Down', 'in', [0, 2])]);
+  if (has('mlp.c_fc', 'mlp.c_proj'))
+    rows.push([use('mlp.c_fc', 'Up', 'out', [0, 2])], [plain(activation, [0, 2])], [use('mlp.c_proj', 'Down', 'in', [0, 2])]);
   else if (down) {
-    const short = has('mlp.pre_expert_proj') && has('mlp.pre_expert_norm') && has('mlp.post_expert_proj'),
-      known = short ? left.get('mlp.pre_expert_norm')!.t.params! : a.hidden,
-      // Experts are stored one by one, or all of them in one tensor.
-      rows = gatedRows(down, 0, known, router && left.get(down)!.count === 1 ? a.moe!.total : 1);
+    const short = has('mlp.pre_expert_proj', 'mlp.pre_expert_norm', 'mlp.post_expert_proj'),
+      known = short ? left.get('mlp.pre_expert_norm')!.t.params! : a.hidden;
+    // Experts are stored one by one, or all of them in one tensor.
+    rows.push(...gatedRows(down, 0, known, router && left.get(down)!.count === 1 ? a.moe!.total : 1));
     if (short)
       rows.unshift(
         [use('mlp.pre_expert_proj', 'Input of the experts', 'out', [0, 2])],
@@ -210,13 +240,82 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
     if (router) rows.push([plain(`Sum of the ${n(a.moe!.used)} selected experts, weighted by the router`, [0, 3])]);
     if (short) rows.push([use('mlp.post_expert_proj', 'Output of the experts', 'in', [0, 3])]);
     if (shared) rows.push([plain('Add', [0, 5])]);
-    feedForward.rows.push(...rows);
   }
-  if (places[3]) feedForward.after.push(norm(places[3], lanes));
-  feedForward.after.push(...factors('feedforward', 'ffn'));
+  return {
+    title: router ? 'Mixture of experts' : 'Feed-forward network',
+    facts:
+      router && a.moe
+        ? [
+            `${n(a.moe.total)} experts, one of them is drawn`,
+            fixedExperts ? `a table states the ${n(a.moe.used)} experts for each token` : `${n(a.moe.used)} of them work on each token`,
+            ...(shared ? ['a shared expert works on every token'] : []),
+          ]
+        : [],
+    ...{ lanes, rows, after: [] },
+  };
+}
+
+/** Numbers that belong to a step: added to the keys of a head, to the score of an expert, or to the weight of a position. */
+const BESIDE = [
+  ...['self_attn.sinks', 'attn.attn_sink', 'attn.compressor.ape', 'attn.indexer.compressor.ape'],
+  ...['mlp.gate.e_score_correction_bias', 'block_sparse_moe.e_score_correction_bias', 'ffn.gate.bias_vl'],
+  ...['hc_attn_base', 'hc_attn_scale', 'hc_ffn_base', 'hc_ffn_scale'],
+];
+
+/** The steps of this layer, or a sentence with the reason why they are not known. */
+export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
+  const a = architecture(m);
+  if (typeof a === 'string') return a;
+  const all = modulesByLayer(m, a),
+    left = new Map(all[layer]),
+    has = (...names: string[]) => names.every(x => left.has(x)),
+    normName = has('ln_1') ? 'LayerNorm' : 'RMSNorm',
+    config = m.config!.text_config ?? m.config!,
+    use: Kit['use'] = (module, label, side, lanes, known = a.hidden, each = 1) => {
+      const { t } = left.get(module)!,
+        other = side === 'norm' ? t.params! : t.params! / each / known;
+      left.delete(module);
+      return { label, module, tensor: t, size: side === 'in' ? [other, known] : [side === 'norm' ? other : known, other], lanes };
+    },
+    kit: Kit = { a, config, layer, normName, left, has, use },
+    norm = (module: string | null): Step[] => (module ? [use(module, normName, 'norm', [0, 1])] : []);
+
+  // Where the norms are. The names are misleading: in Llama, the "post attention" norm comes before the feed-forward part.
+  const places = [
+      ['ln_1', null, 'ln_2', null],
+      ['input_layernorm', 'post_attention_layernorm', 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
+      // Here, the norm after the attention has no weights.
+      ['input_layernorm', null, 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
+      ['input_layernorm', null, 'post_attention_layernorm', null],
+    ].find(p => p.every(x => x === null || has(x))),
+    order = `The order of the steps in ${m.config!.model_type} is not known.`;
+  if (!places) return order;
+  for (const x of BESIDE) left.delete(x);
+
+  // Muse Spark weights the input and the result before it adds them.
+  const factors = (part: string, short: string): Step[] =>
+      [
+        [`post_${part}_residual_gate.gate`, 'Gate for input and result'],
+        [`add_${short}_alpha`, 'Factor for the input'],
+        [`add_${short}_beta`, 'Factor for the result'],
+      ].flatMap(([name, label]) => (has(name) ? [use(name, label, 'norm', [0, 1])] : [])),
+    weightless = !places[1] && (has('self_attn.qkvg_proj') || has('self_attn.gate_proj')),
+    attention = (has('self_attn.kv_a_proj_with_mqa') ? latentAttention : headAttention)(kit);
+  if (!attention) return order;
+  const forward = feedForward(kit, false),
+    branches: Branch[] = [
+      {
+        title: 'Self-attention',
+        ...attention,
+        before: norm(places[0]),
+        after: [...(weightless ? [plain(normName, [0, 1])] : norm(places[1])), ...factors('attention', 'attn')],
+      },
+      { ...forward, before: norm(places[2]), after: [...norm(places[3]), ...factors('feedforward', 'ffn')] },
+    ];
   if (left.size) return order;
 
-  const design = (i: number) => JSON.stringify([String(a.windows[i]), [...all[i]].map(([k, { t }]) => [k, t.params]).sort()]),
+  const design = (i: number) =>
+      JSON.stringify([a.caches[i].map(c => Object.values(c).map(String)), [...all[i]].map(([k, { t }]) => [k, t.params]).sort()]),
     mine = design(layer),
     find = (names: string[]) =>
       m.tensors.find(
@@ -229,8 +328,8 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
   return {
     layer,
     layers: a.layers,
-    same: a.windows.flatMap((_, i) => (design(i) === mine ? [i] : [])),
-    branches: [attention, feedForward],
+    same: a.caches.flatMap((_, i) => (design(i) === mine ? [i] : [])),
+    branches,
     input: [
       ...outside(['embed_tokens', 'wte'], 'Token embedding', [a.vocab, a.hidden]),
       ...outside(['wpe'], 'Position embedding, added', [a.maxContext, a.hidden]),

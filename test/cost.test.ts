@@ -24,7 +24,7 @@ test('costs of single tensors add up to the estimate of the whole model', async 
         e = estimate(s, hw, l);
       for (const [what, a, b] of [
         ['read', all.reduce((n, x) => n + x.read, 0), e.bytesPerStep],
-        ['operations', all.reduce((n, x) => n + x.ops, 0), e.opsPerStep],
+        ['operations', all.reduce((n, x) => n + x.ops, 0), e.opsPerStep + e.indexOps.step],
         ['cache', all.reduce((n, x) => n + x.cache, 0), users * e.cachePerUser],
         ['parts', parts.reduce((n, x) => n + x.bytes, 0), e.bytesPerStep],
         ['cache per step', parts.find(x => x.id === 'kv')!.bytes, e.cachePerStep],
@@ -94,11 +94,20 @@ test('sentences state where the cache overtakes the weights', async () => {
 
 test('contrast names the reason for a smaller cache', async () => {
   const s = await shapeOf('mistral-7b-instruct-v0.3'),
-    wide = { ...s, kvHeads: 16, kvPerToken: s.kvPerToken * 2 },
+    wide = { ...s, kvHeads: 16, caches: s.caches.map(layer => layer.map(c => ({ ...c, numbers: c.numbers * 2 }))) },
     l: Load = { precision: 16, cache: 'stored', prompt: 200, output: 40, users: 1 };
   assert.match(contrast(s, wide, 'A', 'B', hw, l)[0], /^A needs 2× less KV cache than B for 240 tokens: 8 KV heads instead of 16\./);
   assert.match(contrast(s, s, 'A', 'B', hw, l).join(' '), /the same KV cache.*same throughput bound/);
   assert.match(contrast(s, wide, 'A', 'B', { ...hw, memory: 10 }, l).at(-1)!, /A and B do not fit/);
+  // Compressed keys and values have no heads: 576 numbers instead of 2 × 8 × 128.
+  assert.equal(
+    contrast(await shapeOf('glm-4.7-flash'), s, 'GLM', 'Mistral', null, l)[0],
+    'GLM needs 2.4× less KV cache than Mistral for 240 tokens: 576 numbers per token and layer instead of 2,048. The same memory holds that many more requests of this length.',
+  );
+  assert.match(
+    contrast(await shapeOf('glm-4.7-flash'), await shapeOf('deepseek-v3'), 'GLM', 'DeepSeek', null, l)[0],
+    /^GLM needs 1\.3× less KV cache than DeepSeek for 240 tokens: 47 layers instead of 61\./,
+  );
 });
 
 test('a limit that counts compute is not compared with one that cannot', async () => {
@@ -154,14 +163,18 @@ test('a sliding window makes the cache smaller, but only from its size on', asyn
     'Gemma needs 20.8× less KV cache than Qwen for 8,192 tokens: 1 KV head instead of 8, 26 layers instead of 28 and a window of 512 tokens in 22 layers. The same memory holds that many more requests of this length.',
   );
   // The window can be the only reason.
-  const full = { ...gemma, windows: gemma.windows.map(() => Infinity) };
+  const full = {
+    ...gemma,
+    windows: gemma.windows.map(() => Infinity),
+    caches: gemma.caches.map(layer => layer.map(c => ({ ...c, window: Infinity }))),
+  };
   assert.match(
     contrast(full, gemma, 'A', 'B', null, load(8000))[0],
     /^B needs 4\.8× less KV cache than A for 8,192 tokens: a window of 512 tokens in 22 layers\./,
   );
   assert.equal(contrast(full, gemma, 'A', 'B', null, load(300))[0], 'Both need the same KV cache for 492 tokens, 13.1 MB.');
   // One layer more is not the same, so both sizes are stated.
-  const longer = { ...full, layers: 27, windows: [...full.windows, Infinity] };
+  const longer = { ...full, layers: 27, windows: [...full.windows, Infinity], caches: [...full.caches, full.caches[0]] };
   assert.equal(
     contrast(longer, gemma, 'A', 'B', null, load(300))[0],
     'Both need about the same KV cache for 492 tokens, 13.6 MB and 13.1 MB.',

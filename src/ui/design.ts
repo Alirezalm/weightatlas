@@ -68,8 +68,7 @@ function branch(b: Branch): HTMLElement {
     'div',
     { class: 'net-branch' },
     h('i', { class: 'net-skip', 'aria-hidden': 'true' }),
-    wire(),
-    step(b.before),
+    b.before.flatMap(s => [wire(), step(s)]),
     wire(),
     h(
       'section',
@@ -106,7 +105,8 @@ export class DesignView {
     if (t !== this.followed) {
       this.followed = t;
       const now = this.diagram(m);
-      if (t && typeof now !== 'string' && t.stack === now.branches[0].before.tensor!.stack && t.layer >= 0) this.layer = t.layer;
+      const drawn = typeof now === 'string' ? [] : now.branches.flatMap(b => b.rows.flat());
+      if (t && t.layer >= 0 && drawn.some(s => s.tensor?.stack === t.stack)) this.layer = t.layer;
     }
     const d = this.diagram(m),
       key = JSON.stringify([m.entry.id, m.fingerprint, this.layer, document.documentElement.dataset.theme]);
@@ -158,7 +158,7 @@ export class DesignView {
           h(
             'p',
             { class: 'muted' },
-            `${others ? `${n(d.same.length)} of ${n(d.layers)} layers are built like this one. The others differ in size, steps or attention window.` : `All ${n(d.layers)} layers are built like this one.`} The numbers are the lengths of the vectors that go in and come out. Select a step to see its weights.`,
+            `${others ? `${n(d.same.length)} of ${n(d.layers)} layers are built like this one. The others differ in size, steps or cache.` : `All ${n(d.layers)} layers are built like this one.`} The numbers are the lengths of the vectors that go in and come out. Select a step to see its weights.`,
           ),
         ),
         select,

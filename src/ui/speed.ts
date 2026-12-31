@@ -228,18 +228,25 @@ export class SpeedView {
             'tbody',
             {},
             row('Kept in memory', `for ${plural(l.users, 'request')}`, w.weights, w.cachePerUser * l.users, null),
-            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps, least),
+            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps + w.indexOps.prompt, least),
             row(
               'Read for each decode step',
               l.users > 1 ? `one token for each of ${l.users} requests` : 'one token',
               w.bytesPerStep - w.cachePerStep,
               w.cachePerStep,
-              w.opsPerStep,
+              w.opsPerStep + w.indexOps.step,
               least,
             ),
           ),
         ),
       ),
+      w.indexOps.step
+        ? h(
+            'p',
+            { class: 'muted' },
+            `Every token is compared with the short keys of all earlier ones to select those that attention reads: ${count(Math.round(w.indexOps.step))} FLOP of each decode step. Engines use 8 bits or fewer for this, and the benchmark measures only 16, so the limits leave it out.`,
+          )
+        : null,
     );
   }
 

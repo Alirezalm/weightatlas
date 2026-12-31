@@ -22,20 +22,52 @@ export type Role =
   | 'head'
   /** In memory, but not read as a whole: embeddings are looked up, and a vision tower only works on images. */
   | 'idle'
+  /** Tables from which a token needs only a few rows. They can be larger than the model, and engines can leave them in main memory. */
+  | 'table'
   /** Layers for speculative decoding. Engines load them only if somebody turns that on. */
   | 'draft'
   /** Not needed: masks, notes about the format, or a second copy of a matrix. */
   | 'unused';
 
+/** What a layer keeps of earlier tokens, because the next ones need it again. */
+export interface Cache {
+  /**
+   * Keys and values, or short keys that only select some of them. The precision of the KV cache is a setting for the first.
+   * Engines keep the others as the authors do, and also calculate with fewer than 16 bits there.
+   */
+  kind: 'kv' | 'index';
+  /** The modules that calculate it. What it costs belongs to them. */
+  from: string[];
+  /** Numbers in one entry. It is 0 if a step has already read the same entries for another layer. */
+  numbers: number;
+  /** Bits of one entry with its scales. For keys and values only if the model was trained with fewer than 16 for each number. */
+  bits?: number;
+  /** Tokens that share an entry. */
+  tokens: number;
+  /** Tokens that the layer looks back, the current one included. Infinity for all. */
+  window: number;
+  /** Entries that a token reads at most, if something selects them. Infinity for all. */
+  reads: number;
+  /** For an index: how many entries it selects. As long as there are no more, an engine can take all of them without reading it. */
+  selects?: number;
+  /** The fewest operations that an engine needs for each entry that a token reads. */
+  ops: number;
+}
+
 export interface Architecture {
   layers: number;
   hidden: number;
+  /** The kind of attention in words. */
+  attention: string;
   heads: number;
   headDim: number;
-  kvHeads: number;
+  /** Null if the cache does not hold the keys and values of single heads. */
+  kvHeads: number | null;
   vocab: number;
   maxContext: number;
-  /** Attention window of each layer; Infinity for full attention. */
+  /** The caches of each layer. */
+  caches: Cache[][];
+  /** How far each layer looks back at most; Infinity for all tokens. */
   windows: number[];
   moe: { total: number; used: number } | null;
   /** The embedding is also the output layer. */
@@ -50,6 +82,8 @@ type Modules = Record<string, Role>;
 
 interface Adapter {
   defaults: Config;
+  /** Fields without a default value. */
+  needs?: string[];
   /** Gets the config of the language model with the field names of Llama, if config.json has another form. */
   language?: (config: Config) => Config;
   /** Size of the sliding window, if the architecture has one. */
@@ -57,18 +91,27 @@ interface Adapter {
   /** The layers with this window. A config can also list the type of each layer, unless `fixed` is set. */
   slides?: (layer: number, c: Config) => boolean;
   fixed?: boolean;
+  /** If the cache does not hold the keys and values of every token: the name of this attention, the size of a head, and the caches. */
+  attention?: string;
+  headDim?: (c: Config) => number;
+  caches?: (layer: number, c: Config) => Cache[];
+  /** The number of weights in matrices of a layer that other architectures do not have. */
+  sizes?: (layer: number, c: Config) => Record<string, number>;
   /** Number of experts. */
   experts?: (c: Config) => number;
   /** Layers for speculative decoding. If a file has them, they follow the last layer of the model, which does not need them. */
   drafts?: (c: Config) => number;
   /** The modules of a layer. There are several sets if files can store the same weights under different names. */
   layer: (layer: number, c: Config) => Modules[];
-  /** Name of the list of layers, of the embedding, and what else is outside of the layers. */
+  /** Name of the list of layers, of the embedding, of the output layer, and what else is outside of the layers. */
   stack: string;
   embedding: string;
+  output?: string;
   outside: Modules;
   /** What takes no part when the model generates text. */
   idle?: RegExp;
+  /** Layers for speculative decoding that are not in the list of layers. */
+  draft?: RegExp;
 }
 
 const all = (prefix: string, names: string[], role: Role): Modules => Object.fromEntries(names.map(n => [prefix + n, role])),
@@ -119,7 +162,72 @@ const LIKE_LLAMA = { stack: 'layers', embedding: 'embed_tokens', outside: { norm
   fromLayer = (layer: number, c: Config) => layer >= c.max_window_layers,
   /** The field has another name in newer configs. Transformers assumes one layer if both are missing. */
   drafts = (c: Config): number => c.num_nextn_predict_layers ?? c.num_mtp_layers ?? 1,
-  everyLayer = () => true;
+  everyLayer = () => true,
+  /** A config can list the type of each layer, or state how many dense ones come first. */
+  isDense = (layer: number, c: Config): boolean =>
+    c.mlp_layer_types ? c.mlp_layer_types[layer] === 'dense' : layer < c.first_k_dense_replace;
+
+/**
+ * Multi-head latent attention of DeepSeek V3: the keys and values of all heads are made from one short vector, and engines keep
+ * only that. Its last numbers are a key with the position, which all heads share.
+ */
+const LATENT_DEFAULTS = {
+    ...{ num_experts_per_tok: 8, first_k_dense_replace: 3, n_routed_experts: 256 },
+    ...{ kv_lora_rank: 512, q_lora_rank: 1536, qk_rope_head_dim: 64, qk_nope_head_dim: 128, v_head_dim: 128 },
+  },
+  SPARSE_DEFAULTS = { index_topk: 2048, index_head_dim: 128, index_n_heads: 64 };
+const latent = (c: Config, index: boolean): Modules[] => {
+  const p = 'self_attn.',
+    rest: Modules = {
+      ...all(p, c.q_lora_rank ? ['q_a_proj', 'q_b_proj', 'o_proj'] : ['q_proj', 'o_proj'], 'attention'),
+      ...all(p, c.q_lora_rank ? ['q_a_layernorm', 'kv_a_layernorm'] : ['kv_a_layernorm'], 'norm'),
+      [`${p}kv_a_proj_with_mqa`]: 'cache',
+      ...(index
+        ? { ...all(`${p}indexer.`, ['wq_b', 'weights_proj'], 'attention'), [`${p}indexer.wk`]: 'cache', [`${p}indexer.k_norm`]: 'norm' }
+        : {}),
+    };
+  // Newer MLX files have two matrices instead of the one that makes keys and values.
+  return [
+    { ...rest, [`${p}kv_b_proj`]: 'attention' },
+    { ...rest, ...all(p, ['embed_q', 'unembed_out'], 'attention') },
+  ];
+};
+/** With an index, a token reads only the entries that the index selects. */
+const latentCache = (c: Config, reads = Infinity): Cache => ({
+  ...{ kind: 'kv', from: ['self_attn.kv_a_proj_with_mqa'], numbers: c.kv_lora_rank + c.qk_rope_head_dim },
+  ...{ tokens: 1, window: Infinity, reads },
+  // Engines such as vLLM calculate the scores and the sum of the values with the short vectors. Others keep the unpacked keys
+  // and values, which takes more memory but fewer operations. A limit has to hold for both.
+  ops: 2 * c.num_attention_heads * (c.qk_rope_head_dim + Math.min(2 * c.kv_lora_rank, c.qk_nope_head_dim + c.v_head_dim)),
+});
+/** Every token compares itself with these keys of all earlier ones. The authors and vLLM keep them as FP8, with an FP32 scale for 128. */
+const indexCache = (c: Config): Cache => ({
+  ...{ kind: 'index', from: ['self_attn.indexer.wk'], numbers: c.index_head_dim },
+  ...{ bits: 8 * c.index_head_dim + 32 * Math.ceil(c.index_head_dim / 128), tokens: 1, window: Infinity, reads: Infinity },
+  ...{ selects: c.index_topk, ops: 2 * c.index_n_heads * c.index_head_dim },
+});
+const latentSizes = (_: number, c: Config): Record<string, number> => {
+  const heads = c.num_attention_heads,
+    query = c.qk_nope_head_dim + c.qk_rope_head_dim;
+  return {
+    'self_attn.q_a_proj': c.q_lora_rank * c.hidden_size,
+    'self_attn.q_b_proj': heads * query * c.q_lora_rank,
+    'self_attn.kv_a_proj_with_mqa': (c.kv_lora_rank + c.qk_rope_head_dim) * c.hidden_size,
+    'self_attn.kv_b_proj': heads * (c.qk_nope_head_dim + c.v_head_dim) * c.kv_lora_rank,
+    'self_attn.embed_q': heads * c.qk_nope_head_dim * c.kv_lora_rank,
+    'self_attn.unembed_out': heads * c.v_head_dim * c.kv_lora_rank,
+    'self_attn.o_proj': heads * c.v_head_dim * c.hidden_size,
+    'self_attn.indexer.wk': c.index_head_dim * c.hidden_size,
+    'self_attn.indexer.wq_b': c.index_n_heads * c.index_head_dim * c.q_lora_rank,
+  };
+};
+/** The layers of GLM-5 that select tokens. The others use the selection of the last one before them. */
+const selects = (layer: number, c: Config): boolean =>
+  c.indexer_types
+    ? c.indexer_types[layer] === 'full'
+    : c.index_topk_pattern
+      ? c.index_topk_pattern[layer] === 'F'
+      : Math.max(layer - c.index_skip_topk_offset + 1, 0) % Math.max(c.index_topk_freq, 1) === 0;
 
 const GEMMA3: Adapter = {
     ...LIKE_LLAMA,
@@ -159,6 +267,24 @@ const GEMMA3: Adapter = {
       ];
     },
     idle: /^model\.(vision_tower|vision_adapter|vision_projection|audio_tower)\./,
+  },
+  DEEPSEEK_V3: Adapter = {
+    ...LIKE_LLAMA,
+    defaults: defaults(7168, 61, 128, null, null, 4096, LATENT_DEFAULTS),
+    attention: 'Multi-head latent',
+    headDim: c => c.qk_nope_head_dim + c.qk_rope_head_dim,
+    caches: (_, c) => [latentCache(c)],
+    sizes: latentSizes,
+    experts: c => c.n_routed_experts,
+    drafts,
+    layer: (layer, c) => latent(c, false).flatMap(x => deepseekLayer(x, isDense(layer, c))),
+  },
+  DEEPSEEK_V32: Adapter = {
+    ...DEEPSEEK_V3,
+    defaults: defaults(7168, 61, 128, null, null, 163_840, { ...LATENT_DEFAULTS, ...SPARSE_DEFAULTS }),
+    attention: 'Multi-head latent, sparse',
+    caches: (_, c) => [latentCache(c, c.index_topk), indexCache(c)],
+    layer: (layer, c) => latent(c, true).flatMap(x => deepseekLayer(x, isDense(layer, c))),
   },
   GPT2_FIELDS: Record<string, string> = {
     n_embd: 'hidden_size',
@@ -275,7 +401,27 @@ const ADAPTERS: Record<string, Adapter> = {
     }),
     experts: c => c.n_routed_experts,
     drafts,
-    layer: (layer, c) => deepseekLayer({ ...ATTENTION, ...(c.use_qk_norm ? QK_NORMS : {}) }, layer < c.first_k_dense_replace),
+    layer: (layer, c) => deepseekLayer({ ...ATTENTION, ...(c.use_qk_norm ? QK_NORMS : {}) }, isDense(layer, c)),
+  },
+  deepseek_v3: DEEPSEEK_V3,
+  kimi_k2: DEEPSEEK_V3,
+  kimi_k25: { ...DEEPSEEK_V3, language: config => config.text_config ?? {}, idle: /^(vision_tower|mm_projector)\./ },
+  deepseek_v32: DEEPSEEK_V32,
+  glm4_moe_lite: {
+    ...DEEPSEEK_V3,
+    defaults: defaults(2048, 47, 20, null, null, 202_752, {
+      ...{ num_experts_per_tok: 4, first_k_dense_replace: 1, n_routed_experts: 64 },
+      ...{ kv_lora_rank: 512, q_lora_rank: 768, qk_rope_head_dim: 64, qk_nope_head_dim: 192, v_head_dim: 256 },
+    }),
+  },
+  glm_moe_dsa: {
+    ...DEEPSEEK_V32,
+    defaults: defaults(6144, 78, 64, null, null, 202_752, {
+      ...{ ...LATENT_DEFAULTS, ...SPARSE_DEFAULTS, index_n_heads: 32, index_skip_topk_offset: 2, index_topk_freq: 1 },
+      ...{ q_lora_rank: 2048, qk_nope_head_dim: 192, v_head_dim: 256 },
+    }),
+    caches: (layer, c) => [latentCache(c, c.index_topk), ...(selects(layer, c) ? [indexCache(c)] : [])],
+    layer: (layer, c) => latent(c, selects(layer, c)).flatMap(x => deepseekLayer(x, isDense(layer, c))),
   },
   muse_spark: MUSE_SPARK,
   muse_spark_text: MUSE_SPARK,
@@ -336,11 +482,13 @@ function fit(m: Model): Architecture | string {
     hidden: number = c.hidden_size,
     heads: number = c.num_attention_heads,
     kvHeads: number = c.num_key_value_heads ?? heads,
-    headDim: number = c.head_dim ?? hidden / heads,
+    headDim: number = a.headDim?.(c) ?? c.head_dim ?? hidden / heads,
+    output = a.output ?? 'lm_head',
     // Files with several models state this for all of them, or only for the language model.
     tied: boolean = language.tie_word_embeddings || (m.config.tie_word_embeddings ?? a.defaults.tie_word_embeddings),
     moe = a.experts ? { total: a.experts(c), used: c.num_experts_per_tok as number } : null,
     drafts = a.drafts?.(c) ?? 0;
+  for (const field of a.needs ?? []) if (c[field] === undefined) return `config.json does not state ${field}.`;
   if (c.use_bidirectional_attention) return 'This model reads text in both directions, so it does not generate it token by token.';
   if (moe && !(moe.used >= 1 && moe.used <= moe.total)) return `config.json routes each token to ${moe.used} of ${moe.total} experts.`;
 
@@ -352,6 +500,7 @@ function fit(m: Model): Architecture | string {
     const inLayer = t.layer >= 0 && t.stack.replace(ROOT, '') === a.stack;
     if (t.unused) roles.set(t.name, 'unused');
     else if (inLayer && t.layer >= layers && t.layer < layers + drafts) roles.set(t.name, 'draft');
+    else if (a.draft?.test(t.name)) roles.set(t.name, 'draft');
     else if (a.idle?.test(t.name)) roles.set(t.name, 'idle');
     else {
       if (inLayer) inside[t.layer] ??= new Map();
@@ -370,16 +519,17 @@ function fit(m: Model): Architecture | string {
     /** The numbers that decide the size of the cache and the work of the attention must agree with the matrices. */
     sizes = new Map([
       [a.embedding, vocab * hidden],
-      ['lm_head', vocab * hidden],
+      [output, vocab * hidden],
       ['self_attn.q_proj', heads * headDim * hidden],
       ['self_attn.k_proj', kvHeads * headDim * hidden],
       ['self_attn.v_proj', kvHeads * headDim * hidden],
       ['self_attn.gate_proj', heads * headDim * hidden],
       ['self_attn.qkvg_proj', 2 * (heads + kvHeads) * headDim * hidden],
       ['attn.c_attn', (heads + 2 * kvHeads) * headDim * hidden],
-    ]);
+    ]),
+    caches: Cache[][] = [];
   /** Gives the tensors their roles, or says what does not fit. */
-  const assign = (found: Found, designs: Modules[], where: string): string | null => {
+  const assign = (found: Found, designs: Modules[], where = '', layer = -1): string | null => {
     const misfits = (d: Modules) => [...[...found.keys()].filter(k => !Object.hasOwn(d, k)), ...Object.keys(d).filter(k => !found.has(k))],
       design = designs.map(d => ({ d, wrong: misfits(d) })).sort((x, y) => x.wrong.length - y.wrong.length)[0],
       [wrong] = design.wrong;
@@ -387,25 +537,41 @@ function fit(m: Model): Architecture | string {
       return found.has(wrong)
         ? `${found.get(wrong)![0].t.name} is not part of the architecture ${type}.`
         : `The files have no ${wrong}${where}.`;
+    const special = layer < 0 ? {} : (a.sizes?.(layer, c) ?? {});
     for (const [module, list] of found) {
       const role = design.d[module],
         weights = list.filter(x => x.t.params && x.part !== 'bias').map(x => x.t),
         stacked = role === 'experts' && !module.includes('*'),
         have = stacked ? weights.reduce((sum, t) => sum + t.shape[0], 0) : weights.length,
         want = role === 'experts' ? moe!.total : 1;
-      if (have !== want) return `The files have ${have} of ${module}${where} instead of ${want}.`;
-      const size = sizes.get(module);
+      // Tables of indices have no weights.
+      if (have !== want && (have || role !== 'idle')) return `The files have ${have} of ${module}${where} instead of ${want}.`;
+      const size = special[module] ?? sizes.get(module);
       if (size !== undefined && weights[0].params !== size)
         return `${weights[0].name} has ${n(weights[0].params!)} weights, but config.json describes ${n(size)}.`;
       for (const { t } of list) roles.set(t.name, role === 'cache' && t !== weights[0] ? 'attention' : role);
     }
+    if (layer >= 0)
+      caches[layer] = a.caches?.(layer, c) ?? [
+        {
+          kind: 'kv',
+          from: [...found.keys()].filter(k => design.d[k] === 'cache'),
+          ...{ numbers: 2 * kvHeads * headDim, tokens: 1, window: windows[layer], reads: Infinity, ops: 4 * heads * headDim },
+        },
+      ];
     return null;
   };
-  const untied: Modules = { ...a.outside, [a.embedding]: 'idle', lm_head: 'head' },
+  const untied: Modules = { ...a.outside, [a.embedding]: 'idle', [output]: 'head' },
     shared: Modules = { ...a.outside, [a.embedding]: 'head' };
   // Some files of tied models also contain the output layer. Nobody needs this copy.
-  let reason = assign(outside, tied ? [shared, { ...shared, lm_head: 'unused' }] : [untied], '');
-  for (let i = 0; i < layers && !reason; i++) reason = assign(inside[i] ?? new Map(), a.layer(i, c), ` for layer ${i}`);
+  let reason = assign(outside, tied ? [shared, { ...shared, [output]: 'unused' }] : [untied]);
+  for (let i = 0; i < layers && !reason; i++) reason = assign(inside[i] ?? new Map(), a.layer(i, c), ` for layer ${i}`, i);
   if (reason) return reason;
-  return { layers, hidden, heads, headDim, kvHeads, vocab, maxContext: c.max_position_embeddings, windows, moe, tied, roles };
+  return {
+    ...{ layers, hidden, heads, headDim, vocab, moe, tied, roles, caches },
+    attention: a.attention ?? (kvHeads === 1 && heads > 1 ? 'Multi-query' : kvHeads < heads ? 'Grouped-query' : 'Multi-head'),
+    kvHeads: a.caches ? null : kvHeads,
+    maxContext: c.max_position_embeddings,
+    windows: caches.map(layer => Math.max(...layer.map(x => x.window))),
+  };
 }
