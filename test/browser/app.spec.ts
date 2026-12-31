@@ -1,5 +1,6 @@
 /** Runs the built app in a real browser. Run `npm run build` first. */
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
+import type { Bench, Gpu } from '../../src/core/hardware.ts';
 
 const Q8 = 'model.layers.8.self_attn.q_proj.weight';
 
@@ -12,6 +13,7 @@ const test = base.extend({
     });
     page.on('pageerror', e => errors.push(`uncaught: ${e.message}`));
     await use(page);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
     for (const text of await page.locator('.error:visible').allInnerTexts()) errors.push(`shown in the app: ${text}`);
     expect(errors).toEqual([]);
   },
@@ -33,6 +35,15 @@ async function compareWithTuned(page: Page): Promise<void> {
   await page.getByLabel('Compare with').selectOption({ label: 'demo-finetuned (49.3 MB)' });
   await expect(page.getByLabel('Color by').locator('option', { hasText: 'Relative change' })).toHaveCount(1);
   await expect(page.getByRole('status')).toBeHidden();
+}
+
+/** Replaces the GPU of this machine, so estimates can be tested on any machine. Everything else is read as usual. */
+async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null): Promise<void> {
+  await page.route('**/api/machine', async route => {
+    const response = await route.fetch();
+    const { machine } = await response.json();
+    await route.fulfill({ response, json: { machine: { ...machine, gpus }, bench } });
+  });
 }
 
 /** The table cell of one tensor in the column with this title. */
@@ -126,7 +137,7 @@ test('every section', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Bandwidth hierarchy' })).toBeVisible();
 
   await section(page, 'Roofline').click();
-  await expect(title).toHaveText('demo-base');
+  await expect(page.getByLabel('Prompt tokens')).toBeVisible();
 
   await section(page, 'Serving').click();
   await expect(title).toHaveText('Inference server');
@@ -134,4 +145,26 @@ test('every section', async ({ page }) => {
 
   await section(page, 'Models').click();
   await expect(page).toHaveTitle('demo-base · Weight Atlas');
+});
+
+test('speed limit from a measured GPU', async ({ page }) => {
+  const gpu: Gpu = { index: 0, name: 'Test GPU', vendor: 'nvidia', memory: 80e9, spec: null };
+  await pretendGpu(page, [gpu], { gpuBandwidth: 100e9, gpuFlops: 1e12, at: 0, notes: [] });
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base');
+  const result = page.locator('.page-host');
+  await expect(result).toContainText('Memory bandwidth 100 GB/s, measured.');
+  // By hand, for 1,024 prompt and 256 output tokens: a step reads all weights except the embedding table, 45,114,368 bytes,
+  // and the KV cache of 1,152 tokens on average, 12,288 bytes each. The sum divided by 100 GB/s is 593 µs.
+  await expect(result).toContainText('the slower one sets the step time: 590 µs, memory-bound');
+});
+
+test('no speed limit without a GPU', async ({ page }) => {
+  await pretendGpu(page, [], null);
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  await expect(result).toContainText('Run the benchmark in Hardware');
+  await expect(result).not.toContainText('tokens/s');
 });
