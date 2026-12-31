@@ -43,7 +43,9 @@ export function parseHeader(json: Record<string, any>, dataStart: number, fileSi
       issues.push(`${name}: malformed header entry`);
       continue;
     }
-    const shape = t.shape as number[], start = dataStart + a, end = dataStart + b;
+    const shape = t.shape as number[],
+      start = dataStart + a,
+      end = dataStart + b;
     if (end > fileSize) {
       issues.push(`${name}: data runs past the end of the file (file is truncated)`);
       continue;

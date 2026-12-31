@@ -1,7 +1,10 @@
 /** Turn a flat list of files into models: shards are stitched, loose checkpoints stay separate. */
 import type { SourceDesc } from './source.ts';
 
-export interface FoundFile { path: string; desc: SourceDesc }
+export interface FoundFile {
+  path: string;
+  desc: SourceDesc;
+}
 
 export interface ModelEntry {
   id: string;
@@ -21,7 +24,8 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
   const dirs = new Map<string, Map<string, SourceDesc>>();
   for (const f of files) {
     const cut = f.path.lastIndexOf('/');
-    const dir = cut < 0 ? '' : f.path.slice(0, cut), base = f.path.slice(cut + 1);
+    const dir = cut < 0 ? '' : f.path.slice(0, cut),
+      base = f.path.slice(cut + 1);
     if (!dirs.has(dir)) dirs.set(dir, new Map());
     dirs.get(dir)!.set(base, f.desc);
   }

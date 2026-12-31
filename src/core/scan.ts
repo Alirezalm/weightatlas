@@ -7,8 +7,15 @@ export const HIST_BINS = 2048;
 export const THUMB = 64;
 
 /** Exact counts over the symmetric range [-range, range]; range is always a power of two. */
-export interface Hist { range: number; bins: Uint32Array }
-export interface Thumb { rows: number; cols: number; rms: Float32Array }
+export interface Hist {
+  range: number;
+  bins: Uint32Array;
+}
+export interface Thumb {
+  rows: number;
+  cols: number;
+  rms: Float32Array;
+}
 
 export interface Stats {
   count: number;
@@ -45,7 +52,12 @@ export interface Stats {
   hash: string;
 }
 
-export interface Marginals { rowRms: Float32Array; colRms: Float32Array; rowMax: Float32Array; colMax: Float32Array }
+export interface Marginals {
+  rowRms: Float32Array;
+  colRms: Float32Array;
+  rowMax: Float32Array;
+  colMax: Float32Array;
+}
 
 export interface DiffStats {
   /** ||A-B|| / ||A|| */
@@ -73,7 +85,9 @@ export class HistogramBuilder {
       return;
     }
     while (absMax >= this.range) {
-      const old = this.bins, next = new Uint32Array(HIST_BINS), half = HIST_BINS / 2;
+      const old = this.bins,
+        next = new Uint32Array(HIST_BINS),
+        half = HIST_BINS / 2;
       for (let i = 0; i < HIST_BINS; i++) next[half + Math.floor((i - half) / 2)] += old[i];
       this.bins = next;
       this.range *= 2;
@@ -82,18 +96,24 @@ export class HistogramBuilder {
 }
 
 class Grid {
-  rows: number; cols: number; sum: Float64Array; n: Float64Array;
+  rows: number;
+  cols: number;
+  sum: Float64Array;
+  n: Float64Array;
   private rowOf: (r: number) => number;
   readonly colCell: Uint16Array;
   constructor(rows: number, cols: number) {
-    this.rows = Math.min(THUMB, rows); this.cols = Math.min(THUMB, cols);
+    this.rows = Math.min(THUMB, rows);
+    this.cols = Math.min(THUMB, cols);
     this.sum = new Float64Array(this.rows * this.cols);
     this.n = new Float64Array(this.rows * this.cols);
-    this.rowOf = r => Math.floor(r * this.rows / rows);
+    this.rowOf = r => Math.floor((r * this.rows) / rows);
     this.colCell = new Uint16Array(cols);
-    for (let c = 0; c < cols; c++) this.colCell[c] = Math.floor(c * this.cols / cols);
+    for (let c = 0; c < cols; c++) this.colCell[c] = Math.floor((c * this.cols) / cols);
   }
-  base(r: number): number { return this.rowOf(r) * this.cols; }
+  base(r: number): number {
+    return this.rowOf(r) * this.cols;
+  }
   done(): Thumb {
     const rms = new Float32Array(this.sum.length);
     for (let i = 0; i < rms.length; i++) rms[i] = this.n[i] ? Math.sqrt(this.sum[i] / this.n[i]) : NaN;
@@ -101,19 +121,35 @@ class Grid {
   }
 }
 
-const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+const f32 = new Float32Array(1),
+  u32 = new Uint32Array(f32.buffer);
 const GROUP = 32;
 
 export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; marginals: Marginals }> {
   const { rows, cols } = ref;
   const total = rows * cols;
-  let nan = 0, inf = 0, zeros = 0, subnormal = 0, min = Infinity, max = -Infinity;
-  let s1 = 0, s2 = 0, s3 = 0, s4 = 0, errQ4 = 0, errQ8 = 0;
-  let h1 = 0x811c9dc5, h2 = 0x9e3779b9, lowBits = 0;
-  const hist = new HistogramBuilder(), exponents = new Uint32Array(256);
+  let nan = 0,
+    inf = 0,
+    zeros = 0,
+    subnormal = 0,
+    min = Infinity,
+    max = -Infinity;
+  let s1 = 0,
+    s2 = 0,
+    s3 = 0,
+    s4 = 0,
+    errQ4 = 0,
+    errQ8 = 0;
+  let h1 = 0x811c9dc5,
+    h2 = 0x9e3779b9,
+    lowBits = 0;
+  const hist = new HistogramBuilder(),
+    exponents = new Uint32Array(256);
   const grid = new Grid(rows, cols);
-  const colSum = new Float64Array(cols), colMax = new Float32Array(cols);
-  const rowRms = new Float32Array(rows), rowMax = new Float32Array(rows);
+  const colSum = new Float64Array(cols),
+    colMax = new Float32Array(cols);
+  const rowRms = new Float32Array(rows),
+    rowMax = new Float32Array(rows);
   const isF32 = ref.part.dtype === 'F32';
   const isInt = /^[IUB](?!F)/.test(ref.part.dtype) && !ref.quant;
   const quantizable = !ref.quant && !isInt && rows > 1 && cols >= GROUP;
@@ -124,13 +160,19 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
     const raw = await readRaw2(ref, r0, r1);
     if (raw.bytes) {
       const words = new Uint32Array(raw.bytes, 0, raw.bytes.byteLength >> 2);
-      let a = h1, b = h2, low = lowBits;
+      let a = h1,
+        b = h2,
+        low = lowBits;
       for (let i = 0; i < words.length; i++) {
         const w = words[i];
-        a = Math.imul(a ^ w, 0x01000193); b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 13); low |= w;
+        a = Math.imul(a ^ w, 0x01000193);
+        b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 13);
+        low |= w;
       }
       for (const byte of new Uint8Array(raw.bytes, words.length * 4)) a = Math.imul(a ^ byte, 0x01000193);
-      h1 = a; h2 = b; lowBits = low;
+      h1 = a;
+      h2 = b;
+      lowBits = low;
     }
     const v = raw.values;
     const bitsView = v instanceof Float32Array ? new Uint32Array(v.buffer, v.byteOffset, v.length) : null;
@@ -145,30 +187,48 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
       if (a > absMax) absMax = a;
     }
     hist.fit(absMax);
-    const bins = hist.bins, half = HIST_BINS / 2, inv = half / hist.range;
+    const bins = hist.bins,
+      half = HIST_BINS / 2,
+      inv = half / hist.range;
 
     for (let r = r0, i = 0; r < r1; r++) {
-      const base = grid.base(r), rowStart = i;
-      let rowSum = 0, rMax = 0, rowBad = 0;
+      const base = grid.base(r),
+        rowStart = i;
+      let rowSum = 0,
+        rMax = 0,
+        rowBad = 0;
       for (let c = 0; c < cols; c++, i++) {
         const x = v[i];
         if (x - x !== 0) {
-          if (Number.isNaN(x)) nan++; else inf++;
-          rowBad++; continue;
+          if (Number.isNaN(x)) nan++;
+          else inf++;
+          rowBad++;
+          continue;
         }
         let e: number;
         if (bitsView) e = (bitsView[i] >>> 23) & 255;
-        else { f32[0] = x; e = (u32[0] >>> 23) & 255; }
+        else {
+          f32[0] = x;
+          e = (u32[0] >>> 23) & 255;
+        }
         if (x === 0) zeros++;
-        else { exponents[e]++; if (e === 0) subnormal++; }
-        const a = x < 0 ? -x : x, q = x * x;
-        s1 += x; rowSum += q; s3 += q * x; s4 += q * q;
+        else {
+          exponents[e]++;
+          if (e === 0) subnormal++;
+        }
+        const a = x < 0 ? -x : x,
+          q = x * x;
+        s1 += x;
+        rowSum += q;
+        s3 += q * x;
+        s4 += q * q;
         bins[Math.floor(x * inv) + half]++;
         if (a > rMax) rMax = a;
         colSum[c] += q;
         if (a > colMax[c]) colMax[c] = a;
         const cell = base + grid.colCell[c];
-        grid.sum[cell] += q; grid.n[cell]++;
+        grid.sum[cell] += q;
+        grid.n[cell]++;
       }
       s2 += rowSum;
       rowRms[r] = Math.sqrt(rowSum / Math.max(1, cols - rowBad));
@@ -177,13 +237,24 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
         const d8 = rMax / 127;
         for (let g = rowStart; g < i; g += GROUP) {
           const end = Math.min(i, g + GROUP);
-          let lo = v[g], hi = v[g];
-          for (let k = g + 1; k < end; k++) { const x = v[k]; if (x < lo) lo = x; else if (x > hi) hi = x; }
+          let lo = v[g],
+            hi = v[g];
+          for (let k = g + 1; k < end; k++) {
+            const x = v[k];
+            if (x < lo) lo = x;
+            else if (x > hi) hi = x;
+          }
           const d4 = (hi - lo) / 15;
           for (let k = g; k < end; k++) {
             const x = v[k];
-            if (d4 > 0) { const e = x - (Math.floor((x - lo) / d4 + 0.5) * d4 + lo); errQ4 += e * e; }
-            if (d8 > 0) { const e = x - Math.floor(x / d8 + 0.5) * d8; errQ8 += e * e; }
+            if (d4 > 0) {
+              const e = x - (Math.floor((x - lo) / d4 + 0.5) * d4 + lo);
+              errQ4 += e * e;
+            }
+            if (d8 > 0) {
+              const e = x - Math.floor(x / d8 + 0.5) * d8;
+              errQ8 += e * e;
+            }
           }
         }
       }
@@ -191,26 +262,44 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
   }
 
   const n = total - nan - inf;
-  const mean = n ? s1 / n : NaN, m2 = s2 / n;
+  const mean = n ? s1 / n : NaN,
+    m2 = s2 / n;
   const variance = Math.max(0, m2 - mean * mean);
-  const m4 = s4 / n - 4 * mean * s3 / n + 6 * mean * mean * m2 - 3 * mean ** 4;
+  const m4 = s4 / n - (4 * mean * s3) / n + 6 * mean * mean * m2 - 3 * mean ** 4;
   // Rounding noise can fake a tiny variance for constant tensors.
   const std = min === max ? 0 : Math.sqrt(variance);
   const colRms = new Float32Array(cols);
   for (let c = 0; c < cols; c++) colRms[c] = Math.sqrt(colSum[c] / rows);
   const matrix = rows >= 16 && cols >= 16;
-  const cp = matrix ? peak(colRms) : NO_PEAK, rp = matrix ? peak(rowRms) : NO_PEAK;
-  const db = (err: number) => !quantizable || nan + inf > 0 || s2 === 0 ? NaN : err === 0 ? Infinity : 10 * Math.log10(s2 / err);
+  const cp = matrix ? peak(colRms) : NO_PEAK,
+    rp = matrix ? peak(rowRms) : NO_PEAK;
+  const db = (err: number) => (!quantizable || nan + inf > 0 || s2 === 0 ? NaN : err === 0 ? Infinity : 10 * Math.log10(s2 / err));
 
   return {
     stats: {
-      count: total, nan, inf, zeros, subnormal,
-      min: n ? min : NaN, max: n ? max : NaN, absMax: n ? Math.max(Math.abs(min), Math.abs(max)) : NaN,
-      mean, std, rms: Math.sqrt(m2), kurtosis: std > 0 ? m4 / (variance * variance) - 3 : NaN,
-      hist: { range: hist.range, bins: hist.bins }, exponents, thumb: grid.done(),
-      deadRows: rows > 1 ? count0(rowMax, rowRms) : 0, deadCols: rows > 1 ? count0(colMax, colRms) : 0,
-      colPeak: cp.ratio, colPeakIndex: cp.index, rowPeak: rp.ratio, rowPeakIndex: rp.index,
-      q4: db(errQ4), q8: db(errQ8),
+      count: total,
+      nan,
+      inf,
+      zeros,
+      subnormal,
+      min: n ? min : NaN,
+      max: n ? max : NaN,
+      absMax: n ? Math.max(Math.abs(min), Math.abs(max)) : NaN,
+      mean,
+      std,
+      rms: Math.sqrt(m2),
+      kurtosis: std > 0 ? m4 / (variance * variance) - 3 : NaN,
+      hist: { range: hist.range, bins: hist.bins },
+      exponents,
+      thumb: grid.done(),
+      deadRows: rows > 1 ? count0(rowMax, rowRms) : 0,
+      deadCols: rows > 1 ? count0(colMax, colRms) : 0,
+      colPeak: cp.ratio,
+      colPeakIndex: cp.index,
+      rowPeak: rp.ratio,
+      rowPeakIndex: rp.index,
+      q4: db(errQ4),
+      q8: db(errQ8),
       fitsBf16: isF32 && total > 0 && nan + inf === 0 && (lowBits & 0xffff) === 0,
       hash: ref.quant ? '' : hex(h1) + hex(h2),
     },
@@ -242,48 +331,81 @@ function peak(a: Float32Array): { ratio: number; index: number } {
 
 /** Row and column profiles of a - b. */
 export async function diffMarginals(a: TensorRef, b: TensorRef): Promise<Marginals> {
-  const { rows, cols } = a, step = rowsPerChunk(cols), colSum = new Float64Array(cols);
-  const rowRms = new Float32Array(rows), rowMax = new Float32Array(rows), colMax = new Float32Array(cols);
+  const { rows, cols } = a,
+    step = rowsPerChunk(cols),
+    colSum = new Float64Array(cols);
+  const rowRms = new Float32Array(rows),
+    rowMax = new Float32Array(rows),
+    colMax = new Float32Array(cols);
   for (let r0 = 0; r0 < rows; r0 += step) {
     const r1 = Math.min(rows, r0 + step);
     const [x, y] = await Promise.all([readRows(a, r0, r1), readRows(b, r0, r1)]);
     for (let r = r0, i = 0; r < r1; r++) {
-      let sum = 0, max = 0;
+      let sum = 0,
+        max = 0;
       for (let c = 0; c < cols; c++, i++) {
         const d = Math.abs(x[i] - y[i]);
         if (d - d !== 0) continue;
-        sum += d * d; colSum[c] += d * d;
+        sum += d * d;
+        colSum[c] += d * d;
         if (d > max) max = d;
         if (d > colMax[c]) colMax[c] = d;
       }
-      rowRms[r] = Math.sqrt(sum / cols); rowMax[r] = max;
+      rowRms[r] = Math.sqrt(sum / cols);
+      rowMax[r] = max;
     }
   }
   return { rowRms, rowMax, colMax, colRms: Float32Array.from(colSum, s => Math.sqrt(s / rows)) };
 }
 
 export async function scanDiff(a: TensorRef, b: TensorRef): Promise<DiffStats> {
-  const { rows, cols } = a, grid = new Grid(rows, cols), step = rowsPerChunk(cols);
-  let aa = 0, bb = 0, ab = 0, dd = 0, maxDelta = 0, changed = 0, skipped = 0;
+  const { rows, cols } = a,
+    grid = new Grid(rows, cols),
+    step = rowsPerChunk(cols);
+  let aa = 0,
+    bb = 0,
+    ab = 0,
+    dd = 0,
+    maxDelta = 0,
+    changed = 0,
+    skipped = 0;
   for (let r0 = 0; r0 < rows; r0 += step) {
     const r1 = Math.min(rows, r0 + step);
     const [x, y] = await Promise.all([readRows(a, r0, r1), readRows(b, r0, r1)]);
     for (let r = r0, i = 0; r < r1; r++) {
       const base = grid.base(r);
       for (let c = 0; c < cols; c++, i++) {
-        const p = x[i], q = y[i], d = p - q;
-        if (d - d !== 0) { skipped++; continue; }
-        aa += p * p; bb += q * q; ab += p * q; dd += d * d;
-        if (d !== 0) { changed++; const m = d < 0 ? -d : d; if (m > maxDelta) maxDelta = m; }
+        const p = x[i],
+          q = y[i],
+          d = p - q;
+        if (d - d !== 0) {
+          skipped++;
+          continue;
+        }
+        aa += p * p;
+        bb += q * q;
+        ab += p * q;
+        dd += d * d;
+        if (d !== 0) {
+          changed++;
+          const m = d < 0 ? -d : d;
+          if (m > maxDelta) maxDelta = m;
+        }
         const cell = base + grid.colCell[c];
-        grid.sum[cell] += d * d; grid.n[cell]++;
+        grid.sum[cell] += d * d;
+        grid.n[cell]++;
       }
     }
   }
   const n = rows * cols - skipped;
   return {
-    relative: dd === 0 ? 0 : Math.sqrt(dd / aa), cosine: dd === 0 ? 1 : ab / Math.sqrt(aa * bb),
-    sqnr: dd === 0 ? Infinity : 10 * Math.log10(aa / dd), maxDelta,
-    changed: n ? changed / n : NaN, rmsDelta: Math.sqrt(dd / n), skipped, thumb: grid.done(),
+    relative: dd === 0 ? 0 : Math.sqrt(dd / aa),
+    cosine: dd === 0 ? 1 : ab / Math.sqrt(aa * bb),
+    sqnr: dd === 0 ? Infinity : 10 * Math.log10(aa / dd),
+    maxDelta,
+    changed: n ? changed / n : NaN,
+    rmsDelta: Math.sqrt(dd / n),
+    skipped,
+    thumb: grid.done(),
   };
 }

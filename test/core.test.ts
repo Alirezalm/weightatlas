@@ -14,24 +14,37 @@ import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
 
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
-const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({ kind: 'file', name, size: data.length, mtime: 0, file: new Blob([data as BlobPart]) });
+const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({
+  kind: 'file',
+  name,
+  size: data.length,
+  mtime: 0,
+  file: new Blob([data as BlobPart]),
+});
 
 /** Build a safetensors file from raw parts of any dtype. */
 function raw(parts: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }>): Uint8Array {
   const header: any = {};
   let at = 0;
-  for (const [n, p] of Object.entries(parts)) header[n] = { dtype: p.dtype, shape: p.shape, data_offsets: [at, at += p.data.byteLength] };
-  const head = new TextEncoder().encode(JSON.stringify(header)), out = new Uint8Array(8 + head.length + at);
+  for (const [n, p] of Object.entries(parts)) header[n] = { dtype: p.dtype, shape: p.shape, data_offsets: [at, (at += p.data.byteLength)] };
+  const head = new TextEncoder().encode(JSON.stringify(header)),
+    out = new Uint8Array(8 + head.length + at);
   new DataView(out.buffer).setBigUint64(0, BigInt(head.length), true);
   out.set(head, 8);
   let q = 8 + head.length;
-  for (const p of Object.values(parts)) { out.set(new Uint8Array(p.data.buffer, p.data.byteOffset, p.data.byteLength), q); q += p.data.byteLength; }
+  for (const p of Object.values(parts)) {
+    out.set(new Uint8Array(p.data.buffer, p.data.byteOffset, p.data.byteLength), q);
+    q += p.data.byteLength;
+  }
   return out;
 }
-const open = (data: Uint8Array, config?: object): Promise<Model> => loadModel(groupModels([
-  { path: 'm/model.safetensors', desc: blob(data) },
-  ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
-])[0]);
+const open = (data: Uint8Array, config?: object): Promise<Model> =>
+  loadModel(
+    groupModels([
+      { path: 'm/model.safetensors', desc: blob(data) },
+      ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
+    ])[0],
+  );
 const f32 = (shape: number[], data: number[]) => open(encodeSafetensors([{ name: 'x', shape, data: Float32Array.from(data) }]));
 
 test('decodes every small float format', () => {
@@ -61,16 +74,30 @@ test('unread tensors are reported as critical', async () => {
 });
 
 test('groups shards, loose checkpoints and the Hugging Face cache', () => {
-  const d = blob(new Uint8Array(1)), f = (path: string) => ({ path, desc: { ...d, name: path.split('/').at(-1)! } });
+  const d = blob(new Uint8Array(1)),
+    f = (path: string) => ({ path, desc: { ...d, name: path.split('/').at(-1)! } });
   const m = groupModels([
-    f('hub/models--org--big/snapshots/abc/model-00001-of-00002.safetensors'), f('hub/models--org--big/snapshots/abc/model-00002-of-00002.safetensors'),
-    f('runs/step_10.safetensors'), f('runs/step_2.safetensors'),
+    f('hub/models--org--big/snapshots/abc/model-00001-of-00002.safetensors'),
+    f('hub/models--org--big/snapshots/abc/model-00002-of-00002.safetensors'),
+    f('runs/step_10.safetensors'),
+    f('runs/step_2.safetensors'),
   ]);
-  assert.deepEqual(m.map(x => [x.name, x.files.length]), [['org/big', 2], ['runs / step_2', 1], ['runs / step_10', 1]]);
+  assert.deepEqual(
+    m.map(x => [x.name, x.files.length]),
+    [
+      ['org/big', 2],
+      ['runs / step_2', 1],
+      ['runs / step_10', 1],
+    ],
+  );
 });
 
 test('parses names and shapes', () => {
-  assert.deepEqual(parseName('model.layers.12.mlp.experts.3.w1.weight'), { layer: 12, stack: 'model.layers', role: 'mlp.experts.*.w1.weight' });
+  assert.deepEqual(parseName('model.layers.12.mlp.experts.3.w1.weight'), {
+    layer: 12,
+    stack: 'model.layers',
+    role: 'mlp.experts.*.w1.weight',
+  });
   assert.equal(parseName('lm_head.weight').layer, -1);
   assert.deepEqual(matrixShape([64, 3, 7, 7]), [64, 147]);
   assert.deepEqual(matrixShape([32, 2880, 90]), [92160, 90]);
@@ -80,54 +107,84 @@ test('parses names and shapes', () => {
 test('statistics match a direct calculation', async () => {
   const data = Array.from({ length: 40 * 50 }, (_, i) => Math.sin(i * 1.7) * (i % 13 ? 0.1 : 2));
   const { stats: s, marginals: m } = await scanTensor((await f32([40, 50], data)).tensors[0].ref);
-  const v = Array.from(Float32Array.from(data)), n = v.length, mean = v.reduce((a, b) => a + b) / n;
+  const v = Array.from(Float32Array.from(data)),
+    n = v.length,
+    mean = v.reduce((a, b) => a + b) / n;
   const mom = (k: number) => v.reduce((a, b) => a + (b - mean) ** k, 0) / n;
-  near(s.mean, mean); near(s.std, Math.sqrt(mom(2))); near(s.kurtosis, mom(4) / mom(2) ** 2 - 3);
-  assert.equal(s.min, Math.min(...v)); assert.equal(s.max, Math.max(...v)); assert.equal(s.zeros, v.filter(x => x === 0).length);
-  assert.equal(s.hist.bins.reduce((a, b) => a + b, 0), n);
+  near(s.mean, mean);
+  near(s.std, Math.sqrt(mom(2)));
+  near(s.kurtosis, mom(4) / mom(2) ** 2 - 3);
+  assert.equal(s.min, Math.min(...v));
+  assert.equal(s.max, Math.max(...v));
+  assert.equal(s.zeros, v.filter(x => x === 0).length);
+  assert.equal(
+    s.hist.bins.reduce((a, b) => a + b, 0),
+    n,
+  );
   near(m.rowRms[3], Math.sqrt(v.slice(150, 200).reduce((a, b) => a + b * b, 0) / 50));
   near(m.colRms[7], Math.sqrt(v.filter((_, i) => i % 50 === 7).reduce((a, b) => a + b * b, 0) / 40));
 });
 
 test('counts NaN, infinity, dead rows and dead columns', async () => {
   const data = Array.from({ length: 400 }, (_, i) => (Math.floor(i / 20) === 4 || i % 20 === 9 ? 0 : 1 + i));
-  data[0] = NaN; data[1] = Infinity;
+  data[0] = NaN;
+  data[1] = Infinity;
   const { stats: s } = await scanTensor((await f32([20, 20], data)).tensors[0].ref);
   assert.deepEqual([s.nan, s.inf, s.deadRows, s.deadCols], [1, 1, 1, 1]);
   assert.ok(Number.isFinite(s.mean) && Number.isFinite(s.max));
 });
 
 test('histogram growth keeps exact counts', () => {
-  const h = new HistogramBuilder(), values = [0.5, -0.5, 0.9, -0.9];
+  const h = new HistogramBuilder(),
+    values = [0.5, -0.5, 0.9, -0.9];
   h.fit(0.9);
-  for (const x of values) h.bins[Math.floor(x * 1024 / h.range) + 1024]++;
+  for (const x of values) h.bins[Math.floor((x * 1024) / h.range) + 1024]++;
   h.fit(100);
   assert.equal(h.range, 128);
-  for (const x of values) assert.ok(h.bins[Math.floor(x * 1024 / h.range) + 1024] > 0);
-  assert.equal(h.bins.reduce((a, b) => a + b, 0), 4);
+  for (const x of values) assert.ok(h.bins[Math.floor((x * 1024) / h.range) + 1024] > 0);
+  assert.equal(
+    h.bins.reduce((a, b) => a + b, 0),
+    4,
+  );
 });
 
 test('dequantizes MLX affine weights at several bit widths', async () => {
   for (const bits of [2, 3, 4, 6, 8]) {
-    const cols = 64, rows = 2, q = Array.from({ length: rows * cols }, (_, i) => (i * 7 + 3) % 2 ** bits);
+    const cols = 64,
+      rows = 2,
+      q = Array.from({ length: rows * cols }, (_, i) => (i * 7 + 3) % 2 ** bits);
     let big = 0n;
-    q.forEach((x, i) => { big |= BigInt(x) << BigInt(i * bits); });
-    const packed = new Uint32Array(rows * cols * bits / 32).map((_, i) => Number(big >> BigInt(32 * i) & 0xffffffffn));
-    const m = await open(raw({
-      'a.weight': { dtype: 'U32', shape: [rows, cols * bits / 32], data: packed },
-      'a.scales': { dtype: 'F32', shape: [rows, 1], data: Float32Array.of(0.5, 2) },
-      'a.biases': { dtype: 'F32', shape: [rows, 1], data: Float32Array.of(-1, 3) },
-    }), { quantization: { bits, group_size: 64 } });
+    q.forEach((x, i) => {
+      big |= BigInt(x) << BigInt(i * bits);
+    });
+    const packed = new Uint32Array((rows * cols * bits) / 32).map((_, i) => Number((big >> BigInt(32 * i)) & 0xffffffffn));
+    const m = await open(
+      raw({
+        'a.weight': { dtype: 'U32', shape: [rows, (cols * bits) / 32], data: packed },
+        'a.scales': { dtype: 'F32', shape: [rows, 1], data: Float32Array.of(0.5, 2) },
+        'a.biases': { dtype: 'F32', shape: [rows, 1], data: Float32Array.of(-1, 3) },
+      }),
+      { quantization: { bits, group_size: 64 } },
+    );
     assert.equal(m.tensors.length, 1);
     assert.deepEqual([m.tensors[0].dtype, m.tensors[0].shape], [`Q${bits} g64`, [2, 64]]);
-    assert.deepEqual([...await readRows(m.tensors[0].ref, 0, 2)], q.map((x, i) => i < 64 ? x * 0.5 - 1 : x * 2 + 3));
-    assert.deepEqual([...await readRows(m.tensors[0].ref, 1, 2)], q.slice(64).map(x => x * 2 + 3));
+    assert.deepEqual(
+      [...(await readRows(m.tensors[0].ref, 0, 2))],
+      q.map((x, i) => (i < 64 ? x * 0.5 - 1 : x * 2 + 3)),
+    );
+    assert.deepEqual(
+      [...(await readRows(m.tensors[0].ref, 1, 2))],
+      q.slice(64).map(x => x * 2 + 3),
+    );
   }
 });
 
 test('tiles agree with the values they summarise', async () => {
-  const rows = 1100, cols = 700, data = Array.from({ length: rows * cols }, (_, i) => Math.cos(i) * (1 + i % 5));
-  const ref = (await f32([rows, cols], data)).tensors[0].ref, v = Float32Array.from(data);
+  const rows = 1100,
+    cols = 700,
+    data = Array.from({ length: rows * cols }, (_, i) => Math.cos(i) * (1 + (i % 5)));
+  const ref = (await f32([rows, cols], data)).tensors[0].ref,
+    v = Float32Array.from(data);
   const exact = await computeTile(ref, null, { lr: 0, lc: 0, tr: 1, tc: 1 });
   assert.deepEqual([exact.rows, exact.cols], [512, 188]);
   assert.equal(exact.data[(5 * 188 + 9) * 4], v[(512 + 5) * cols + 512 + 9]);
@@ -140,19 +197,39 @@ test('tiles agree with the values they summarise', async () => {
 });
 
 test('eigenvalues and spectrum', async () => {
-  const n = 30, g = new Float64Array(n * n);
-  for (let i = 0; i < n; i++) { g[i * n + i] = 2; if (i) g[i * n + i - 1] = g[(i - 1) * n + i] = -1; }
+  const n = 30,
+    g = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    g[i * n + i] = 2;
+    if (i) g[i * n + i - 1] = g[(i - 1) * n + i] = -1;
+  }
   const e = symmetricEigenvalues(g.slice(), n).sort();
-  e.forEach((x, k) => { near(x, 2 - 2 * Math.cos((k + 1) * Math.PI / (n + 1)), 1e-9); });
+  e.forEach((x, k) => {
+    near(x, 2 - 2 * Math.cos(((k + 1) * Math.PI) / (n + 1)), 1e-9);
+  });
   // Dense case: trace and squared Frobenius norm must be preserved.
   const a = new Float64Array(n * n);
   for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) a[i * n + j] = a[j * n + i] = Math.sin(i * 3 + j * 5 + i * j);
   const w = symmetricEigenvalues(a.slice(), n);
-  near(w.reduce((s, x) => s + x, 0), Array.from({ length: n }, (_, i) => a[i * n + i]).reduce((s, x) => s + x, 0), 1e-9);
-  near(w.reduce((s, x) => s + x * x, 0), a.reduce((s, x) => s + x * x, 0), 1e-9);
+  near(
+    w.reduce((s, x) => s + x, 0),
+    Array.from({ length: n }, (_, i) => a[i * n + i]).reduce((s, x) => s + x, 0),
+    1e-9,
+  );
+  near(
+    w.reduce((s, x) => s + x * x, 0),
+    a.reduce((s, x) => s + x * x, 0),
+    1e-9,
+  );
   // Rank two, in both orientations.
-  for (const [r, c] of [[90, 40], [40, 90]]) {
-    const m = await f32([r, c], Array.from({ length: r * c }, (_, i) => 3 * Math.sin(Math.floor(i / c)) * Math.cos(i % c) + ((Math.floor(i / c) % 2) * (i % c % 3))));
+  for (const [r, c] of [
+    [90, 40],
+    [40, 90],
+  ]) {
+    const m = await f32(
+      [r, c],
+      Array.from({ length: r * c }, (_, i) => 3 * Math.sin(Math.floor(i / c)) * Math.cos(i % c) + (Math.floor(i / c) % 2) * ((i % c) % 3)),
+    );
     const s = await computeSpectrum(m.tensors[0].ref, null);
     assert.equal(s.values.length, 40);
     assert.ok(s.values[1] > 1 && s.values[2] < 1e-2, `${s.values.slice(0, 4)}`);
@@ -170,7 +247,9 @@ test('demo: planted problems are found, and the merged adapter shows as rank 4',
   assert.ok(f.get('layers')?.items.some(i => i.tensor === 'model.layers.9.self_attn.o_proj.weight'));
   assert.ok(f.has('duplicates') && f.has('columns'));
 
-  const pair = matchTensors(a, b), q = 'model.layers.8.self_attn.q_proj.weight', k = 'model.layers.8.self_attn.k_proj.weight';
+  const pair = matchTensors(a, b),
+    q = 'model.layers.8.self_attn.q_proj.weight',
+    k = 'model.layers.8.self_attn.k_proj.weight';
   assert.equal(pair.size, a.tensors.length);
   assert.equal((await scanDiff(a.byName.get(k)!.ref, pair.get(k)!.ref)).relative, 0);
   assert.ok((await scanDiff(a.byName.get(q)!.ref, pair.get(q)!.ref)).relative > 0.01);
@@ -181,11 +260,31 @@ test('demo: planted problems are found, and the merged adapter shows as rank 4',
 test('structure follows the data flow and keeps the residual stream vertical', async () => {
   const { structure, componentOf, flowRank, transposed, magnitudeQuantiles, cachePerToken } = await import('../src/core/structure.ts');
   const order = (r: string[]) => [...r].sort((a, b) => flowRank(a) - flowRank(b));
-  const llama = ['input_layernorm.weight', 'self_attn.q_proj.weight', 'self_attn.q_norm.weight', 'self_attn.k_proj.weight', 'self_attn.k_norm.weight', 'self_attn.v_proj.weight', 'self_attn.o_proj.weight', 'post_attention_layernorm.weight', 'mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight'];
+  const llama = [
+    'input_layernorm.weight',
+    'self_attn.q_proj.weight',
+    'self_attn.q_norm.weight',
+    'self_attn.k_proj.weight',
+    'self_attn.k_norm.weight',
+    'self_attn.v_proj.weight',
+    'self_attn.o_proj.weight',
+    'post_attention_layernorm.weight',
+    'mlp.gate_proj.weight',
+    'mlp.up_proj.weight',
+    'mlp.down_proj.weight',
+  ];
   assert.deepEqual(order([...llama].reverse()), llama);
   const gpt2 = ['ln_1.weight', 'attn.c_attn.weight', 'attn.c_proj.weight', 'ln_2.weight', 'mlp.c_fc.weight', 'mlp.c_proj.weight'];
   assert.deepEqual(order([...gpt2].reverse()), gpt2);
-  const bert = ['attention.self.query.weight', 'attention.self.key.weight', 'attention.self.value.weight', 'attention.output.dense.weight', 'intermediate.dense.weight', 'output.dense.weight', 'output.LayerNorm.weight'];
+  const bert = [
+    'attention.self.query.weight',
+    'attention.self.key.weight',
+    'attention.self.value.weight',
+    'attention.output.dense.weight',
+    'intermediate.dense.weight',
+    'output.dense.weight',
+    'output.LayerNorm.weight',
+  ];
   assert.deepEqual(order([...bert].reverse()), bert);
   assert.equal(componentOf({ name: 'lm_head.weight', role: 'lm_head.weight', layer: -1 }), 'embedding');
   assert.equal(componentOf({ name: '', role: 'attention.output.LayerNorm.weight', layer: 2 }), 'norm');
@@ -193,20 +292,33 @@ test('structure follows the data flow and keeps the residual stream vertical', a
 
   const { demoModels } = await import('../src/core/demo.ts');
   const { loadModel } = await import('../src/core/model.ts');
-  const m = await loadModel(demoModels()[0]), s = structure(m);
+  const m = await loadModel(demoModels()[0]),
+    s = structure(m);
   assert.equal(s.hidden, 256);
   assert.equal(s.stacks[0].layers, 12);
-  assert.deepEqual(s.before.map(t => t.name), ['model.embed_tokens.weight']);
-  assert.deepEqual(s.after.map(t => t.name), ['lm_head.weight', 'model.norm.weight']);
+  assert.deepEqual(
+    s.before.map(t => t.name),
+    ['model.embed_tokens.weight'],
+  );
+  assert.deepEqual(
+    s.after.map(t => t.name),
+    ['lm_head.weight', 'model.norm.weight'],
+  );
   const get = (n: string) => m.byName.get(`model.layers.0.${n}.weight`)!;
   assert.equal(transposed(get('mlp.up_proj'), 256), true);
   assert.equal(transposed(get('mlp.down_proj'), 256), false);
   assert.equal(transposed(get('self_attn.q_proj'), 256), true);
   assert.equal(transposed(get('self_attn.o_proj'), 256), false);
 
-  const exponents = new Uint32Array(256); exponents[127] = 50; exponents[128] = 50; // half in [1,2), half in [2,4)
+  const exponents = new Uint32Array(256);
+  exponents[127] = 50;
+  exponents[128] = 50; // half in [1,2), half in [2,4)
   const q = magnitudeQuantiles([{ exponents, absMax: 3.5 } as any], [0.5, 1])!;
-  assert.equal(q[0], 2); assert.equal(q[1], 3.5);
-  assert.equal(cachePerToken({ num_hidden_layers: 28, num_attention_heads: 16, num_key_value_heads: 8, head_dim: 128, hidden_size: 1024 }), 2 * 28 * 8 * 128 * 2);
+  assert.equal(q[0], 2);
+  assert.equal(q[1], 3.5);
+  assert.equal(
+    cachePerToken({ num_hidden_layers: 28, num_attention_heads: 16, num_key_value_heads: 8, head_dim: 128, hidden_size: 1024 }),
+    2 * 28 * 8 * 128 * 2,
+  );
   assert.equal(cachePerToken({ model_type: 'bert', num_hidden_layers: 6, num_attention_heads: 12, hidden_size: 384 }), null);
 });

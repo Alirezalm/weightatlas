@@ -37,7 +37,9 @@ export class TensorView {
   }
 
   /** True when the comparison changed and this view must be rebuilt. */
-  stale(): boolean { return this.pair !== app.compare?.pairs.get(this.tensor.name); }
+  stale(): boolean {
+    return this.pair !== app.compare?.pairs.get(this.tensor.name);
+  }
 
   /** The same role in the next or previous layer that has one. */
   neighbour(step: number): Tensor | undefined {
@@ -49,46 +51,139 @@ export class TensorView {
 
   private load(): void {
     this.map?.destroy();
-    const t = this.tensor, p = this.pair;
-    const a = this.source === 'b' ? p!.ref : t.ref, b = this.source === 'delta' ? p!.ref : null;
-    const map = this.map = new Heatmap(a, b);
+    const t = this.tensor,
+      p = this.pair;
+    const a = this.source === 'b' ? p!.ref : t.ref,
+      b = this.source === 'delta' ? p!.ref : null;
+    const map = (this.map = new Heatmap(a, b));
     map.channel = this.channel;
     map.onrange = () => this.drawLegend();
     this.host.replaceChildren(map.el);
-    app.pool.run({ type: 'marginals', ref: a, b: b ?? undefined }, 'detail', true).then(m => { map.marginals = m; map.request(); }, () => {});
+    app.pool.run({ type: 'marginals', ref: a, b: b ?? undefined }, 'detail', true).then(
+      m => {
+        map.marginals = m;
+        map.request();
+      },
+      () => {},
+    );
     this.drawBar();
   }
 
   private drawBar(): void {
     const jump = h('input', {
-      placeholder: this.tensor.rows === 1 ? 'Go to index' : 'Row, column', 'aria-label': 'Go to position', class: 'jump',
+      placeholder: this.tensor.rows === 1 ? 'Go to index' : 'Row, column',
+      'aria-label': 'Go to position',
+      class: 'jump',
       onkeydown: (e: KeyboardEvent) => {
         if (e.key !== 'Enter') return;
-        const n = jump.value.split(/[\s,]+/).filter(Boolean).map(Number), { rows, cols } = this.tensor;
+        const n = jump.value
+            .split(/[\s,]+/)
+            .filter(Boolean)
+            .map(Number),
+          { rows, cols } = this.tensor;
         const [r, c] = rows === 1 ? [0, n.at(-1)] : [n[0], n[1] ?? 0];
         const ok = Number.isInteger(r) && Number.isInteger(c) && r >= 0 && c! >= 0 && r < rows && c! < cols;
         jump.setAttribute('aria-invalid', String(!ok));
         if (ok) this.map!.goTo(r, c!);
       },
     });
-    const lock = h('input', { type: 'checkbox', checked: this.map!.locked, onchange: () => { this.map!.locked = lock.checked; this.map!.request(); } });
-    const t = this.tensor, go = (n: number) => this.neighbour(n), arrow = (n: number, name: string, label: string) => h('button', { class: 'icon-btn', title: label, 'aria-label': label, disabled: !go(n), onclick: () => { const x = go(n); if (x) app.set({ open: x, selected: x }); } }, icon(name));
+    const lock = h('input', {
+      type: 'checkbox',
+      checked: this.map!.locked,
+      onchange: () => {
+        this.map!.locked = lock.checked;
+        this.map!.request();
+      },
+    });
+    const t = this.tensor,
+      go = (n: number) => this.neighbour(n),
+      arrow = (n: number, name: string, label: string) =>
+        h(
+          'button',
+          {
+            class: 'icon-btn',
+            title: label,
+            'aria-label': label,
+            disabled: !go(n),
+            onclick: () => {
+              const x = go(n);
+              if (x) app.set({ open: x, selected: x });
+            },
+          },
+          icon(name),
+        );
     this.bar.replaceChildren(
       h('button', { class: 'icon-btn', title: 'Back (Esc)', 'aria-label': 'Back', onclick: () => app.set({ open: null }) }, icon('back')),
       h('h2', { class: 'crumb' }, t.layer < 0 ? t.name.replace(/\.weight$/, '') : shortRole(t.role)),
-      t.layer < 0 ? '' : h('div', { class: 'stepper' }, arrow(-1, 'back', 'Same matrix, previous layer ( [ )'), h('span', { class: 'num' }, `layer ${t.layer}`), arrow(1, 'next', 'Same matrix, next layer ( ] )')),
+      t.layer < 0
+        ? ''
+        : h(
+            'div',
+            { class: 'stepper' },
+            arrow(-1, 'back', 'Same matrix, previous layer ( [ )'),
+            h('span', { class: 'num' }, `layer ${t.layer}`),
+            arrow(1, 'next', 'Same matrix, next layer ( ] )'),
+          ),
       h('span', { class: 'spacer' }),
-      this.pair ? seg('Values to show', this.source, [['a', 'This model'], ['b', 'Compared'], ['delta', 'Difference']], v => { this.source = v; this.load(); }) : '',
-      seg('Cell value', this.channel, [['rms', 'RMS'], ['peak', 'Signed max'], ['mean', 'Mean']], v => { this.channel = v; this.map!.channel = v; this.map!.request(); this.drawBar(); }),
-      jump);
-    this.foot.replaceChildren(h('span', { class: 'muted' }, HELP[this.channel]), h('span', { class: 'spacer' }), this.legend, h('label', { class: 'check', title: 'Keep the same color scale while zooming' }, lock, 'Lock scale'));
+      this.pair
+        ? seg(
+            'Values to show',
+            this.source,
+            [
+              ['a', 'This model'],
+              ['b', 'Compared'],
+              ['delta', 'Difference'],
+            ],
+            v => {
+              this.source = v;
+              this.load();
+            },
+          )
+        : '',
+      seg(
+        'Cell value',
+        this.channel,
+        [
+          ['rms', 'RMS'],
+          ['peak', 'Signed max'],
+          ['mean', 'Mean'],
+        ],
+        v => {
+          this.channel = v;
+          this.map!.channel = v;
+          this.map!.request();
+          this.drawBar();
+        },
+      ),
+      jump,
+    );
+    this.foot.replaceChildren(
+      h('span', { class: 'muted' }, HELP[this.channel]),
+      h('span', { class: 'spacer' }),
+      this.legend,
+      h('label', { class: 'check', title: 'Keep the same color scale while zooming' }, lock, 'Lock scale'),
+    );
     this.drawLegend();
   }
   private drawLegend(): void {
     const [lo, hi] = this.map!.range;
-    this.legend.replaceChildren(num(lo), h('span', { class: 'ramp', style: `background:${gradient(this.channel === 'rms' ? 'seq' : 'div')}` }), num(hi), h('i', { class: 'swatch bad' }), 'NaN or ∞');
+    this.legend.replaceChildren(
+      num(lo),
+      h('span', { class: 'ramp', style: `background:${gradient(this.channel === 'rms' ? 'seq' : 'div')}` }),
+      num(hi),
+      h('i', { class: 'swatch bad' }),
+      'NaN or ∞',
+    );
   }
-  render(): void { this.map?.request(); this.drawLegend(); }
-  snapshot(): HTMLCanvasElement { return this.map!.snapshot(); }
-  destroy(): void { this.map?.destroy(); app.pool.cancel('detail'); }
+  render(): void {
+    this.map?.request();
+    this.drawLegend();
+  }
+  snapshot(): HTMLCanvasElement {
+    return this.map!.snapshot();
+  }
+  destroy(): void {
+    this.map?.destroy();
+    app.pool.cancel('detail');
+  }
 }

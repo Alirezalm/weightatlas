@@ -17,7 +17,8 @@ const readers: Partial<Record<SourceDesc['kind'], ReadFn>> = {
       let res: Response;
       try {
         res = await fetch((d as Extract<SourceDesc, { kind: 'http' }>).url, {
-          headers: { Range: `bytes=${start}-${end - 1}` }, cache: 'no-store',
+          headers: { Range: `bytes=${start}-${end - 1}` },
+          cache: 'no-store',
         });
         if (res.status === 206) return await res.arrayBuffer();
       } catch (e) {
@@ -31,7 +32,9 @@ const readers: Partial<Record<SourceDesc['kind'], ReadFn>> = {
 };
 
 /** The Node build registers an 'fs' reader; core itself never imports Node modules. */
-export function registerReader(kind: SourceDesc['kind'], fn: ReadFn): void { readers[kind] = fn; }
+export function registerReader(kind: SourceDesc['kind'], fn: ReadFn): void {
+  readers[kind] = fn;
+}
 
 export async function readBytes(desc: SourceDesc, start: number, end: number): Promise<ArrayBuffer> {
   const fn = readers[desc.kind];
@@ -43,5 +46,4 @@ export async function readBytes(desc: SourceDesc, start: number, end: number): P
   return buf;
 }
 
-export const readText = async (d: SourceDesc): Promise<string> =>
-  new TextDecoder().decode(await readBytes(d, 0, d.size));
+export const readText = async (d: SourceDesc): Promise<string> => new TextDecoder().decode(await readBytes(d, 0, d.size));

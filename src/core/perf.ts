@@ -7,17 +7,28 @@ import type { Model, Tensor } from './model.ts';
 import { componentOf } from './structure.ts';
 
 export interface Shape {
-  name: string; layers: number; hidden: number; heads: number; headDim: number; vocab: number; maxContext: number | null;
+  name: string;
+  layers: number;
+  hidden: number;
+  heads: number;
+  headDim: number;
+  vocab: number;
+  maxContext: number | null;
   /** Bytes of key-value cache for one token in one layer at 16 bits. */
-  kvPerLayerToken: number; kvHeads: number;
+  kvPerLayerToken: number;
+  kvHeads: number;
   /** Attention window of each layer; Infinity for full attention. */
   windows: number[];
   /** Parameters outside experts that every token uses, without the output layer. */
-  dense: number; head: number; experts: number; moe: { total: number; used: number } | null;
+  dense: number;
+  head: number;
+  experts: number;
+  moe: { total: number; used: number } | null;
   /** Bytes per parameter as stored, for each part. */
   stored: { dense: number; head: number; experts: number };
   /** Embedding parameters and bytes held in memory but not read in full. */
-  resident: { params: number; bytes: number }; tied: boolean;
+  resident: { params: number; bytes: number };
+  tied: boolean;
 }
 
 export type Role = 'dense' | 'head' | 'experts' | 'embed';
@@ -32,28 +43,51 @@ export function roleOf(t: Tensor, moe: boolean): Role {
 export function modelShape(m: Model): Shape | string {
   const c = m.config?.text_config ?? m.config;
   if (!c) return 'There is no config.json next to the weights.';
-  const layers = c.num_hidden_layers ?? c.n_layer, heads = c.num_attention_heads ?? c.n_head, hidden = c.hidden_size ?? c.n_embd;
+  const layers = c.num_hidden_layers ?? c.n_layer,
+    heads = c.num_attention_heads ?? c.n_head,
+    hidden = c.hidden_size ?? c.n_embd;
   if (!layers || !heads || !hidden) return 'config.json does not define the number of layers, attention heads and hidden size.';
   if (/bert|vit|clip|t5|whisper/i.test(c.model_type ?? '')) return 'This is not a decoder-only language model.';
   if (c.kv_lora_rank) return 'Multi-head latent attention (MLA) is not supported yet.';
   if (m.issues.some(x => /^(Missing shard|Found \d+ of)/.test(x))) return 'Some shards of this model are missing, so its size is unknown.';
-  const headDim = c.head_dim ?? hidden / heads, kvHeads = c.num_key_value_heads ?? heads;
-  const E = c.num_local_experts ?? c.num_experts ?? c.n_routed_experts, k = c.num_experts_per_tok ?? c.experts_per_token;
+  const headDim = c.head_dim ?? hidden / heads,
+    kvHeads = c.num_key_value_heads ?? heads;
+  const E = c.num_local_experts ?? c.num_experts ?? c.n_routed_experts,
+    k = c.num_experts_per_tok ?? c.experts_per_token;
   const sum = { dense: [0, 0], head: [0, 0], experts: [0, 0], embed: [0, 0] };
   for (const t of m.tensors) {
     const part = roleOf(t, !!(E && k));
-    sum[part][0] += t.params; sum[part][1] += t.bytes;
+    sum[part][0] += t.params;
+    sum[part][1] += t.bytes;
   }
   // Tied models reuse the embedding as the output layer, so it is read on every step. A stored copy is not loaded twice.
   const tied: boolean = c.tie_word_embeddings ?? m.config?.tie_word_embeddings ?? sum.head[0] === 0;
-  if (tied) { if (!sum.head[0]) sum.head = sum.embed; sum.embed = [0, 0]; }
+  if (tied) {
+    if (!sum.head[0]) sum.head = sum.embed;
+    sum.embed = [0, 0];
+  }
   const per = ([p, b]: number[]) => (p ? b / p : 0);
-  const slide = typeof c.sliding_window === 'number' && c.use_sliding_window !== false ? c.sliding_window as number : Infinity;
+  const slide = typeof c.sliding_window === 'number' && c.use_sliding_window !== false ? (c.sliding_window as number) : Infinity;
   return {
-    name: m.name, layers, hidden, heads, headDim, vocab: c.vocab_size ?? 32000, maxContext: c.max_position_embeddings ?? null, kvPerLayerToken: 2 * kvHeads * headDim * 2, kvHeads, tied,
-    windows: Array.from({ length: layers }, (_, i) => (Array.isArray(c.layer_types) ? (/sliding/.test(c.layer_types[i]) ? slide : Infinity) : slide)),
-    dense: sum.dense[0], head: sum.head[0], experts: sum.experts[0], moe: E && k && sum.experts[0] ? { total: E, used: k } : null,
-    stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) }, resident: { params: sum.embed[0], bytes: sum.embed[1] },
+    name: m.name,
+    layers,
+    hidden,
+    heads,
+    headDim,
+    vocab: c.vocab_size ?? 32000,
+    maxContext: c.max_position_embeddings ?? null,
+    kvPerLayerToken: 2 * kvHeads * headDim * 2,
+    kvHeads,
+    tied,
+    windows: Array.from({ length: layers }, (_, i) =>
+      Array.isArray(c.layer_types) ? (/sliding/.test(c.layer_types[i]) ? slide : Infinity) : slide,
+    ),
+    dense: sum.dense[0],
+    head: sum.head[0],
+    experts: sum.experts[0],
+    moe: E && k && sum.experts[0] ? { total: E, used: k } : null,
+    stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) },
+    resident: { params: sum.embed[0], bytes: sum.embed[1] },
   };
 }
 
@@ -64,51 +98,108 @@ export function loadedParams(m: Model): number {
 }
 
 export type Precision = 'stored' | 16 | 8 | 4;
-export interface Setup { /** Bytes per second and operations per second for all GPUs together. */ bandwidth: number; flops: number | null; memory: number; /** Share of memory the engine may use. */ usable: number }
-export interface Load { precision: Precision; prompt: number; output: number; users: number }
+export interface Setup {
+  /** Bytes per second and operations per second for all GPUs together. */ bandwidth: number;
+  flops: number | null;
+  memory: number /** Share of memory the engine may use. */;
+  usable: number;
+}
+export interface Load {
+  precision: Precision;
+  prompt: number;
+  output: number;
+  users: number;
+}
 
 const bytesPer = (s: Shape, part: 'dense' | 'head' | 'experts', p: Precision) => (p === 'stored' ? s.stored[part] : p / 8);
 export function weightBytes(s: Shape, p: Precision): number {
-  return s.dense * bytesPer(s, 'dense', p) + s.head * bytesPer(s, 'head', p) + s.experts * bytesPer(s, 'experts', p) + (p === 'stored' ? s.resident.bytes : s.resident.params * p / 8);
+  return (
+    s.dense * bytesPer(s, 'dense', p) +
+    s.head * bytesPer(s, 'head', p) +
+    s.experts * bytesPer(s, 'experts', p) +
+    (p === 'stored' ? s.resident.bytes : (s.resident.params * p) / 8)
+  );
 }
 /** Cache for one sequence that is `tokens` long. */
 export const cacheBytes = (s: Shape, tokens: number): number => s.windows.reduce((a, w) => a + Math.min(w, tokens), 0) * s.kvPerLayerToken;
 
 /** Expected share of experts that at least one of `n` tokens needs, if routing were even. */
 export const touched = (s: Shape, n: number) => (s.moe ? 1 - (1 - s.moe.used / s.moe.total) ** n : 0);
-const activePerToken = (s: Shape) => s.dense + (s.moe ? s.experts * s.moe.used / s.moe.total : s.experts);
+const activePerToken = (s: Shape) => s.dense + (s.moe ? (s.experts * s.moe.used) / s.moe.total : s.experts);
 
 export interface Estimate {
-  weights: number; cachePerUser: number; room: number; /** Sequences whose full length fits in memory. */ maxUsers: number; fits: boolean;
+  weights: number;
+  cachePerUser: number;
+  room: number /** Sequences whose full length fits in memory. */;
+  maxUsers: number;
+  fits: boolean;
   /** Seconds. Null when compute speed is unknown. */
-  prefill: number | null; step: number; stepMemory: number; stepCompute: number | null; perToken: number;
+  prefill: number | null;
+  step: number;
+  stepMemory: number;
+  stepCompute: number | null;
+  perToken: number;
   /** Tokens per second. */
-  perUser: number; total: number; limit: 'memory bandwidth' | 'compute'; bytesPerStep: number; opsPerStep: number;
+  perUser: number;
+  total: number;
+  limit: 'memory bandwidth' | 'compute';
+  bytesPerStep: number;
+  opsPerStep: number;
   /** Processing one prompt: the operations, and the weights they are done with, which are read once. */
-  prefillOps: number; prefillBytes: number;
+  prefillOps: number;
+  prefillBytes: number;
 }
 
 export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
-  const weights = weightBytes(s, l.precision), length = l.prompt + l.output, cachePerUser = cacheBytes(s, length), room = hw.memory * hw.usable - weights;
+  const weights = weightBytes(s, l.precision),
+    length = l.prompt + l.output,
+    cachePerUser = cacheBytes(s, length),
+    room = hw.memory * hw.usable - weights;
   const maxUsers = Math.max(0, Math.floor(room / cachePerUser));
   // Averaged over a reply, the cache is as long as the prompt plus half of the output.
   const mid = l.prompt + l.output / 2;
-  const bytesPerStep = s.dense * bytesPer(s, 'dense', l.precision) + s.head * bytesPer(s, 'head', l.precision) + s.experts * bytesPer(s, 'experts', l.precision) * touched(s, l.users) + l.users * cacheBytes(s, mid);
+  const bytesPerStep =
+    s.dense * bytesPer(s, 'dense', l.precision) +
+    s.head * bytesPer(s, 'head', l.precision) +
+    s.experts * bytesPer(s, 'experts', l.precision) * touched(s, l.users) +
+    l.users * cacheBytes(s, mid);
   const attention = (tokens: number) => s.windows.reduce((a, w) => a + 4 * Math.min(w, tokens) * s.heads * s.headDim, 0);
   const opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attention(mid));
-  const stepMemory = bytesPerStep / hw.bandwidth, stepCompute = hw.flops ? opsPerStep / hw.flops : null;
+  const stepMemory = bytesPerStep / hw.bandwidth,
+    stepCompute = hw.flops ? opsPerStep / hw.flops : null;
   const step = Math.max(stepMemory, stepCompute ?? 0);
   // Causal attention looks back over half the prompt on average.
-  const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)), prefillBytes = (weights - (l.precision === 'stored' ? s.resident.bytes : 0)) * (s.moe ? touched(s, l.prompt) : 1);
+  const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)),
+    prefillBytes = (weights - (l.precision === 'stored' ? s.resident.bytes : 0)) * (s.moe ? touched(s, l.prompt) : 1);
   const prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillBytes / hw.bandwidth) : null;
   // While one user reads a reply, every user's prompt has to be processed once.
-  const perToken = step + l.users * (prefill ?? 0) / l.output;
+  const perToken = step + (l.users * (prefill ?? 0)) / l.output;
   return {
-    weights, cachePerUser, room, maxUsers, fits: maxUsers >= l.users, prefill, step, stepMemory, stepCompute, perToken, perUser: 1 / perToken, total: l.users / perToken,
-    limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth', bytesPerStep, opsPerStep, prefillOps, prefillBytes,
+    weights,
+    cachePerUser,
+    room,
+    maxUsers,
+    fits: maxUsers >= l.users,
+    prefill,
+    step,
+    stepMemory,
+    stepCompute,
+    perToken,
+    perUser: 1 / perToken,
+    total: l.users / perToken,
+    limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth',
+    bytesPerStep,
+    opsPerStep,
+    prefillOps,
+    prefillBytes,
   };
 }
 /** FLOPS that the roofline allows at an operational intensity in FLOP per byte. */
-export const attainable = (hw: Pick<Setup, 'bandwidth' | 'flops'>, intensity: number): number => Math.min(hw.bandwidth * intensity, hw.flops ?? Infinity);
+export const attainable = (hw: Pick<Setup, 'bandwidth' | 'flops'>, intensity: number): number =>
+  Math.min(hw.bandwidth * intensity, hw.flops ?? Infinity);
 /** 1, 2, 4 ... up to a maximum. */
-export function sweep(max: number): number[] { const o: number[] = []; for (let n = 1; n <= max; n *= 2) o.push(n); return o; }
+export function sweep(max: number): number[] {
+  const o: number[] = [];
+  for (let n = 1; n <= max; n *= 2) o.push(n);
+  return o;
+}
