@@ -1,0 +1,84 @@
+# Weight Atlas
+
+A local web app and command line tool that inspects downloaded LLM checkpoints (`.safetensors`), calculates the speed limits of inference on the machine it runs on, and compares them with a running vLLM server.
+
+## The rule that decides everything: no guessed numbers
+
+People use this tool to make decisions, so a missing number is better than a wrong one. Every number shown must be one of:
+
+| Source | Meaning |
+|---|---|
+| Read | Taken from the checkpoint, its config, or the operating system |
+| Measured | Benchmark or load test on this machine |
+| Calculated | Exact arithmetic on numbers that were read or measured |
+| Entered | Typed by the user, such as prompt length or concurrency |
+
+- If a model architecture, layer type, or weight format is not explicitly supported, say so and show no estimate. Never fall back to a default.
+- Call something an upper or lower bound only if it holds in every case. An average or a typical value is not a bound.
+- Label simulated results as simulated, for example int4 SQNR.
+
+Some existing code does not follow this yet. New code must.
+
+## Commands
+
+```sh
+npm install                        # also builds the app
+npm run build                      # type check, then build dist/
+npm run typecheck
+npm test                           # all tests, needs Node.js 22.18 or newer
+node --test test/core.test.ts      # one file
+npm start -- ~/models              # run the built app
+npm start -- check ./my-model      # print findings
+npm run dev                        # live reload, but without the local server
+```
+
+- `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
+- `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
+- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. The other files take 2 seconds or less.
+
+## Layout
+
+| Folder | Contents | May import |
+|---|---|---|
+| `src/core` | Parsing, statistics, cost model. All numbers come from here. | Nothing from Node.js or the DOM |
+| `src/node` | Command line, local server, hardware readings, benchmark, load test | `src/core`, Node.js |
+| `src/ui` | Web app without a framework. Should not calculate model numbers itself. | `src/core`, the DOM |
+| `test` | Tests with the Node.js test runner | |
+
+How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
+
+How an estimate flows: `perf.ts` turns the config and tensors into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it.
+
+## Workflow
+
+1. Work on a branch: `fix/...`, `feat/...`, or `chore/...`. One topic per branch.
+2. For a bug, first write a test that fails because of it.
+3. Make the change. Keep unrelated cleanup out of it.
+4. Run `npm run build` and `npm test`. For UI changes, also open the built app and check the page, including the browser console.
+5. Update `README.md` in the same change if behavior, commands, or limitations changed. Run every command you document.
+6. Commit and push only when asked. CI runs the build and tests on Linux and macOS.
+
+If `PLAN.md` exists in the root folder, it is the local work plan. Read it before starting a task and tick off finished items. It is ignored by Git and must stay that way.
+
+## Checking numbers
+
+- Compare a new or changed statistic with an independent calculation, such as numpy on a real checkpoint. A test that repeats the formula from the code proves nothing.
+- Test estimates with the configs and tensor names of published models. Made-up configs miss fields that real ones leave out.
+- When a result changes, bump `CACHE` in `src/ui/app.ts`. Otherwise browsers keep showing old results.
+
+## Conventions
+
+- No runtime dependencies. Development dependencies need a good reason.
+- Imports include the `.ts` extension, and types use `import type`. Node.js runs the tests without compiling, so enums, namespaces, and constructor parameter properties are not allowed.
+- Read tensors in chunks (`rowsPerChunk`). Never load a whole tensor, because models can be larger than memory.
+- Handle NaN and infinity in every loop over values. Broken checkpoints are what this tool is for.
+- Comments explain why, not what.
+- Text in the app uses short, plain sentences and says what to do next when something is missing.
+
+## Security
+
+- The server listens on `127.0.0.1` only and rejects foreign `Host` headers.
+- Model files are addressed by index. Absolute paths never reach the browser.
+- Every action is a POST request with the `X-Weight-Atlas` header, which other websites cannot send.
+- API keys stay in memory. Never write them to disk, `localStorage`, or logs.
+- The app contacts no server except the inference server the user enters.
