@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { constants, existsSync } from 'node:fs';
-import { access, stat, writeFile } from 'node:fs/promises';
-import { availableParallelism, homedir } from 'node:os';
+import { randomBytes } from 'node:crypto';
+import { constants, existsSync, rmSync } from 'node:fs';
+import { access, mkdtemp, stat, writeFile } from 'node:fs/promises';
+import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -25,7 +26,7 @@ Usage
 
 App options
   --port <n>            port to use (default 4747, or the next free one)
-  --no-open             do not open a browser
+  --no-open             only print the link, as always on Linux
 
 Check options
   --baseline <path>     also compare with another model
@@ -162,13 +163,41 @@ async function check(path: string, o: CheckOptions): Promise<number> {
   return bad && failOn !== 'never' ? 1 : 0;
 }
 
+/**
+ * Shows the app in the default browser, on macOS and Windows. Other users of a Mac or a Linux machine can read every
+ * command line, so the link with the token must not be on one. macOS can open it from a file that only this user can
+ * read. On Linux that fails for browsers in a sandbox, such as the Firefox of Ubuntu, so there the user opens the link.
+ */
+async function openBrowser(link: string): Promise<void> {
+  const start = (cmd: string, args: string[]) =>
+    spawn(cmd, args, { stdio: 'ignore', detached: true })
+      .on('error', () => {})
+      .unref();
+  if (process.platform === 'win32') start('cmd', ['/c', 'start', link]);
+  if (process.platform !== 'darwin') return;
+  const folder = await mkdtemp(join(tmpdir(), 'weightatlas-')), // only this user can open it
+    file = join(folder, 'link.webloc'),
+    plist = `<plist version="1.0"><dict><key>URL</key><string>${link}</string></dict></plist>`;
+  await writeFile(file, `<?xml version="1.0" encoding="UTF-8"?>\n${plist}\n`, { mode: 0o600 });
+  start('open', [file]);
+  const clean = () => rmSync(folder, { recursive: true, force: true });
+  // The browser may have to start before it reads the file.
+  setTimeout(clean, 60_000).unref();
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+    process.once(signal, () => {
+      clean();
+      process.kill(process.pid, signal);
+    });
+}
+
 async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean }): Promise<void> {
   const cache = process.env.HF_HUB_CACHE ?? join(process.env.HF_HOME ?? join(homedir(), '.cache/huggingface'), 'hub');
   if (!paths.length && existsSync(cache)) paths = [cache];
   const files = await findFiles(paths);
   const web = join(HERE, 'web');
   if (!existsSync(join(web, 'index.html'))) throw new Error('The app is not built yet. Run "npm run build" first.');
-  const server = makeServer(web, files);
+  const token = randomBytes(16).toString('hex'),
+    server = makeServer(web, files, token);
   const first = Number(o.port ?? 4747);
   if (!Number.isInteger(first) || first < 0 || first > 65535) throw new Error('--port must be a port number');
   const port = await new Promise<number>((ok, no) => {
@@ -180,21 +209,17 @@ async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean })
     server.on('listening', () => ok((server.address() as { port: number }).port));
     server.listen(p, '127.0.0.1');
   });
-  const url = `http://localhost:${port}`;
-  console.log(`Weight Atlas is running at ${url}`);
+  // Not "localhost", because Chrome tries ::1 first, and there another user could wait for the token.
+  const link = `http://127.0.0.1:${port}/#token=${token}`;
+  console.log(`Weight Atlas is running at ${link}`);
   console.log(
     paths.length
       ? `Found ${plural(groupModels(files).length, 'model')} in ${paths.join(', ')}`
       : 'No folder given. Open one from the page.',
   );
   console.log('Press Ctrl+C to stop.');
-  if (!o['no-open']) {
-    const [cmd, args] =
-      process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', url]] : ['xdg-open', [url]];
-    spawn(cmd as string, args as string[], { stdio: 'ignore', detached: true })
-      .on('error', () => {})
-      .unref();
-  }
+  // The link is in the terminal, so the app can be used even if this fails.
+  if (!o['no-open']) await openBrowser(link).catch(() => {});
 }
 
 try {

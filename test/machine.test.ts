@@ -109,25 +109,26 @@ test('load test falls back to text, and reports a server that refuses everything
   assert.throws(() => baseUrl('http://a:b@host'), /credentials/);
 });
 
-test('actions need the header that other websites cannot send', async () => {
-  const server = makeServer('/nowhere', []).listen(0, '127.0.0.1');
+test('actions need the access token', async () => {
+  const server = makeServer('/nowhere', [], 'secret').listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/`,
+    right = { 'X-Weight-Atlas': 'secret' },
     post = (path: string, headers: Record<string, string>, body = '{}') => fetch(url + path, { method: 'POST', headers, body });
   try {
-    assert.equal((await post('load/state', {})).status, 403);
-    assert.equal((await post('load/state', { 'X-Weight-Atlas': '1' })).status, 200);
-    assert.equal(
-      (
-        await fetch(`${url}load/state`, {
-          method: 'OPTIONS',
-          headers: { Origin: 'https://evil.example', 'Access-Control-Request-Headers': 'x-weight-atlas' },
-        })
-      ).status,
-      405,
-    );
-    assert.equal((await post('constructor', { 'X-Weight-Atlas': '1' })).status, 405);
-    assert.equal((await post('load/start', { 'X-Weight-Atlas': '1' }, 'not json')).status, 400);
+    const refused = await post('load/state', {});
+    assert.equal(refused.status, 401);
+    assert.match((await refused.json()).error, /Open the link that Weight Atlas printed in the terminal/);
+    assert.equal((await post('load/state', right)).status, 200);
+    // Browsers ask first when another website wants to send this header. Without a permission in the answer they refuse.
+    const asked = await fetch(`${url}load/state`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example', 'Access-Control-Request-Headers': 'x-weight-atlas' },
+    });
+    assert.equal(asked.ok, false);
+    assert.equal(asked.headers.get('access-control-allow-origin'), null);
+    assert.equal((await post('constructor', right)).status, 405);
+    assert.equal((await post('load/start', right, 'not json')).status, 400);
   } finally {
     server.close();
   }

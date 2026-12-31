@@ -1,9 +1,10 @@
 /** Runs the command line as users do: bundled, and through npm. */
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { build } from 'esbuild';
 import { encodeSafetensors } from '../src/core/demo.ts';
@@ -95,4 +96,55 @@ test('an output that cannot be written stops before the scan', async () => {
     assert.match(r.err, message);
   }
   assert.deepEqual(await readFile(weights), original);
+});
+
+test('the link holds the access token, and other users cannot see it', async () => {
+  await writeModel('good', 0.5);
+  await mkdir(join(dir, 'dist/web'), { recursive: true });
+  await writeFile(join(dir, 'dist/web/index.html'), 'app');
+  // Stand-ins for the programs that open a browser. They record what every user of the machine can see, and the link file.
+  const bin = join(dir, 'bin'),
+    seen = join(dir, 'seen');
+  await mkdir(bin);
+  for (const name of ['open', 'xdg-open'])
+    await writeFile(
+      join(bin, name),
+      `#!/bin/sh\ncp -p "$1" "${seen}.file"\nls -ld "$(dirname "$1")" > "${seen}.folder"\necho "$@" > "${seen}"\n`,
+      {
+        mode: 0o755,
+      },
+    );
+  const child = spawn(process.execPath, [join(dir, 'dist/cli.mjs'), '--port', '0', 'good'], {
+    cwd: dir,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+  try {
+    let out = '';
+    child.stdout.on('data', d => {
+      out += d;
+    });
+    for (let i = 0; i < 200 && !out.includes('to stop'); i++) await new Promise(r => setTimeout(r, 25));
+    // "localhost" can also mean ::1, where another user could wait for the token.
+    const [, link, token] = /running at (http:\/\/127\.0\.0\.1:\d+\/#token=([0-9a-f]{32}))\n/.exec(out) ?? [];
+    assert.ok(link, out);
+    const files = new URL('/api/files', link);
+    assert.equal((await fetch(files)).status, 401);
+    assert.equal((await (await fetch(files, { headers: { 'X-Weight-Atlas': token } })).json()).length, 1);
+
+    const opened = async () => readFile(seen, 'utf8').catch(() => '');
+    for (let i = 0; i < (process.platform === 'darwin' ? 200 : 20) && !(await opened()); i++) await new Promise(r => setTimeout(r, 25));
+    assert.doesNotMatch(await opened(), new RegExp(token));
+    if (process.platform !== 'darwin') return assert.equal(await opened(), '');
+    assert.match(await opened(), /\.webloc\n$/);
+    assert.ok((await readFile(`${seen}.file`, 'utf8')).includes(`<string>${link}</string>`));
+    assert.equal((await stat(`${seen}.file`)).mode & 0o777, 0o600);
+    assert.match(await readFile(`${seen}.folder`, 'utf8'), /^drwx------/);
+    // Nothing is left behind, and the tool still ends as any other program that was stopped.
+    child.kill('SIGINT');
+    const [code, signal] = await once(child, 'exit');
+    assert.deepEqual([code, signal], [null, 'SIGINT']);
+    await assert.rejects(stat(dirname((await opened()).trim())), /ENOENT/);
+  } finally {
+    child.kill();
+  }
 });

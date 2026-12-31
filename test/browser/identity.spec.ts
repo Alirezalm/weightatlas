@@ -1,7 +1,7 @@
 /** Statistics must belong to the model on the page, whatever its files are called. */
 import { join } from 'node:path';
 import { summarise } from '../../src/core/serving.ts';
-import { back, BENCH, cell, expect, GPU, model, openDemo, pretendGpu, Q8, rms, section, tab, test } from './app.ts';
+import { back, BENCH, cell, expect, GPU, model, openApp, openDemo, pretendGpu, Q8, rms, section, tab, test } from './app.ts';
 import { writeModel } from './serve.ts';
 
 test('the second demo model shows its own numbers', async ({ page }) => {
@@ -18,7 +18,7 @@ test('files with equal names, sizes and times in different folders', async ({ pa
     await writeModel(join(folder, 'second'), 2);
     return [folder];
   });
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'first').click();
   await expect(await rms(page)).toHaveText('1');
   await back(page);
@@ -35,7 +35,7 @@ test('two folders with the same name on the command line', async ({ page, serve 
     await writeModel(join(folder, 'run2/ckpt'), 2);
     return [join(folder, 'run1/ckpt'), join(folder, 'run2/ckpt')];
   });
-  await page.goto(s.url);
+  await page.goto(s.link);
   await expect(page.locator('.models li .name')).toHaveText(['run1ckpt', 'run2ckpt']);
   await model(page, 'run2').click();
   await expect(page).toHaveTitle('run2/ckpt · Weight Atlas');
@@ -63,7 +63,7 @@ test('two folders with the same name opened from the page', async ({ page }, inf
   };
   await writeModel(info.outputPath('run1/ckpt'), 1, 1e9);
   await writeModel(info.outputPath('run2/ckpt'), 2, 2e9);
-  await page.goto('/');
+  await openApp(page);
   await open('run1/ckpt');
   await expect(await rms(page)).toHaveText('1');
   await back(page);
@@ -83,7 +83,7 @@ test('a file that changes while the server runs is read again', async ({ page, s
     await writeModel(join(folder, 'latest'), 1);
     return [folder];
   });
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'latest').click();
   await expect(await rms(page)).toHaveText('1');
 
@@ -97,7 +97,7 @@ test('an unchanged model is not scanned twice', async ({ page, serve }) => {
     await writeModel(join(folder, 'only'), 1);
     return [folder];
   });
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'only').click();
   await expect(await rms(page)).toHaveText('1');
   await expect(page.getByRole('status')).toBeHidden();
@@ -132,7 +132,7 @@ test('a load test belongs to the files it ran with, not to their name', async ({
     at: 0,
     engine: 'vLLM',
   };
-  await page.goto(first.url);
+  await page.goto(first.link);
   await page.evaluate(x => localStorage.setItem('run', x), JSON.stringify(run));
   await page.reload();
   await section(page, 'Serving').click();
@@ -143,7 +143,7 @@ test('a load test belongs to the files it ran with, not to their name', async ({
 
   // Normally both starts use the same address, so the browser still has the load test.
   const kept = await page.evaluate(() => Object.entries(localStorage));
-  await page.goto(second.url);
+  await page.goto(second.link);
   await page.evaluate(all => {
     for (const [k, v] of all) localStorage.setItem(k, v);
   }, kept);

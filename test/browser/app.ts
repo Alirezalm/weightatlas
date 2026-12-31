@@ -36,8 +36,11 @@ export const test = base.extend<{ serve: typeof serve }>({
 export const tab = (page: Page, name: string) => page.locator('.tabs').getByRole('button', { name });
 export const section = (page: Page, name: string) => page.getByRole('navigation', { name: 'Sections' }).getByRole('button', { name });
 
+/** The app that `playwright.config.ts` has started, without any models. */
+export const openApp = (page: Page) => page.goto(process.env.APP_LINK!);
+
 export async function openDemo(page: Page): Promise<void> {
-  await page.goto('/');
+  await openApp(page);
   await page.getByRole('button', { name: 'Load demo model' }).click();
   await expect(page).toHaveTitle('demo-base · Weight Atlas');
   // The badge counts critical findings and warnings, so it reaches 3 only when the scan has found all planted defects.

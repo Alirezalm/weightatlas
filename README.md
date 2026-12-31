@@ -34,14 +34,18 @@ npm start -- ~/models      # or any folders and .safetensors files
 
 Folders with the same name are listed with their parent folder, such as `run1/ckpt` and `run2/ckpt`.
 
-The app opens at `http://localhost:4747`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
+On macOS the app opens in your browser. On Linux, open the link that is printed in the terminal, such as `http://127.0.0.1:4747/#token=…`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
+
+The token in the link is new for every start. Without it, other users of the same machine could read your checkpoints through the port. The page keeps it until you close the tab, so use the link again for a second tab.
 
 To run it on a remote GPU server:
 
 ```sh
 npm start -- --no-open --port 4747          # on the server
-ssh -L 4747:localhost:4747 user@server      # on your machine
+ssh -L 4747:127.0.0.1:4747 user@server      # on your machine
 ```
+
+Then open the link from the server's terminal on your machine.
 
 ## Usage
 

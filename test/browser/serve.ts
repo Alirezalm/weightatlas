@@ -19,7 +19,8 @@ export async function writeModel(folder: string, value: number, seconds = 1e9, c
 export interface Served {
   /** Holds the models. Removed at the end. */
   folder: string;
-  url: string;
+  /** What the command line prints for the user to open. It holds the access token. */
+  link: string;
   close(): Promise<void>;
 }
 
@@ -28,7 +29,7 @@ export async function serve(write: (folder: string) => Promise<string[]>): Promi
   const folder = await mkdtemp(join(tmpdir(), 'weightatlas-')),
     args = await write(folder);
   const child = spawn(process.execPath, ['dist/cli.mjs', '--no-open', '--port', '0', ...args], { stdio: ['ignore', 'pipe', 'inherit'] });
-  const url = await new Promise<string>((ok, no) => {
+  const link = await new Promise<string>((ok, no) => {
     let out = '';
     child.stdout.on('data', d => {
       out += d;
@@ -39,7 +40,7 @@ export async function serve(write: (folder: string) => Promise<string[]>): Promi
   });
   return {
     folder,
-    url,
+    link,
     async close() {
       child.kill();
       await rm(folder, { recursive: true });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
+import { request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,22 @@ import { fingerprint, groupModels, type FoundFile } from '../src/core/discover.t
 import { readBytes } from '../src/core/source.ts';
 import { findFiles } from '../src/node/fs-source.ts';
 import { makeServer } from '../src/node/server.ts';
+
+const TOKEN = 'the-access-token';
+/** Unlike `fetch`, this sends the path exactly as it is written. */
+const ask = (server: Server, path: string, o: { method?: string; headers?: Record<string, string> } = {}) =>
+  new Promise<{ status: number; body: string }>((ok, no) => {
+    request({ port: (server.address() as AddressInfo).port, host: '127.0.0.1', path, ...o }, res => {
+      let body = '';
+      res
+        .on('data', d => {
+          body += d;
+        })
+        .on('end', () => ok({ status: res.statusCode!, body }));
+    })
+      .on('error', no)
+      .end();
+  });
 
 test('serves ranges of discovered files only, to local hosts only', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wa-'));
@@ -20,22 +36,9 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
   await symlink('../blobs/x', join(dir, 'snap/model.safetensors'));
   const files = await findFiles([dir]);
   assert.equal(files.length, 1); // reached through the symlink
-  const server = makeServer(join(dir, 'snap'), files).listen(0, '127.0.0.1');
+  const server = makeServer(join(dir, 'snap'), files, TOKEN).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
-  const port = (server.address() as AddressInfo).port;
-  const get = (path: string, headers = {}) =>
-    new Promise<{ status: number; body: string }>((ok, no) => {
-      request({ port, host: '127.0.0.1', path, headers }, res => {
-        let body = '';
-        res
-          .on('data', d => {
-            body += d;
-          })
-          .on('end', () => ok({ status: res.statusCode!, body }));
-      })
-        .on('error', no)
-        .end();
-    });
+  const get = (path: string, headers = {}) => ask(server, path, { headers: { 'X-Weight-Atlas': TOKEN, ...headers } });
   try {
     const url = JSON.parse((await get('/api/files')).body)[0].desc.url;
     assert.deepEqual(await get(url, { Range: 'bytes=2-4' }), { status: 206, body: '234' });
@@ -46,6 +49,40 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
     assert.equal((await get('/api/unknown')).status, 404); // must not stop the server
     assert.equal((await get('//')).status, 400);
     assert.ok(!(await get('/api/files')).body.includes(dir)); // no absolute paths leak
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true });
+  }
+});
+
+test('nothing below /api answers without the access token', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wa-'));
+  await writeFile(join(dir, 'model.safetensors'), 'weights');
+  await writeFile(join(dir, 'index.html'), 'app');
+  const server = makeServer(dir, await findFiles([dir]), TOKEN).listen(0, '127.0.0.1');
+  await new Promise(r => server.once('listening', r));
+  const right = { 'X-Weight-Atlas': TOKEN };
+  try {
+    const { desc } = JSON.parse((await ask(server, '/api/files', { headers: right })).body)[0],
+      file: string = desc.url;
+    assert.equal((await ask(server, file, { headers: right })).body, 'weights');
+    // A page that is still open after the tool was started again has an old token.
+    desc.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}${file}`;
+    assert.equal(new TextDecoder().decode(await readBytes(desc, 0, 7)), 'weights');
+    await assert.rejects(readBytes({ ...desc, token: 'old' }, 0, 7), /Open the link that Weight Atlas printed in the terminal/);
+    // The same address can be written in several ways.
+    const paths = ['/api/files', '/x/../api/files', '/x/%2e%2e/api/files', '/./api/files', 'http://localhost/api/files'];
+    for (const path of [...paths, file, `/x/..${file}`, '/api/load/state', '/api/unknown'])
+      for (const method of ['GET', 'HEAD', 'POST', 'OPTIONS'])
+        for (const given of [undefined, '', '1', TOKEN.slice(1), `${TOKEN}x`, TOKEN.toUpperCase()]) {
+          const r = await ask(server, path, { method, headers: given === undefined ? {} : { 'X-Weight-Atlas': given } });
+          assert.equal(r.status, 401, `${method} ${path} with ${given}`);
+          assert.doesNotMatch(r.body, /weights|safetensors/);
+        }
+    // It is not accepted in the address either, because addresses end up in logs.
+    assert.equal((await ask(server, `/api/files?token=${TOKEN}`)).status, 401);
+    // The app itself needs no token, so that it can say how to get access.
+    assert.deepEqual(await ask(server, '/'), { status: 200, body: 'app' });
   } finally {
     server.close();
     await rm(dir, { recursive: true });
@@ -98,11 +135,11 @@ test('results of one file are never reused for another', async () => {
   await symlink('run1', join(dir, 'latest'));
   const key = async (name: string) => fingerprint(groupModels(await findFiles([path(name)]))[0]);
   const files = await findFiles([dir]),
-    server = makeServer(dir, files).listen(0, '127.0.0.1');
+    server = makeServer(dir, files, TOKEN).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     list = async (): Promise<FoundFile[]> => {
-      const found: FoundFile[] = await (await fetch(`${base}/api/files`)).json();
+      const found: FoundFile[] = await (await fetch(`${base}/api/files`, { headers: { 'X-Weight-Atlas': TOKEN } })).json();
       // Node.js needs a full address, a page does not.
       for (const f of found) if (f.desc.kind === 'http') f.desc.url = base + f.desc.url;
       return found.sort((a, b) => a.path.localeCompare(b.path));

@@ -1,7 +1,7 @@
-import { BENCH, cell, colors, compareWithTuned, expect, GPU, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
+import { BENCH, cell, colors, compareWithTuned, expect, GPU, openApp, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
 
 test('home page', async ({ page }) => {
-  await page.goto('/');
+  await openApp(page);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Inspect LLM weights and inference cost');
   await expect(page.getByRole('button', { name: 'Open folder' })).toBeEnabled();
 });

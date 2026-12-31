@@ -25,10 +25,10 @@ const kept = (page: Page) =>
   });
 
 /** An empty page with the same address as the app, so it shares the database. */
-async function neighbour(page: Page, url: string): Promise<Page> {
+async function neighbour(page: Page, link: string): Promise<Page> {
   await page.context().route('**/neighbour', route => route.fulfill({ contentType: 'text/html', body: '<title>Neighbour</title>' }));
   const other = await page.context().newPage();
-  await other.goto(`${url}/neighbour`);
+  await other.goto(new URL('/neighbour', link).href);
   return other;
 }
 
@@ -38,7 +38,7 @@ test('the oldest results are removed when there are too many', async ({ page, se
     await writeModel(join(folder, 'second'), 2);
     return [folder];
   });
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'first').click();
   await expect.poll(() => kept(page)).toHaveLength(1);
   const [first] = await kept(page);
@@ -70,7 +70,7 @@ test('the oldest results are removed when there are too many', async ({ page, se
 
 test('an older version of the app in another tab does not stop a scan', async ({ page, serve }) => {
   const s = await serve(only),
-    tab = await neighbour(page, s.url);
+    tab = await neighbour(page, s.link);
   // It has the first version of the database open and ignores requests to close it.
   await tab.evaluate(
     () =>
@@ -84,17 +84,17 @@ test('an older version of the app in another tab does not stop a scan', async ({
         };
       }),
   );
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'only').click();
   await expect(await rms(page)).toHaveText('1');
 });
 
 test('an open page does not block a later version of the app', async ({ page, serve }) => {
   const s = await serve(only);
-  await page.goto(s.url);
+  await page.goto(s.link);
   await model(page, 'only').click();
   await expect.poll(() => kept(page)).toHaveLength(1);
-  const upgrade = await (await neighbour(page, s.url)).evaluate(
+  const upgrade = await (await neighbour(page, s.link)).evaluate(
     () =>
       new Promise<string>(ok => {
         const r = indexedDB.open('weightatlas', 99);

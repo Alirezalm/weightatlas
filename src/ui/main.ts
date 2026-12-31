@@ -4,8 +4,10 @@ import { demoModels } from '../core/demo.ts';
 import { bytes, plural } from '../core/format.ts';
 import { buildReport, reportMarkdown } from '../core/report.ts';
 import { isWeights } from '../core/metrics.ts';
+import { NO_ACCESS } from '../core/source.ts';
 import { app, type Section, type View } from './app.ts';
 import { AtlasView, shortRole } from './atlas.ts';
+import { auth } from './auth.ts';
 import { face, token } from './color.ts';
 import { DepthView } from './depth.ts';
 import { download, h, icon, svg, tooltip } from './dom.ts';
@@ -567,8 +569,11 @@ await Promise.race([
 app.changed();
 
 // When started through the command line, the server lists the files it found.
-const listed = await fetch('/api/files')
-  .then(r => (r.ok && r.headers.get('content-type')?.includes('json') ? (r.json() as Promise<FoundFile[]>) : []))
+const listed = await fetch('/api/files', { headers: auth() })
+  .then(r => {
+    if (r.status === 401) app.set({ error: NO_ACCESS });
+    return r.ok && r.headers.get('content-type')?.includes('json') ? (r.json() as Promise<FoundFile[]>) : [];
+  })
   .catch(() => []);
 if (listed.length) app.addFiles(listed);
 await restore();

@@ -85,6 +85,7 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 
 - The server listens on `127.0.0.1` only and rejects foreign `Host` headers.
 - Model files are addressed by index. Absolute paths never reach the browser.
-- Every action is a POST request with the `X-Weight-Atlas` header, which other websites cannot send.
+- Every `/api` request needs the access token in the `X-Weight-Atlas` header, which other websites cannot send. Actions are POST requests.
+- The token is random for every start and part of the printed link. Never put it on a command line, because other users can read those, or in the path or query of a URL. The link uses `127.0.0.1`, because Chrome tries `::1` first for `localhost`, and there another user could listen.
 - API keys stay in memory. Never write them to disk, `localStorage`, or logs.
 - The app contacts no server except the inference server the user enters.
