@@ -1,7 +1,7 @@
 /** A model: tensors from all shards, with quantized parts folded into one logical tensor. */
 import { dtypeKind } from './dtype.ts';
 import { fingerprint, type ModelEntry } from './discover.ts';
-import { readPacking } from './packed.ts';
+import { readPacking, type Packing } from './packed.ts';
 import { readHeader, type RawTensor } from './safetensors.ts';
 import { readText, type SourceDesc } from './source.ts';
 
@@ -20,6 +20,17 @@ export interface Quant {
   biases: Part;
 }
 
+/** The weights are the stored numbers times a scale. See `Scaling` in packed.ts. */
+export interface Scale {
+  scales: Part;
+  zeros?: Part;
+  /** The rows and columns that share one scale. */
+  rows: number;
+  cols: number;
+  unit: number;
+  order?: Part;
+}
+
 /** Everything a worker needs to read a tensor's values. */
 export interface TensorRef {
   name: string;
@@ -27,6 +38,7 @@ export interface TensorRef {
   rows: number;
   cols: number;
   quant?: Quant;
+  scale?: Scale;
 }
 
 /** Opaque tensors have values that we cannot decode. Only their size is known, and for some the number of weights. */
@@ -45,6 +57,8 @@ export interface Tensor {
   params: number | null;
   /** Nobody needs this tensor to calculate with the model, such as a causal mask. */
   unused: boolean;
+  /** Why the values are unknown. Only opaque tensors have it. */
+  undecoded?: string;
   bytes: number;
   shard: string;
   ref: TensorRef;
@@ -165,6 +179,12 @@ async function readJson(src: SourceDesc, issues: string[]): Promise<Record<strin
   }
 }
 
+function whyOpaque(dtype: string, p: Packing | undefined): string {
+  if (p?.params === null) return 'These weights are packed in a way that is not supported, or config.json does not state it.';
+  if (p?.unscaled) return 'These numbers need a scale, which is missing or stored in a way that is not supported.';
+  return `Decoding ${dtype} is not supported yet.`;
+}
+
 function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<string, any> | null): Tensor[] {
   const byName = new Map(raw.map(r => [r.t.name, r])),
     packing = readPacking(
@@ -172,47 +192,49 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
       config,
     ),
     folded = new Set<string>();
-  const part = (r: { t: RawTensor; src: SourceDesc }): Part => ({
-    src: r.src,
-    dtype: r.t.dtype,
-    shape: r.t.shape,
-    start: r.t.start,
-    end: r.t.end,
-  });
+  const part = (name: string): Part => {
+    const { t, src } = byName.get(name)!;
+    return { src, dtype: t.dtype, shape: t.shape, start: t.start, end: t.end };
+  };
   const out: Tensor[] = [];
 
   for (const r of raw) {
     const { t } = r,
       p = packing.get(t.name),
       shape = p?.shape ?? t.shape;
+    const [rows, cols] = p?.bits ? [prod(shape.slice(0, -1)), shape.at(-1) ?? 1] : matrixShape(shape);
     let dtype = t.dtype,
       kind: TensorKind = dtypeKind(dtype),
       bytes = t.end - t.start,
-      quant: Quant | undefined;
+      quant: Quant | undefined,
+      scale: Scale | undefined;
 
     if (p && (p.bits || p.params === null)) {
       kind = 'opaque';
       dtype = p.bits ? `Q${p.bits} packed` : 'packed';
     }
-    // MLX layout: packed U32 "x.weight" beside "x.scales", and "x.biases" for affine mode. They count as one tensor.
-    if (t.dtype === 'U32' && t.name.endsWith('.weight')) {
-      const base = t.name.slice(0, -'.weight'.length),
-        s = byName.get(`${base}.scales`),
-        b = byName.get(`${base}.biases`);
-      if (s)
-        for (const x of [s, b])
-          if (x) {
-            folded.add(x.t.name);
-            bytes += x.t.end - x.t.start;
-          }
-      if (s && b && p?.bits && p.group) {
-        quant = { bits: p.bits, group: p.group, scales: part(s), biases: part(b) };
-        kind = 'quant';
-        dtype = `Q${p.bits} g${p.group}`;
-      }
+    // A weight and what is needed to read it count as one tensor.
+    for (const name of p?.parts ?? []) {
+      const x = byName.get(name)!.t;
+      folded.add(name);
+      bytes += x.end - x.start;
     }
-    const [rows, cols] = p?.bits ? [prod(shape.slice(0, -1)), shape.at(-1) ?? 1] : matrixShape(shape),
-      [storedRows, storedCols] = quant ? [rows, cols] : matrixShape(t.shape);
+    // MLX has scales and biases in affine mode. Its other modes have no biases.
+    const [scales, biases] = p?.parts ?? [];
+    if (p?.bits && p.group && biases) {
+      quant = { bits: p.bits, group: p.group, scales: part(scales), biases: part(biases) };
+      kind = 'quant';
+      dtype = `Q${p.bits} g${p.group}`;
+    }
+    if (p?.scaling) {
+      const { scale: name, zero, order, unit, block } = p.scaling,
+        [sharedRows, sharedCols] = block ?? [rows, cols];
+      scale = { scales: part(name), zeros: zero ? part(zero) : undefined, rows: sharedRows, cols: sharedCols, unit };
+      if (order) scale.order = part(order);
+      kind = 'quant';
+    }
+    if (p?.unscaled) kind = 'opaque';
+    const [storedRows, storedCols] = quant ? [rows, cols] : matrixShape(t.shape);
     out.push({
       name: t.name,
       dtype,
@@ -222,9 +244,10 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
       cols,
       params: p ? p.params : prod(shape),
       unused: !!p?.unused,
+      ...(kind === 'opaque' ? { undecoded: whyOpaque(dtype, p) } : {}),
       bytes,
       shard: r.src.name,
-      ref: { name: t.name, part: part(r), rows: storedRows, cols: storedCols, quant },
+      ref: { name: t.name, part: part(t.name), rows: storedRows, cols: storedCols, quant, scale },
       ...parseName(t.name),
     });
   }

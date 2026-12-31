@@ -1,7 +1,8 @@
 /** One streaming pass over a tensor (or a pair of tensors) that yields every statistic we show. */
 import type { TensorRef } from './model.ts';
-import { decode, type Values } from './dtype.ts';
-import { readRaw, readRows, rowsPerChunk } from './reader.ts';
+import type { Values } from './dtype.ts';
+import { readRaw, readRows, rowsPerChunk, toWeights } from './reader.ts';
+import { readBytes } from './source.ts';
 
 export const HIST_BINS = 2048;
 export const THUMB = 64;
@@ -49,7 +50,7 @@ export interface Stats {
   q8: number;
   /** True when F32 data would survive a cast to BF16 bit for bit. */
   fitsBf16: boolean;
-  /** Content hash of the raw bytes, for finding duplicates. */
+  /** Content hash of the raw bytes and their scales, for finding duplicates. */
   hash: string;
 }
 
@@ -146,6 +147,22 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
   let h1 = 0x811c9dc5,
     h2 = 0x9e3779b9,
     lowBits = 0;
+  const mix = (bytes: ArrayBuffer) => {
+    const words = new Uint32Array(bytes, 0, bytes.byteLength >> 2);
+    let a = h1,
+      b = h2,
+      low = lowBits;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      a = Math.imul(a ^ w, 0x01000193);
+      b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 13);
+      low |= w;
+    }
+    for (const byte of new Uint8Array(bytes, words.length * 4)) a = Math.imul(a ^ byte, 0x01000193);
+    h1 = a;
+    h2 = b;
+    lowBits = low;
+  };
   const hist = new HistogramBuilder(),
     exponents = new Uint32Array(256);
   const grid = new Grid(rows, cols);
@@ -162,22 +179,7 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
   for (let r0 = 0; r0 < rows; r0 += step) {
     const r1 = Math.min(rows, r0 + step);
     const raw = await readRaw2(ref, r0, r1);
-    if (raw.bytes) {
-      const words = new Uint32Array(raw.bytes, 0, raw.bytes.byteLength >> 2);
-      let a = h1,
-        b = h2,
-        low = lowBits;
-      for (let i = 0; i < words.length; i++) {
-        const w = words[i];
-        a = Math.imul(a ^ w, 0x01000193);
-        b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 13);
-        low |= w;
-      }
-      for (const byte of new Uint8Array(raw.bytes, words.length * 4)) a = Math.imul(a ^ byte, 0x01000193);
-      h1 = a;
-      h2 = b;
-      lowBits = low;
-    }
+    if (raw.bytes) mix(raw.bytes);
     const v = raw.values;
     const bitsView = v instanceof Float32Array ? new Uint32Array(v.buffer, v.byteOffset, v.length) : null;
 
@@ -268,6 +270,8 @@ export async function scanTensor(ref: TensorRef): Promise<{ stats: Stats; margin
     }
   }
 
+  for (const p of [ref.scale?.scales, ref.scale?.zeros]) if (p) mix(await readBytes(p.src, p.start, p.end));
+
   const n = total - nan - inf;
   const mean = n ? s1 / n : NaN,
     m2 = s2 / n;
@@ -320,7 +324,7 @@ const hex = (x: number) => (x >>> 0).toString(16).padStart(8, '0');
 async function readRaw2(ref: TensorRef, r0: number, r1: number): Promise<{ values: Values; bytes: ArrayBuffer | null }> {
   if (ref.quant) return { values: await readRows(ref, r0, r1), bytes: null };
   const bytes = await readRaw(ref, r0, r1);
-  return { values: decode(ref.part.dtype, bytes), bytes };
+  return { values: await toWeights(ref, bytes, r0, r1), bytes };
 }
 
 /** The largest RMS in units of the median. Rows and columns without one are left out. */

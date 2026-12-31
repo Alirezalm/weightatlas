@@ -1,7 +1,7 @@
 /** The right-hand panel: model summary, or everything known about the selected tensor. */
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
-import { cells, type Tensor } from '../core/model.ts';
+import { cells, type Scale, type Tensor } from '../core/model.ts';
 import { cacheBits, cacheBytes, loadedParams, type Shape } from '../core/perf.ts';
 import { byChange } from '../core/report.ts';
 import { identical } from '../core/scan.ts';
@@ -386,16 +386,7 @@ function tensorPanel(t: Tensor): Node[] {
     );
 
   if (t.kind === 'opaque') {
-    out.push(
-      section(
-        'Values',
-        note(
-          t.params === null
-            ? 'These weights are packed in a way that is not supported, or config.json does not state it. Only their size is shown.'
-            : `Decoding ${t.dtype} is not supported yet; only the size is shown.`,
-        ),
-      ),
-    );
+    out.push(section('Values', note(`${t.undecoded} Only the size is shown.`)));
     return out;
   }
   if (!s) {
@@ -459,7 +450,8 @@ function tensorPanel(t: Tensor): Node[] {
 
   const peers = t.layer < 0 ? [] : app.model!.tensors.filter(x => x.role === t.role && x.stack === t.stack && !/\*/.test(x.role));
   const m = app.metric;
-  if (m && peers.length > 2)
+  // Lenses for weights have no value for scales and other data.
+  if (m && peers.length > 2 && peers.some(p => !Number.isNaN(app.value(p))))
     out.push(
       section(
         `${m.label} by layer`,
@@ -484,11 +476,20 @@ function tensorPanel(t: Tensor): Node[] {
       rows([
         ['File', t.shard],
         ['Matrix view', `${t.rows.toLocaleString('en-US')} × ${t.cols.toLocaleString('en-US')}`],
+        ...(t.ref.scale ? [['Scale', scaleText(t, t.ref.scale)] as [string, string]] : []),
       ]),
     ),
   );
   return out;
 }
+
+/** The weights are the stored numbers times this. */
+const scaleText = (t: Tensor, { rows, cols }: Scale): string =>
+  rows >= t.rows && cols >= t.cols
+    ? 'one for the whole matrix'
+    : rows === 1 && cols >= t.cols
+      ? 'one for each row'
+      : `one for ${rows} × ${cols} weights`;
 
 function spectrumSection(t: Tensor): HTMLElement {
   const other = app.compare?.pairs.get(t.name),

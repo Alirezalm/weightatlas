@@ -1,7 +1,7 @@
 /** How many weights quantized checkpoints hold. The reference is always the original model, never a formula. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Model } from '../src/core/model.ts';
+import type { Model, Tensor } from '../src/core/model.ts';
 import { loadedParams, modelShape } from '../src/core/perf.ts';
 import { published, type Published } from './models/load.ts';
 
@@ -94,6 +94,41 @@ test('without a known packing the number of weights is unknown, and so is the sp
     assert.ok(t.bytes > 1e5 && m.bytes > t.bytes, name);
     assert.match(modelShape(m) as string, /^The number of weights in \S+ is unknown, because the way they are packed is not supported\.$/);
   }
+});
+
+test('every published FP8 and int8 weight has its scale', async () => {
+  for (const [name, type, block] of [
+    ['qwen3-0.6b-fp8', 'F8_E4M3', () => [128, 128]],
+    ['deepseek-v3', 'F8_E4M3', () => [128, 128]],
+    ['deepseek-v4-flash', 'F8_E4M3', () => [128, 128]],
+    // One scale for the whole matrix, and one for each row.
+    ['llama-3.1-8b-fp8', 'F8_E4M3', t => [t.rows, t.cols]],
+    ['llama-3.2-1b-w8a8', 'I8', t => [1, t.cols]],
+    ['tinyllama-bnb-8bit', 'I8', t => [1, t.cols]],
+  ] as [string, string, (t: Tensor) => number[]][]) {
+    const m = await published(name),
+      weights = m.tensors.filter(t => t.dtype === type);
+    assert.ok(weights.length > 100, name);
+    for (const t of weights) {
+      const { rows, cols, scales } = t.ref.scale!;
+      assert.deepEqual([t.name, t.kind, rows, cols], [t.name, 'quant', ...block(t)]);
+      assert.equal(
+        scales.shape.reduce((a, b) => a * b, 1),
+        Math.ceil(t.rows / rows) * Math.ceil(t.cols / cols),
+      );
+    }
+    // Everything that is left beside them is for activations, the KV cache, or the order of the numbers.
+    const left = new Set(m.tensors.map(t => t.name.split('.').at(-1)!).filter(x => /scale|SCB|zero_point|format/.test(x)));
+    assert.deepEqual(
+      [...left].filter(x => !/^(input_scale|k_scale|v_scale|weight_format|hc_attn_scale|hc_ffn_scale|scale|hc_head_scale)$/.test(x)),
+      [],
+      name,
+    );
+  }
+  // The experts of DeepSeek V4 have two weights in each I8, so their scales stay separate and nothing is claimed about them.
+  const v4 = await published('deepseek-v4-flash'),
+    expert = v4.byName.get('layers.0.ffn.experts.0.w1.weight')!;
+  assert.deepEqual([expert.kind, expert.params, v4.byName.get('layers.0.ffn.experts.0.w1.scale')!.params], ['opaque', null, 0]);
 });
 
 test('scales and other data beside the weights are not weights', async () => {

@@ -5,47 +5,15 @@ import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
 import { pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
-import { loadModel, matchTensors, matrixShape, parseName, type Model } from '../src/core/model.ts';
+import { loadModel, matchTensors, matrixShape, parseName } from '../src/core/model.ts';
 import { readRows } from '../src/core/reader.ts';
 import { parseHeader } from '../src/core/safetensors.ts';
 import { diffMarginals, HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
-import type { SourceDesc } from '../src/core/source.ts';
 import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
+import { blob, open, raw } from './files.ts';
 
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
-const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({
-  kind: 'file',
-  id: name,
-  name,
-  size: data.length,
-  mtime: 0,
-  file: new Blob([data as BlobPart]),
-});
-
-/** Build a safetensors file from raw parts of any dtype. */
-function raw(parts: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }>): Uint8Array {
-  const header: any = {};
-  let at = 0;
-  for (const [n, p] of Object.entries(parts)) header[n] = { dtype: p.dtype, shape: p.shape, data_offsets: [at, (at += p.data.byteLength)] };
-  const head = new TextEncoder().encode(JSON.stringify(header)),
-    out = new Uint8Array(8 + head.length + at);
-  new DataView(out.buffer).setBigUint64(0, BigInt(head.length), true);
-  out.set(head, 8);
-  let q = 8 + head.length;
-  for (const p of Object.values(parts)) {
-    out.set(new Uint8Array(p.data.buffer, p.data.byteOffset, p.data.byteLength), q);
-    q += p.data.byteLength;
-  }
-  return out;
-}
-const open = (data: Uint8Array, config?: object): Promise<Model> =>
-  loadModel(
-    groupModels([
-      { path: 'm/model.safetensors', desc: blob(data) },
-      ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
-    ])[0],
-  );
 /** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
 const seeded = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -61,6 +29,7 @@ test('decodes every small float format', () => {
   assert.deepEqual([...decode('BF16', u16(0x3f80, 0xc000, 0x7f80))], [1, -2, Infinity]);
   assert.deepEqual([...decode('F8_E4M3', Uint8Array.of(0x38, 0x7e, 0x7f, 0x01).buffer)], [1, 448, NaN, 2 ** -9]);
   assert.deepEqual([...decode('F8_E5M2', Uint8Array.of(0x3c, 0x7c, 0x01).buffer)], [1, Infinity, 2 ** -16]);
+  assert.deepEqual([...decode('F8_E8M0', Uint8Array.of(127, 128, 117, 0, 254, 255).buffer)], [1, 2, 2 ** -10, 2 ** -127, 2 ** 127, NaN]);
   assert.deepEqual([...decode('I64', BigInt64Array.of(-5n, 9n).buffer)], [-5, 9]);
 });
 

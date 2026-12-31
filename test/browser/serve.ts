@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeSafetensors } from '../../src/core/demo.ts';
+import { raw } from '../files.ts';
 
 export const TENSOR = 'model.layers.0.self_attn.q_proj.weight';
 
@@ -39,6 +40,21 @@ export async function writeLlama(folder: string, config: object = {}): Promise<v
         data: new Float32Array(shape.reduce((a, b) => a * b)).map((_, i) => Math.sin(i)),
       })),
     ),
+  );
+}
+
+/** One FP8 matrix with a scale for each 2 × 2 weights, and one that is packed in an unknown way. */
+export async function writeQuantized(folder: string): Promise<void> {
+  const fp8 = Uint8Array.of(0x38, 0x40, 0xb8, 0x30, 0x44, 0x40, 0x38, 0x38, 0x38, 0xc0, 0x38, 0xb8, 0x40, 0x3c, 0x48);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, 'config.json'), JSON.stringify({ quantization_config: { quant_method: 'fp8', weight_block_size: [2, 2] } }));
+  await writeFile(
+    join(folder, 'model.safetensors'),
+    raw({
+      [TENSOR]: { dtype: 'F8_E4M3', shape: [3, 5], data: fp8 },
+      [`${TENSOR}_scale_inv`]: { dtype: 'F32', shape: [2, 3], data: Float32Array.of(10, 100, 1000, 0.5, 0.25, 2) },
+      'model.layers.0.self_attn.k_proj.weight': { dtype: 'U8', shape: [3, 13], data: new Uint8Array(39) },
+    }),
   );
 }
 

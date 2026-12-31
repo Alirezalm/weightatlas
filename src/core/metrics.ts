@@ -20,7 +20,9 @@ export interface Metric {
   format(x: number): string;
 }
 
-export const isWeights = (t: Tensor): boolean => t.kind === 'float' || t.kind === 'quant';
+/** Whether we know the numbers as they are used. Scales and masks have them too, but they are not weights. */
+export const isDecoded = (t: Tensor): boolean => t.kind === 'float' || t.kind === 'quant';
+export const isWeights = (t: Tensor): boolean => isDecoded(t) && t.params !== 0;
 const w = (f: (s: Stats) => number) => (t: Tensor, s?: Stats) => (s && isWeights(t) ? f(s) : NaN);
 const d = (f: (d: DiffStats) => number) => (_: Tensor, __?: Stats, x?: DiffStats) => (x ? f(x) : NaN);
 

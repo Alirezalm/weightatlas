@@ -17,7 +17,7 @@ import {
   tab,
   test,
 } from './app.ts';
-import { writeLlama } from './serve.ts';
+import { TENSOR, writeLlama, writeQuantized } from './serve.ts';
 
 test('home page', async ({ page }) => {
   await openApp(page);
@@ -159,6 +159,24 @@ test('the KV cache precision counts on every page', async ({ page }) => {
   await expect(page.getByLabel('Workload')).toContainText('KV cache, 8-bit 7.08 MB');
   await expect(page.getByLabel('Workload')).toContainText('1,595 tok/s');
   await expect(page.getByLabel('Details')).toContainText('One sequence, 8-bit KV cache.');
+});
+
+test('FP8 weights appear with their scale, and packed ones as not checked', async ({ page, serve }) => {
+  const s = await serve(async folder => {
+    await writeQuantized(join(folder, 'fp8'));
+    return [folder];
+  });
+  await page.goto(s.link);
+  await model(page, 'fp8').click();
+  await tab(page, 'Findings').click();
+  // 39 of 78 bytes: the FP8 matrix has 15 numbers and 6 scales of 4 bytes.
+  await expect(page.locator('.stage-host')).toContainText('1 tensor not checked, 50% of the model');
+  await page.getByLabel('Filter tensors').fill(TENSOR);
+  await page.getByLabel('Filter tensors').press('Enter');
+  const details = page.getByLabel('Details');
+  // The stored numbers go from -2 to 4, and the largest ones share the scale 1000.
+  await expect(details).toContainText('Range−2000 to 3000');
+  await expect(details).toContainText('Scaleone for 2 × 2 weights');
 });
 
 test('says what does not fit in memory', async ({ page, serve }) => {

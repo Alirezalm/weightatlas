@@ -63,7 +63,7 @@ The other views are **Treemap** (size on disk), **Findings** (validation results
 
 ### Compare two models
 
-Select a second checkpoint at the top. Tensors with the same name and shape are compared element by element. MLX quantized weights are dequantized on the fly, so a 4-bit model can be compared with its original.
+Select a second checkpoint at the top. Tensors with the same name and shape are compared element by element. MLX, FP8 and int8 weights are unpacked on the fly, so a quantized model can be compared with its original.
 
 ![Relative change after 4-bit quantization of Qwen3-0.6B](docs/compare.png)
 
@@ -193,6 +193,7 @@ Where something is not known, the limit uses the fastest case or leaves it out:
 - **Architectures**: the model type in `config.json` decides what each tensor does and how far each layer looks back. The sizes in the config must agree with the tensors, and every tensor needs a known purpose. Otherwise there is no estimate.
 - **Cost per tensor** follows the same rules and adds up to the model total. KV cache traffic and attention FLOPs are attributed to the K and V projections. All experts of a layer share the least that a step reads. Embedding lookups count as zero.
 - **SQNR** is `10 log10(signal energy / error energy)`; about 6 dB corresponds to one bit.
+- **FP8 and int8 weights** are the stored numbers times a scale, which belongs to the whole matrix, a row, or a block. If the scale is missing or does not fit, the app shows no values.
 - **Simulated quantization**: int4 is asymmetric with group size 32, int8 is symmetric per row. Both use plain rounding, so GPTQ or AWQ will do better. The numbers describe weight error, not model accuracy.
 - **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
 - **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
@@ -204,8 +205,8 @@ Where something is not known, the limit uses the fastest case or leaves it out:
 ## Limitations
 
 - Only `.safetensors`. GGUF and PyTorch pickle files are not supported.
-- Packed weights are only decoded for MLX. For GPTQ, AWQ, bitsandbytes 4-bit, compressed-tensors and MXFP4, the app shows their size and number, but no values.
-- For any other packing, such as BitNet, the number of weights is unknown and there is no estimate.
+- Quantized weights are unpacked for MLX, FP8 and int8. For GPTQ, AWQ, MXFP4 and the 4-bit weights of bitsandbytes and compressed-tensors, the app shows their size and number, but no values. The findings say how much of a model was not checked.
+- For any other packing, such as BitNet, the NVFP4 files of NVIDIA, or the 4-bit experts of DeepSeek V4, the number of weights is unknown and there is no estimate.
 - Estimates of speed and cost need a supported architecture: Llama, Mistral, Mixtral, Qwen2, Qwen2.5-VL, Qwen3, Qwen3-MoE, Gemma 2, Gemma 3, gpt-oss or GPT-2. For other models, such as DeepSeek V3 or Qwen3-Next, the app states why there is no estimate. Statistics, findings and comparisons work for every model.
 - For checkpoints that engines compute with fewer than 16 bits, such as FP8, int8 and NVFP4, the limits count only memory traffic, and TTFT is unknown.
 - For models that also read images, the estimate covers text only. The vision tower counts as memory, but not as work.

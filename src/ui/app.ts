@@ -18,7 +18,7 @@ export interface Compare {
 }
 
 /** Bump when Stats or DiffStats change shape or meaning. */
-const CACHE = 'v4';
+const CACHE = 'v5';
 
 class App {
   entries: ModelEntry[] = [];

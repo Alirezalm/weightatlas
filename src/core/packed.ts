@@ -15,8 +15,26 @@ export interface Packing {
   bits?: number;
   /** Only in MLX files: weights that share a scale. */
   group?: number;
+  /** Names of the tensors that belong to this one, because nobody can read its weights without them. */
+  parts?: string[];
+  /** How the stored numbers become weights, if each weight has its own number and a scale. */
+  scaling?: Scaling;
+  /** The numbers need a scale that is missing or not supported, so the weights cannot be read. Their number is known. */
+  unscaled?: boolean;
   /** Nobody needs this tensor to calculate with the model. */
   unused?: boolean;
+}
+/** The weights are the stored numbers times `scale`. This is also true for the format that calls it "weight_scale_inv". */
+export interface Scaling {
+  scale: string;
+  /** The rows and columns that share one scale, or null if there is only one for the whole matrix. */
+  block: [rows: number, cols: number] | null;
+  /** Subtracted from the stored numbers first. */
+  zero?: string;
+  /** The stored number that stands for the scale. In bitsandbytes files, the scale is the largest value of a row. */
+  unit: number;
+  /** Contains a zero if the numbers are in the usual order. */
+  order?: string;
 }
 type Config = Record<string, any> | null;
 type Find = (name: string) => RawTensor | undefined;
@@ -29,7 +47,7 @@ const prod = (a: number[]) => a.reduce((x, y) => x * y, 1);
 // What the formats store beside a weight: GPTQ and AWQ, then compressed-tensors and FP8, then bitsandbytes.
 /** Nobody can calculate with the weight without these. */
 const SCALES = [
-    ...['scales', 'weight_scale', 'weight_scale_inv', 'weight_global_scale', 'SCB'],
+    ...['scales', 'weight_scale', 'weight_scale_inv', 'weight_scale_2', 'weight_global_scale', 'SCB'],
     ...['weight.absmax', 'weight.quant_map', 'weight.nested_absmax', 'weight.nested_quant_map'],
   ],
   /** These are all the same in a symmetric format, so they are only needed in others. */
@@ -49,20 +67,29 @@ export function splitName(name: string): [module: string, part: string] {
   return [module, part ?? joined ?? ''];
 }
 
+/** How compressed-tensors has quantized the weights of its groups of layers. */
+const weightGroups = (config: Config): Record<string, any>[] =>
+  Object.values(config?.quantization_config?.config_groups ?? {}).map(g => (g as { weights?: Record<string, any> }).weights ?? {});
+
 function symmetric(config: Config): boolean {
-  const q = config?.quantization_config,
-    groups = Object.values(q?.config_groups ?? {}) as { weights?: Record<string, any> }[];
-  return q?.sym === true || (groups.length > 0 && groups.every(g => g.weights?.symmetric !== false));
+  const groups = weightGroups(config);
+  return config?.quantization_config?.sym === true || (groups.length > 0 && groups.every(w => w.symmetric !== false));
 }
 
 /**
  * Whether engines also quantize what the weights are multiplied with, and so calculate with 8 or 4 bits. With other formats,
- * such as GPTQ, AWQ, NF4 and MLX, they unpack the weights and calculate with 16 bits.
+ * such as GPTQ, AWQ, NF4 and MLX, they unpack the weights and calculate with 16 bits. Int8 can mean both, so without a config
+ * that tells, this has to count as quantized.
  */
 export function quantizedMath({ config, tensors }: { config: Config; tensors: { dtype: string }[] }): boolean {
   const q = config?.quantization_config,
     groups = Object.values(q?.config_groups ?? {}) as { input_activations?: object | null }[];
-  return q?.quant_method === 'fp8' || !!q?.load_in_8bit || groups.some(g => g.input_activations) || tensors.some(t => /^F8_/.test(t.dtype));
+  return (
+    q?.quant_method === 'fp8' ||
+    !!q?.load_in_8bit ||
+    groups.some(g => g.input_activations) ||
+    tensors.some(t => /^F8_/.test(t.dtype) || (t.dtype === 'I8' && !q))
+  );
 }
 
 /** GPTQ packs along the inputs and AWQ along the outputs. Both store the weight transposed. */
@@ -84,13 +111,12 @@ function gptqOrAwq(w: RawTensor, base: string, find: Find, config: Config): Pack
 function compressed(w: RawTensor, base: string, find: Find, config: Config): Packing {
   const scale = find(`${base}.weight_scale`)?.shape;
   if (w.shape.length !== 2 || !scale) return UNKNOWN;
-  const groups = Object.values(config?.quantization_config?.config_groups ?? {}) as { weights?: Record<string, any> }[],
-    word = 8 * dtypeBytes(w.dtype),
+  const word = 8 * dtypeBytes(w.dtype),
     fitting = new Set<number>();
-  for (const { weights: q } of groups) {
-    const cols = (w.shape[1] * word) / q?.num_bits,
-      scales = { group: cols / q?.group_size, tensor_group: cols / q?.group_size, channel: 1 }[q?.strategy as string];
-    if (Number.isInteger(cols) && scale[0] === w.shape[0] && scale[1] === scales) fitting.add(q!.num_bits);
+  for (const q of weightGroups(config)) {
+    const cols = (w.shape[1] * word) / q.num_bits,
+      scales = { group: cols / q.group_size, tensor_group: cols / q.group_size, channel: 1 }[q.strategy as string];
+    if (Number.isInteger(cols) && scale[0] === w.shape[0] && scale[1] === scales) fitting.add(q.num_bits);
   }
   if (fitting.size !== 1) return UNKNOWN;
   const [bits] = fitting,
@@ -108,6 +134,61 @@ function mlx(w: RawTensor, base: string, find: Find, config: Config): Packing {
   return { params: prod(shape), shape, bits, group };
 }
 
+/**
+ * The rows and columns that share a scale: null for all of them, undefined if that is not clear. The number of scales is not
+ * enough. Different blocks can lead to the same one, the last blocks can be incomplete, and a matrix of 7168 rows can have
+ * 56 × 128 blocks.
+ */
+function sharing([rows, cols]: number[], scale: number[], config: Config): [number, number] | null | undefined {
+  if (prod(scale) === 1) return null;
+  if (scale[0] === rows && prod(scale) === rows) return [1, cols];
+  const stated = [
+      config?.quantization_config?.weight_block_size,
+      ...weightGroups(config).flatMap(w => [w.block_structure, w.group_size && [1, w.group_size]]),
+    ].filter(b => Array.isArray(b) && b.length === 2),
+    fitting = stated.filter(([r, c]) => String([Math.ceil(rows / r), Math.ceil(cols / c)]) === String(scale));
+  return new Set(fitting.map(String)).size === 1 ? fitting[0] : undefined;
+}
+
+const isFp8 = (t: RawTensor) => t.dtype === 'F8_E4M3' || t.dtype === 'F8_E5M2';
+
+/** FP8 and int8: one byte for each weight, and scales. `beside` has the names of all tensors of the same module. */
+function eightBit(w: RawTensor, base: string, beside: string[], find: Find, config: Config): Packing {
+  const q = config?.quantization_config,
+    ofFp8Model = q?.quant_method === 'fp8',
+    part = (name: string) => find(`${base}.${name}`),
+    unscaled: Packing = { params: prod(w.shape), unscaled: true };
+  // Some FP8 models have other names for the scales, which Transformers translates. Their I8 holds two weights of 4 bits.
+  const names = isFp8(w)
+      ? ['weight_scale', 'weight_scale_inv', ...(ofFp8Model ? ['scale', 'qscale_weight'] : [])]
+      : ['SCB', ...(ofFp8Model ? [] : ['weight_scale'])],
+    [name, second] = names.filter(part);
+  if (!name) {
+    if (!isFp8(w)) return UNKNOWN;
+    // Files that were only converted to FP8 have no scale. Everything else beside the weight could be one.
+    return q || beside.some(x => x !== 'weight' && x !== 'bias') ? unscaled : { params: prod(w.shape) };
+  }
+  const scale = part(name)!,
+    zero = symmetric(config) ? undefined : part('weight_zero_point'),
+    block = sharing(w.shape, scale.shape, config),
+    clear =
+      !second &&
+      block !== undefined &&
+      (block === null || w.shape.length === 2) &&
+      dtypeKind(scale.dtype) === 'float' &&
+      !['weight_global_scale', 'weight_scale_2', 'weight_g_idx'].some(part) &&
+      (!zero || String(zero.shape) === String(scale.shape));
+  if (!clear) return unscaled;
+  return {
+    params: prod(w.shape),
+    parts: [scale.name, ...(zero ? [zero.name] : [])],
+    scaling: {
+      ...{ scale: scale.name, block, zero: zero?.name },
+      ...(name === 'SCB' ? { unit: 127, order: part('weight_format')?.name } : { unit: 1 }),
+    },
+  };
+}
+
 const isMask = (t: RawTensor) =>
   /(^|\.)attn\.(bias|masked_bias)$/.test(t.name) && (t.shape.length === 0 || (t.shape.length === 4 && t.shape[0] * t.shape[1] === 1));
 
@@ -116,15 +197,24 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
   const byName = new Map(tensors.map(t => [t.name, t])),
     find: Find = name => byName.get(name),
     even = symmetric(config),
+    beside = new Map<string, string[]>(),
     out = new Map<string, Packing>();
+  for (const { name } of tensors) {
+    const cut = name.lastIndexOf('.'),
+      module = name.slice(0, Math.max(0, cut));
+    if (!beside.has(module)) beside.set(module, []);
+    beside.get(module)!.push(name.slice(cut + 1));
+  }
   for (const t of tensors) {
     const [, base, kind] = /^(.*)([._](?:weight|qweight|weight_packed|blocks))$/.exec(t.name) ?? [t.name, t.name, ''];
     const known = (p: Packing, scales = SCALES.map(x => `.${x}`)) => {
       out.set(t.name, p);
-      if (p.params === null) return;
-      for (const x of scales) if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
-      for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even ? UNUSED : NOT_WEIGHTS);
-      for (const x of NOTES) if (has(x)) out.set(`${base}.${x}`, UNUSED);
+      // In an unknown format nobody can say what is needed, but these are not weights in any of them.
+      const unknown = p.params === null;
+      for (const x of [...scales, ...(p.parts ?? []).map(n => n.slice(base.length))])
+        if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
+      for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even && !unknown ? UNUSED : NOT_WEIGHTS);
+      for (const x of NOTES) if (has(x)) out.set(`${base}.${x}`, unknown ? NOT_WEIGHTS : UNUSED);
     };
     const has = (name: string) => byName.has(`${base}.${name}`);
     if (kind === '.qweight') known(gptqOrAwq(t, base, find, config));
@@ -135,9 +225,15 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     // bitsandbytes flattens the weight. The type of the storage can differ, but two weights always share one byte.
     else if (kind === '.weight' && (has('weight.quant_state.bitsandbytes__nf4') || has('weight.quant_state.bitsandbytes__fp4')))
       known({ params: 2 * (t.end - t.start), bits: 4 });
-    else if (kind === '.weight' && t.dtype === 'U32' && has('scales')) known(mlx(t, base, find, config), ['.scales', '.biases']);
+    else if (kind === '.weight' && t.dtype === 'U32' && has('scales'))
+      known({ ...mlx(t, base, find, config), parts: ['scales', 'biases'].filter(has).map(x => `${base}.${x}`) });
+    else if (kind === '.weight' && (isFp8(t) || t.dtype === 'I8')) known(eightBit(t, base, beside.get(base)!, find, config));
+    // Weights saved before their conversion have a scale beside them, but are ordinary numbers.
     else if (kind === '.weight' && (has('weight_scale') || has('weight_scale_inv') || has('SCB')))
-      known(dtypeKind(t.dtype) === 'float' || t.dtype === 'I8' ? { params: prod(t.shape) } : UNKNOWN);
+      known(dtypeKind(t.dtype) === 'float' ? { params: prod(t.shape) } : UNKNOWN);
+    else if (t.dtype === 'F8_E8M0') out.set(t.name, NOT_WEIGHTS);
+    // The scale of an FP8 tensor with another name could be anywhere.
+    else if (isFp8(t) && config?.quantization_config && !out.has(t.name)) out.set(t.name, { params: prod(t.shape), unscaled: true });
     // Old files contain what the model calculates itself: rotary frequencies, and the causal masks of GPT-2.
     else if (/(^|\.)rotary_emb\.inv_freq$/.test(t.name) || isMask(t)) out.set(t.name, UNUSED);
     // PyTorch trains only floating-point numbers. Other integers are packed weights, or indices and masks.

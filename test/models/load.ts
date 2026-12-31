@@ -23,8 +23,11 @@ export function expand(name: string): string[] {
   return numbers.flatMap(n => expand(name.slice(0, set.index) + n + name.slice(set.index + set[0].length)));
 }
 
-/** For these there is no estimate: an unknown packing, architectures without an adapter, and a model that reads in both directions. */
-const UNSUPPORTED = ['bitnet-2b', 'deepseek-v3', 'qwen3-next-80b', 'embeddinggemma-300m'];
+/**
+ * For these there is no estimate: an unknown packing, architectures without an adapter, a model that reads in both directions,
+ * and one with scales for a KV cache whose type is not in config.json.
+ */
+const UNSUPPORTED = ['bitnet-2b', 'deepseek-v3', 'deepseek-v4-flash', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
 export const SUPPORTED: string[] = readdirSync(new URL('.', import.meta.url))
   .filter(f => f.endsWith('.json'))
   .map(f => f.slice(0, -'.json'.length))

@@ -265,6 +265,9 @@ test('compute measured with 16 bits is no limit for checkpoints that are compute
   for (const name of others) assert.equal(await limited(name), true, name);
   // The user asks what the weights would need with 16 bits.
   assert.equal(await limited('qwen3-0.6b-fp8', { precision: 16 }), true);
+  // Without this config nobody knows whether engines unpack int8 weights or calculate with them.
+  const unclear = modelShape(await published('llama-3.2-1b-w8a8', p => delete p.config.quantization_config)) as Shape;
+  assert.equal(estimate(unclear, hw, load({})).stepCompute, null);
 });
 
 test('a checkpoint can ask for a KV cache with 8 bits', async () => {

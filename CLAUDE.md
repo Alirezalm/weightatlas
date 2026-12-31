@@ -52,7 +52,7 @@ npm run dev                        # live reload, but without the local server
 
 `npm run lint` enforces these imports, except for the DOM in `src/core`.
 
-How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
+How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `packed.ts` finds out how quantized ones are stored and which scale they need, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
 
 How an estimate flows: `arch.ts` has an adapter for each supported `model_type`. It gives every tensor a role and every layer an attention window, and checks the sizes in the config against the tensors. If something does not fit, it returns the reason as a sentence, and the app shows it instead of an estimate. `perf.ts` turns the result into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it. In `test/bounds.test.ts`, simulated engines try to beat the limits. Extend it when a limit changes.
 
@@ -76,6 +76,7 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 ## Checking numbers
 
 - Compare a new or changed statistic with an independent calculation, such as numpy on a real checkpoint. A test that repeats the formula from the code proves nothing.
+- For a new weight format, compare the unpacked weights with the original model. The difference must be the rounding error of the format and nothing more.
 - Test estimates with the configs and tensor names of published models. Made-up configs miss fields that real ones leave out.
 - When a result changes, bump `CACHE` in `src/ui/app.ts`. Otherwise browsers keep showing old results.
 
