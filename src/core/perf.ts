@@ -126,6 +126,9 @@ export const cacheBytes = (s: Shape, tokens: number): number => s.windows.reduce
 /** Expected share of experts that at least one of `n` tokens needs, if routing were even. */
 export const touched = (s: Shape, n: number) => (s.moe ? 1 - (1 - s.moe.used / s.moe.total) ** n : 0);
 const activePerToken = (s: Shape) => s.dense + (s.moe ? (s.experts * s.moe.used) / s.moe.total : s.experts);
+/** Bytes of weights that one pass over `tokens` tokens reads. The embedding table is only looked up. */
+const readBytes = (s: Shape, p: Precision, tokens: number) =>
+  s.dense * bytesPer(s, 'dense', p) + s.head * bytesPer(s, 'head', p) + s.experts * bytesPer(s, 'experts', p) * touched(s, tokens);
 
 export interface Estimate {
   weights: number;
@@ -159,19 +162,15 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
   const maxUsers = Math.max(0, Math.floor(room / cachePerUser));
   // Averaged over a reply, the cache is as long as the prompt plus half of the output.
   const mid = l.prompt + l.output / 2;
-  const bytesPerStep =
-    s.dense * bytesPer(s, 'dense', l.precision) +
-    s.head * bytesPer(s, 'head', l.precision) +
-    s.experts * bytesPer(s, 'experts', l.precision) * touched(s, l.users) +
-    l.users * cacheBytes(s, mid);
+  const bytesPerStep = readBytes(s, l.precision, l.users) + l.users * cacheBytes(s, mid);
   const attention = (tokens: number) => s.windows.reduce((a, w) => a + 4 * Math.min(w, tokens) * s.heads * s.headDim, 0);
   const opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attention(mid));
   const stepMemory = bytesPerStep / hw.bandwidth,
     stepCompute = hw.flops ? opsPerStep / hw.flops : null;
   const step = Math.max(stepMemory, stepCompute ?? 0);
-  // Causal attention looks back over half the prompt on average.
-  const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)),
-    prefillBytes = (weights - (l.precision === 'stored' ? s.resident.bytes : 0)) * (s.moe ? touched(s, l.prompt) : 1);
+  // Causal attention looks back over half the prompt on average. Only the last token needs the output layer.
+  const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)) + 2 * s.head,
+    prefillBytes = readBytes(s, l.precision, l.prompt);
   const prefillMemory = prefillBytes / hw.bandwidth,
     prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillMemory) : null;
   // The pass over a prompt also yields the first token. While one request is served, every user's prompt has to be

@@ -136,7 +136,7 @@ Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40
 t_step ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
 ```
 
-The pass over the prompt already yields the first token, so a request with *n* output tokens takes *n* − 1 further steps. When several requests are in flight, each of them also waits for the prompts of the others:
+The prompt is processed in one pass that follows the same rule. It reads all weights except the embedding table and, in an MoE, the experts that no token of the prompt is routed to. This pass already yields the first token, so a request with *n* output tokens takes *n* − 1 further steps. When several requests are in flight, each of them also waits for the prompts of the others:
 
 ```
 t_request ≥ concurrency × t_prompt + (n − 1) × t_step

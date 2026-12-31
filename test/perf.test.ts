@@ -15,7 +15,7 @@ import {
   parseVmStat,
   type Machine,
 } from '../src/core/hardware.ts';
-import { attainable, cacheBytes, estimate, loadedParams, modelShape, weightBytes, type Shape } from '../src/core/perf.ts';
+import { attainable, cacheBytes, estimate, loadedParams, modelShape, weightBytes, type Precision, type Shape } from '../src/core/perf.ts';
 import {
   bestWithin,
   diagnose,
@@ -145,19 +145,35 @@ test('speed limits follow from bytes and operations', () => {
   assert.ok(many - 64 * 2500 - 2200 > 15900); // nearly all of them
 });
 
+test('a prompt reads the weights its tokens need, and never the embedding table', () => {
+  const read = (s: Shape, precision: Precision, prompt: number) =>
+    estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6, usable: 1 }, { precision, prompt, output: 1, users: 1 }).prefillBytes;
+  // 1000 parameters in the layers and 100 in the output layer. The 50 of the embedding table are looked up, not read.
+  assert.equal(read(shape, 'stored', 10), 2200);
+  assert.equal(read(shape, 16, 10), 2200);
+  assert.equal(read(shape, 4, 10), 550);
+  // Every prompt needs all of these 1100. Only the experts depend on its length: 1/8 for one token, 1 - (7/8)² for two.
+  const moe: Shape = { ...shape, experts: 8000, moe: { total: 8, used: 1 }, stored: { dense: 2, head: 2, experts: 2 } };
+  assert.equal(read(moe, 'stored', 1), 2200 + 2000);
+  assert.equal(read(moe, 'stored', 2), 2200 + 3750);
+  assert.equal(read(moe, 4, 1), 550 + 500);
+  assert.ok(Math.abs(read(moe, 'stored', 1000) - 18200) < 1e-9);
+});
+
 test('a request takes one pass over its prompt and one step for each further token', () => {
   const at = (users: number, flops: number | null) =>
     estimate(shape, { bandwidth: 1000, flops, memory: 1e6, usable: 1 }, { precision: 'stored', prompt: 100, output: 101, users });
-  // By hand. Prompt: 100 tokens × (2 × 1000 + 2 layers × 4 × 50 × 8) = 520,000 operations, 5.2 s at 1e5 per second.
+  // By hand. Prompt: 100 tokens × (2 × 1000 + 2 layers × 4 × 50 × 8), and 2 × 100 for the output layer, which only the
+  // last token needs. That is 520,200 operations, 5.202 s at 1e5 per second.
   // Step: 2200 bytes of weights and (150.5 + 100) × 10 bytes of cache per user, 1000 per second.
   const one = at(1, 1e5);
-  assert.equal(one.prefill, 5.2);
+  assert.equal(one.prefill, 5.202);
   assert.ok(Math.abs(one.step - 4.705) < 1e-9);
-  assert.ok(Math.abs(one.latency - (5.2 + 100 * 4.705)) < 1e-9, `${one.latency}`);
+  assert.ok(Math.abs(one.latency - (5.202 + 100 * 4.705)) < 1e-9, `${one.latency}`);
   assert.ok(Math.abs(one.perUser - 101 / one.latency) < 1e-9);
   // Two users wait for both prompts and share every step.
   const two = at(2, 1e5);
-  assert.ok(Math.abs(two.latency - (2 * 5.2 + 100 * 7.21)) < 1e-9, `${two.latency}`);
+  assert.ok(Math.abs(two.latency - (2 * 5.202 + 100 * 7.21)) < 1e-9, `${two.latency}`);
   assert.ok(Math.abs(two.total - (2 * 101) / two.latency) < 1e-9);
   // Without a compute speed, the prompt still has to read the weights once.
   assert.equal(at(1, null).prefill, null);
