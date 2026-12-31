@@ -13,10 +13,21 @@ function takeToken(): boolean {
   return true;
 }
 takeToken();
-// Opening a new link in a tab that already shows the app changes only the part after "#", which does not load the page.
-addEventListener('hashchange', () => {
-  if (takeToken()) location.reload();
-});
+
+let leaving = false;
+/**
+ * Opening a new link in a tab that already shows the app changes only the part after "#", which does not load the page.
+ * The browser reports that a moment later, so whoever writes the address has to ask here first. If this returns true,
+ * the page is about to load again and needs the address as it is.
+ */
+export function newLink(): boolean {
+  if (takeToken()) {
+    leaving = true;
+    location.reload();
+  }
+  return leaving;
+}
+addEventListener('hashchange', newLink);
 
 /** Every request to the local server needs this header. */
 export const auth = (): Record<string, string> => ({ [TOKEN_HEADER]: sessionStorage.getItem('token') ?? '' });

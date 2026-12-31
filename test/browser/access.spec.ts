@@ -49,3 +49,29 @@ test('without the token the page says what to do, and the link helps in the same
     await expect(await rms(tab)).toHaveText('1');
   }
 });
+
+test('a link is not lost when the page draws at the same moment', async ({ page, serve }) => {
+  const s = await serve(only);
+  // Not `page`, because that one reports every error.
+  const tab = await page.context().newPage();
+  await tab.goto(new URL('/', s.link).href);
+  await expect(tab.getByRole('alert')).toHaveText(NO_ACCESS);
+  // Every drawing writes the address, and the browser reports a new address only a moment later. During a scan the page
+  // draws all the time, so a drawing can come in between.
+  await tab.evaluate(link => {
+    const draw = () => document.querySelector<HTMLElement>('[data-section=models]')!.click();
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          location.href = link;
+        });
+        draw();
+        setInterval(draw, 5);
+      }),
+    );
+  }, `${s.link}&p=hardware`);
+  await expect(tab).toHaveTitle('Hardware · Weight Atlas');
+  await expect(tab.getByRole('alert')).toHaveCount(0);
+  await section(tab, 'Models').click();
+  await expect(model(tab, 'only')).toHaveCount(1);
+});

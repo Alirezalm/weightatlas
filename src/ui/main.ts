@@ -7,7 +7,7 @@ import { isWeights } from '../core/metrics.ts';
 import { NO_ACCESS } from '../core/source.ts';
 import { app, type Section, type View } from './app.ts';
 import { AtlasView, shortRole } from './atlas.ts';
-import { auth } from './auth.ts';
+import { auth, newLink } from './auth.ts';
 import { face, token } from './color.ts';
 import { DepthView } from './depth.ts';
 import { download, h, icon, svg, tooltip } from './dom.ts';
@@ -491,7 +491,7 @@ document.addEventListener('keydown', e => {
 // ---- address bar: keeps model, comparison, view and tensor across reloads ----
 let restoring = true;
 function writeHash(): void {
-  if (restoring) return;
+  if (restoring || newLink()) return;
   const q = new URLSearchParams();
   if (app.section !== 'models') q.set('p', app.section);
   if (app.model) {
