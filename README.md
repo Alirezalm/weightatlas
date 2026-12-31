@@ -148,7 +148,7 @@ Spec-sheet figures for reference are included for Apple M1 to M5, B200, H200, H1
 
 ## How it works
 
-**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. The browser keeps the 40 newest results, and scans a file again when it has changed. For files opened from the page, the browser hides their folder, so their results are kept only until the page is closed.
+**Weight statistics** are exact: every element is read, in chunks, so models can be larger than memory. A result takes about 26 KB per matrix. The browser keeps the 40 newest results, up to 1 GB in total, and scans a file again when it has changed. For files opened from the page, the browser hides their folder, so their results are kept only until the page is closed.
 
 **Roofline model.** Each pass over the model reads the weights and the KV cache from GPU memory once, and performs a known number of FLOPs. It takes at least the longer of the two times:
 
