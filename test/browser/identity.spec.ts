@@ -1,15 +1,8 @@
 /** Statistics must belong to the model on the page, whatever its files are called. */
 import { join } from 'node:path';
 import { summarise } from '../../src/core/serving.ts';
-import { BENCH, cell, expect, GPU, openDemo, pretendGpu, Q8, section, tab, test, type Page } from './app.ts';
-import { TENSOR, writeModel } from './serve.ts';
-
-const back = (page: Page) => page.getByRole('button', { name: 'All models' }).click();
-const model = (page: Page, name: string) => page.locator('.models').getByRole('button', { name });
-const rms = async (page: Page) => {
-  await tab(page, 'Tensors').click();
-  return cell(page, TENSOR, 'Magnitude (RMS)');
-};
+import { back, BENCH, cell, expect, GPU, model, openDemo, pretendGpu, Q8, rms, section, tab, test } from './app.ts';
+import { writeModel } from './serve.ts';
 
 test('the second demo model shows its own numbers', async ({ page }) => {
   await openDemo(page);

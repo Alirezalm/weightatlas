@@ -1,7 +1,7 @@
 /** Shared by all browser tests: they run the built app, so run `npm run build` first. */
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import type { Bench, Gpu } from '../../src/core/hardware.ts';
-import { serve, type Served } from './serve.ts';
+import { serve, TENSOR, type Served } from './serve.ts';
 
 export { expect, type Page };
 
@@ -69,6 +69,14 @@ export async function cell(page: Page, tensor: string, column: string): Promise<
   await expect(titles.filter({ hasText: column })).toHaveCount(1);
   const at = (await titles.allInnerTexts()).findIndex(t => t.includes(column));
   return page.locator('tbody tr', { hasText: tensor }).locator('th, td').nth(at);
+}
+
+/** The list of models, for the files that `writeModel` makes. */
+export const back = (page: Page) => page.getByRole('button', { name: 'All models' }).click();
+export const model = (page: Page, name: string) => page.locator('.models').getByRole('button', { name });
+export async function rms(page: Page): Promise<Locator> {
+  await tab(page, 'Tensors').click();
+  return cell(page, TENSOR, 'Magnitude (RMS)');
 }
 
 /** A canvas that failed to draw is one flat color. */
