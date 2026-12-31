@@ -1,4 +1,6 @@
-import { BENCH, cell, colors, compareWithTuned, expect, GPU, openApp, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
+import { join } from 'node:path';
+import { BENCH, cell, colors, compareWithTuned, expect, GPU, model, openApp, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
+import { writeLlama } from './serve.ts';
 
 test('home page', async ({ page }) => {
   await openApp(page);
@@ -127,4 +129,31 @@ test('no speed limit without a GPU', async ({ page }) => {
   const result = page.locator('.page-host');
   await expect(result).toContainText('Run the benchmark in Hardware');
   await expect(result).not.toContainText('tokens/s');
+});
+
+test('a model that is not supported has no speed limit, and the reason is shown', async ({ page, serve }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  const s = await serve(async folder => {
+    await writeLlama(join(folder, 'known'));
+    await writeLlama(join(folder, 'other'), { model_type: 'mystery_with_a_name_that_needs_two_lines' });
+    return [folder];
+  });
+  const reason = 'The architecture mystery_with_a_name_that_needs_two_lines is not supported.';
+  await page.goto(s.link);
+  await model(page, 'other').click();
+  const lenses = page.getByLabel('Lenses');
+  await expect(lenses).toContainText(`No estimate for this model. ${reason}`);
+  await expect(lenses).not.toContainText('Memory traffic');
+  expect(await lenses.getByText(reason).evaluate(p => p.scrollWidth <= p.clientWidth)).toBe(true);
+  const compare = page.getByLabel('Compare with');
+  await compare.selectOption({ label: await compare.locator('option', { hasText: 'known' }).innerText() });
+  await tab(page, 'Compare').click();
+  await expect(page.locator('.stage-host')).toContainText(`No inference cost for other. ${reason}`);
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  await expect(result).toContainText(`No estimate for this model. ${reason}`);
+  await expect(result).not.toContainText('tokens/s');
+  // The same files with a known type.
+  await page.getByLabel('Weights').selectOption({ label: 'known' });
+  await expect(result).toContainText('tokens/s');
 });

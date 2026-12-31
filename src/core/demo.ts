@@ -111,7 +111,7 @@ export function demoModels(): ModelEntry[] {
       const file = new Blob([data as BlobPart]);
       const config = new Blob([
         JSON.stringify({
-          model_type: 'demo',
+          model_type: 'llama',
           num_hidden_layers: LAYERS,
           hidden_size: D,
           intermediate_size: FF,

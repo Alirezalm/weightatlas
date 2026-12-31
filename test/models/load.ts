@@ -1,4 +1,5 @@
 /** Published models for the tests: the original config and tensor names, without the weights. See fetch.ts. */
+import { readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { groupModels } from '../../src/core/discover.ts';
 import { dtypeBytes } from '../../src/core/dtype.ts';
@@ -22,6 +23,13 @@ export function expand(name: string): string[] {
   return numbers.flatMap(n => expand(name.slice(0, set.index) + n + name.slice(set.index + set[0].length)));
 }
 
+/** For these there is no estimate: an unknown packing, architectures without an adapter, and a model that reads in both directions. */
+const UNSUPPORTED = ['bitnet-2b', 'deepseek-v3', 'qwen3-next-80b', 'embeddinggemma-300m'];
+export const SUPPORTED: string[] = readdirSync(new URL('.', import.meta.url))
+  .filter(f => f.endsWith('.json'))
+  .map(f => f.slice(0, -'.json'.length))
+  .filter(x => !UNSUPPORTED.includes(x));
+
 const headers = new Map<string, Uint8Array>();
 registerReader('fs', async (d, start, end) => {
   const header = headers.get(d.id)!;
@@ -29,11 +37,20 @@ registerReader('fs', async (d, start, end) => {
   return header.slice(start, end).buffer as ArrayBuffer;
 });
 
+const unchanged = new Map<string, Promise<Model>>();
 /** Loads a published model like a downloaded one. `change` can alter it first. */
-export async function published(name: string, change: (p: Published) => void = () => {}): Promise<Model> {
+export function published(name: string, change?: (p: Published) => void): Promise<Model> {
+  if (change) return load(name, change);
+  if (!unchanged.has(name)) unchanged.set(name, load(name));
+  return unchanged.get(name)!;
+}
+
+async function load(name: string, change?: (p: Published) => void): Promise<Model> {
   const p: Published = JSON.parse(await readFile(new URL(`${name}.json`, import.meta.url), 'utf8'));
-  change(p);
-  const entries: Record<string, object> = {};
+  change?.(p);
+  // Several versions of a model can be loaded at the same time.
+  const id = crypto.randomUUID(),
+    entries: Record<string, object> = {};
   let at = 0;
   for (const [names, text] of Object.entries(p.tensors)) {
     const [dtype, ...shape] = text.split(' '),
@@ -45,13 +62,13 @@ export async function published(name: string, change: (p: Published) => void = (
     config = new Blob([JSON.stringify(p.config)]);
   new DataView(header.buffer).setBigUint64(0, BigInt(json.length), true);
   header.set(json, 8);
-  headers.set(name, header);
-  const file = { id: name, name: 'model.safetensors', size: header.length + at, mtime: 1 };
+  headers.set(id, header);
+  const file = { id, name: 'model.safetensors', size: header.length + at, mtime: 1 };
   const [entry] = groupModels([
-    { path: `${name}/model.safetensors`, desc: { ...file, kind: 'fs', path: name } },
+    { path: `${name}/model.safetensors`, desc: { ...file, kind: 'fs', path: id } },
     {
       path: `${name}/config.json`,
-      desc: { id: `${name} config`, name: 'config.json', size: config.size, mtime: 1, kind: 'file', file: config },
+      desc: { id: `${id} config`, name: 'config.json', size: config.size, mtime: 1, kind: 'file', file: config },
     },
   ]);
   return loadModel(entry);

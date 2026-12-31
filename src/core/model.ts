@@ -43,6 +43,8 @@ export interface Tensor {
   cols: number;
   /** Number of weights. Zero for data that only helps to unpack others, null when the packing is unknown. */
   params: number | null;
+  /** Nobody needs this tensor to calculate with the model, such as a causal mask. */
+  unused: boolean;
   bytes: number;
   shard: string;
   ref: TensorRef;
@@ -219,6 +221,7 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
       rows,
       cols,
       params: p ? p.params : prod(shape),
+      unused: !!p?.unused,
       bytes,
       shard: r.src.name,
       ref: { name: t.name, part: part(r), rows: storedRows, cols: storedCols, quant },

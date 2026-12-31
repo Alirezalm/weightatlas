@@ -159,6 +159,7 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 <details>
 <summary>Method details</summary>
 
+- **Architectures**: the model type in `config.json` decides what each tensor does and how far each layer looks back. The sizes in the config must agree with the tensors, and every tensor needs a known purpose. Otherwise there is no estimate.
 - **Cost per tensor** follows the same rules and adds up to the model total. KV cache traffic and attention FLOPs are attributed to the K and V projections. MoE experts count with their expected activation. Embedding lookups count as zero.
 - **SQNR** is `10 log10(signal energy / error energy)`; about 6 dB corresponds to one bit.
 - **Simulated quantization**: int4 is asymmetric with group size 32, int8 is symmetric per row. Both use plain rounding, so GPTQ or AWQ will do better. The numbers describe weight error, not model accuracy.
@@ -174,7 +175,8 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 - Only `.safetensors`. GGUF and PyTorch pickle files are not supported.
 - Packed weights are only decoded for MLX. For GPTQ, AWQ, bitsandbytes 4-bit, compressed-tensors and MXFP4, the app shows their size and number, but no values.
 - For any other packing, such as BitNet, the number of weights is unknown and there is no estimate.
-- No inference cost for models with multi-head latent attention (MLA), such as DeepSeek V3.
+- Estimates of speed and cost need a supported architecture: Llama, Mistral, Mixtral, Qwen2, Qwen2.5-VL, Qwen3, Qwen3-MoE, Gemma 2, Gemma 3, gpt-oss or GPT-2. For other models, such as DeepSeek V3 or Qwen3-Next, the app states why there is no estimate. Statistics, findings and comparisons work for every model.
+- For models that also read images, the estimate covers text only. The vision tower counts as memory, but not as work.
 - The storage benchmark can read too high when the file is still in the page cache.
 - Folders opened from the browser may miss symbolic links. Pass the Hugging Face cache on the command line instead.
 

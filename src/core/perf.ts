@@ -3,92 +3,44 @@
  * key-value cache from memory once, and do a known amount of arithmetic. Whichever takes longer sets
  * the best possible time. Real engines are always slower than this.
  */
-import type { Model, Tensor } from './model.ts';
-import { componentOf } from './structure.ts';
+import { architecture, type Architecture } from './arch.ts';
+import type { Model } from './model.ts';
 
-export interface Shape {
+export interface Shape extends Architecture {
   name: string;
-  layers: number;
-  hidden: number;
-  heads: number;
-  headDim: number;
-  vocab: number;
-  maxContext: number | null;
   /** Bytes of key-value cache for one token in one layer at 16 bits. */
   kvPerLayerToken: number;
-  kvHeads: number;
-  /** Attention window of each layer; Infinity for full attention. */
-  windows: number[];
   /** Parameters outside experts that every token uses, without the output layer. */
   dense: number;
   head: number;
   experts: number;
-  moe: { total: number; used: number } | null;
   /** Bytes per parameter as stored, for each part. */
   stored: { dense: number; head: number; experts: number };
-  /** Embedding parameters and bytes held in memory but not read in full. */
+  /** Parameters and bytes held in memory but not read in full, such as an embedding table. */
   resident: { params: number; bytes: number };
-  tied: boolean;
-}
-
-export type Role = 'dense' | 'head' | 'experts' | 'embed';
-/** How a tensor takes part in a decode step. The parts of a tied model still have to be merged, see modelShape. */
-export function roleOf(t: Tensor, moe: boolean): Role {
-  if (t.layer < 0 && /lm_head|^output\./.test(t.name)) return 'head';
-  if (t.layer < 0 && componentOf(t) === 'embedding') return 'embed';
-  return moe && /expert/.test(t.name) && !/shared/.test(t.name) ? 'experts' : 'dense';
 }
 
 /** A sentence with the reason when there can be no estimate for this model. */
 export function modelShape(m: Model): Shape | string {
-  const c = m.config?.text_config ?? m.config;
-  if (!c) return 'There is no config.json next to the weights.';
-  const layers = c.num_hidden_layers ?? c.n_layer,
-    heads = c.num_attention_heads ?? c.n_head,
-    hidden = c.hidden_size ?? c.n_embd;
-  if (!layers || !heads || !hidden) return 'config.json does not define the number of layers, attention heads and hidden size.';
-  if (/bert|vit|clip|t5|whisper/i.test(c.model_type ?? '')) return 'This is not a decoder-only language model.';
-  if (c.kv_lora_rank) return 'Multi-head latent attention (MLA) is not supported yet.';
-  if (m.issues.some(x => /^(Missing shard|Found \d+ of)/.test(x))) return 'Some shards of this model are missing, so its size is unknown.';
-  const headDim = c.head_dim ?? hidden / heads,
-    kvHeads = c.num_key_value_heads ?? heads;
-  const E = c.num_local_experts ?? c.num_experts ?? c.n_routed_experts,
-    k = c.num_experts_per_tok ?? c.experts_per_token;
-  const sum = { dense: [0, 0], head: [0, 0], experts: [0, 0], embed: [0, 0] };
+  const a = architecture(m);
+  if (typeof a === 'string') return a;
+  const sum = { dense: [0, 0], head: [0, 0], experts: [0, 0], idle: [0, 0], unused: [0, 0] };
   for (const t of m.tensors) {
-    if (t.params === null) return `The number of weights in ${t.name} is unknown, because the way they are packed is not supported.`;
-    const part = roleOf(t, !!(E && k));
-    sum[part][0] += t.params;
-    sum[part][1] += t.bytes;
-  }
-  // Tied models reuse the embedding as the output layer, so it is read on every step. A stored copy is not loaded twice.
-  const tied: boolean = c.tie_word_embeddings ?? m.config?.tie_word_embeddings ?? sum.head[0] === 0;
-  if (tied) {
-    if (!sum.head[0]) sum.head = sum.embed;
-    sum.embed = [0, 0];
+    const role = a.roles.get(t.name)!,
+      part = sum[role in sum ? (role as keyof typeof sum) : 'dense'];
+    part[0] += t.params!; // There is no architecture without it.
+    part[1] += t.bytes;
   }
   const per = ([p, b]: number[]) => (p ? b / p : 0);
-  const slide = typeof c.sliding_window === 'number' && c.use_sliding_window !== false ? (c.sliding_window as number) : Infinity;
   return {
+    ...a,
     name: m.name,
-    layers,
-    hidden,
-    heads,
-    headDim,
-    vocab: c.vocab_size ?? 32000,
-    maxContext: c.max_position_embeddings ?? null,
-    kvPerLayerToken: 2 * kvHeads * headDim * 2,
-    kvHeads,
-    tied,
-    windows: Array.from({ length: layers }, (_, i) =>
-      Array.isArray(c.layer_types) ? (/sliding/.test(c.layer_types[i]) ? slide : Infinity) : slide,
-    ),
+    kvPerLayerToken: 2 * a.kvHeads * a.headDim * 2,
     dense: sum.dense[0],
     head: sum.head[0],
     experts: sum.experts[0],
-    moe: E && k && sum.experts[0] ? { total: E, used: k } : null,
     stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) },
-    resident: { params: sum.embed[0], bytes: sum.embed[1] },
+    resident: { params: sum.idle[0], bytes: sum.idle[1] },
   };
 }
 

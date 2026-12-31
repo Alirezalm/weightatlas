@@ -56,15 +56,13 @@ export function renderRail(): void {
   const m = app.model!,
     focus = (document.activeElement as HTMLElement | null)?.dataset?.lens;
   const item = (x: Metric) => {
-    const none = x.cost
-      ? typeof app.costs === 'string'
-      : app.scanned && !x.needsDiff && !m.tensors.some(t => !Number.isNaN(app.value(t, x)));
+    const none = app.scanned && !x.needsDiff && !x.cost && !m.tensors.some(t => !Number.isNaN(app.value(t, x)));
     const b = lens(
       x.id,
       shortLabel(x),
       x.id === 'params'
         ? null
-        : x.cost && !none
+        : x.cost
           ? h('span', { class: 'none num' }, x.format(m.tensors.reduce((a, t) => a + (app.value(t, x) || 0), 0)).replace(' FLOP', ''))
           : none
             ? h('span', { class: 'none' }, 'no values')
@@ -75,7 +73,6 @@ export function renderRail(): void {
       b.title = 'Not applicable: simulated quantization needs unquantized weights.';
       if (x.id !== 'q4' && x.id !== 'q8') b.title = 'This model has no weights that can be read.';
     }
-    if (none && x.cost) b.title = `No inference cost for this model. ${app.costs}`;
     return b;
   };
   const diff = app.metrics.filter(x => x.needsDiff),
@@ -85,7 +82,9 @@ export function renderRail(): void {
     h('h3', {}, 'Weights'),
     ...own.map(item),
     h('h3', { title: 'Totals for one decode step at the workload set below the map' }, 'Per decode step'),
-    ...app.metrics.filter(x => x.cost).map(item),
+    ...(typeof app.costs === 'string'
+      ? [h('p', { class: 'muted' }, `No estimate for this model. ${app.costs}`)]
+      : app.metrics.filter(x => x.cost).map(item)),
     h('h3', {}, 'Storage'),
     item(app.metrics.find(x => x.id === 'params')!),
     lens('dtype', 'Dtype', null),

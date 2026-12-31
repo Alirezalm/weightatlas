@@ -1,8 +1,7 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
 import { bytes, count, plural } from './format.ts';
-import { sizeOf, type Model, type Tensor } from './model.ts';
-import { attendedPerStep, cacheBytes, estimate, roleOf, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
-import { componentOf } from './structure.ts';
+import type { Model } from './model.ts';
+import { attendedPerStep, cacheBytes, estimate, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
 
 export type Part = 'attention' | 'mlp' | 'experts' | 'head' | 'other';
 export const PARTS: { id: Part | 'kv'; label: string }[] = [
@@ -10,7 +9,7 @@ export const PARTS: { id: Part | 'kv'; label: string }[] = [
   { id: 'mlp', label: 'MLP' },
   { id: 'experts', label: 'MoE experts' },
   { id: 'head', label: 'lm_head' },
-  { id: 'other', label: 'norms and other' },
+  { id: 'other', label: 'norms' },
   { id: 'kv', label: 'KV cache' },
 ];
 /** Bytes and operations of one tensor in one decode step for all users. */
@@ -22,54 +21,35 @@ export interface Cost {
   cache: number;
 }
 
-/** Tensors that fill the cache of each layer: keys and values, or the one matrix that makes both. */
-function cacheOwners(m: Model): Map<number, Tensor[]> {
-  const size = new Map<string, number>(),
-    out = new Map<number, Tensor[]>();
-  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + sizeOf(t));
-  // Vision or audio towers have attention too, but keep no cache.
-  const main = [...size].sort((a, b) => b[1] - a[1])[0]?.[0],
-    all = m.tensors.filter(t => t.layer >= 0 && t.stack === main && t.rows > 1 && componentOf(t) === 'attention');
-  for (const t of all) out.set(t.layer, [...(out.get(t.layer) ?? []), t]);
-  // The first pattern that matches in a layer wins; without any, the whole attention shares the cache.
-  const KV = [/(^|[._])(k_proj|v_proj|key|value|wk|wv|to_k|to_v)\.weight$/, /(qkv|c_attn|query_key_value|qkv_proj)\.weight$/];
-  for (const [layer, list] of out) out.set(layer, KV.map(x => list.filter(t => x.test(t.role))).find(x => x.length) ?? list);
-  return out;
-}
-
 /** The sums over all tensors equal what `estimate` counts for the whole model. */
 export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
   const out = new Map<string, Cost>(),
-    owners = cacheOwners(m),
-    hasHead = m.tensors.some(t => roleOf(t, !!s.moe) === 'head');
+    // The cache of a layer belongs to its key and value matrices, or to the one matrix that makes both.
+    owners = new Map<number, number>();
+  for (const t of m.tensors) if (s.roles.get(t.name) === 'cache') owners.set(t.layer, (owners.get(t.layer) ?? 0) + 1);
   for (const t of m.tensors) {
-    let r = roleOf(t, !!s.moe);
-    // Tied models read the embedding as their output layer, or a stored copy of it.
-    if (r === 'embed') {
-      if (!s.tied || hasHead) {
-        out.set(t.name, { part: 'other', read: 0, readCache: 0, ops: 0, cache: 0 });
-        continue;
-      }
-      r = 'head';
+    const role = s.roles.get(t.name)!;
+    if (role === 'idle' || role === 'unused') {
+      out.set(t.name, { part: 'other', read: 0, readCache: 0, ops: 0, cache: 0 });
+      continue;
     }
-    const c = componentOf(t),
-      params = t.params!, // There is no shape without it.
-      share = r === 'experts' ? touched(s, l.users) : 1,
-      active = r === 'experts' ? s.moe!.used / s.moe!.total : 1;
+    const params = t.params!, // There is no shape without it.
+      share = role === 'experts' ? touched(s, l.users) : 1,
+      active = role === 'experts' ? s.moe!.used / s.moe!.total : 1;
     const cost: Cost = {
-      part: r === 'experts' ? 'experts' : r === 'head' ? 'head' : c === 'attention' ? 'attention' : c === 'mlp' ? 'mlp' : 'other',
+      part: role === 'cache' ? 'attention' : role === 'norm' ? 'other' : role,
       read: (l.precision === 'stored' ? t.bytes : (params * l.precision) / 8) * share,
       readCache: 0,
       ops: 2 * params * active * l.users,
       cache: 0,
     };
-    const own = owners.get(t.layer),
-      w = s.windows[t.layer];
-    if (own?.includes(t) && w) {
-      const attended = (l.users * attendedPerStep(w, l)) / own.length;
+    if (role === 'cache') {
+      const window = s.windows[t.layer],
+        part = l.users / owners.get(t.layer)!,
+        attended = attendedPerStep(window, l) * part;
       cost.readCache = attended * s.kvPerLayerToken;
       cost.read += cost.readCache;
-      cost.cache = (l.users * Math.min(w, l.prompt + l.output) * s.kvPerLayerToken) / own.length;
+      cost.cache = Math.min(window, l.prompt + l.output) * part * s.kvPerLayerToken;
       cost.ops += attended * 4 * s.heads * s.headDim;
     }
     out.set(t.name, cost);

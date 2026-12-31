@@ -1093,6 +1093,11 @@ figcaption b span + span {
   color: var(--ink-2);
   margin: 13px 8px 4px;
 }
+.lenses p {
+  margin: 0 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .lens {
   display: flex;
   justify-content: space-between;

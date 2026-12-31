@@ -15,25 +15,45 @@ export interface Packing {
   bits?: number;
   /** Only in MLX files: weights that share a scale. */
   group?: number;
+  /** Nobody needs this tensor to calculate with the model. */
+  unused?: boolean;
 }
 type Config = Record<string, any> | null;
 type Find = (name: string) => RawTensor | undefined;
 
 const UNKNOWN: Packing = { params: null },
-  NOT_WEIGHTS: Packing = { params: 0 };
+  NOT_WEIGHTS: Packing = { params: 0 },
+  UNUSED: Packing = { params: 0, unused: true };
 const prod = (a: number[]) => a.reduce((x, y) => x * y, 1);
 
-/** What the formats store beside a weight. Only looked for next to a weight in one of these formats. */
-const BESIDE = [
-  // GPTQ and AWQ
-  ...['scales', 'qzeros', 'g_idx'],
-  // compressed-tensors and FP8
-  ...['weight_scale', 'weight_scale_inv', 'weight_zero_point', 'weight_global_scale', 'weight_g_idx', 'weight_shape'],
-  ...['input_scale', 'input_zero_point', 'input_global_scale', 'output_scale', 'output_zero_point'],
-  // bitsandbytes
-  ...['SCB', 'weight_format', 'weight.absmax', 'weight.quant_map', 'weight.nested_absmax', 'weight.nested_quant_map'],
-  ...['weight.quant_state.bitsandbytes__nf4', 'weight.quant_state.bitsandbytes__fp4'],
-].map(x => `.${x}`);
+// What the formats store beside a weight: GPTQ and AWQ, then compressed-tensors and FP8, then bitsandbytes.
+/** Nobody can calculate with the weight without these. */
+const SCALES = [
+    ...['scales', 'weight_scale', 'weight_scale_inv', 'weight_global_scale', 'SCB'],
+    ...['weight.absmax', 'weight.quant_map', 'weight.nested_absmax', 'weight.nested_quant_map'],
+  ],
+  /** These are all the same in a symmetric format, so they are only needed in others. */
+  ZEROS = ['qzeros', 'weight_zero_point'],
+  /** An engine can work without these: shapes, an order that can be applied while loading, and scales of activations. */
+  NOTES = [
+    ...['g_idx', 'weight_g_idx', 'weight_shape', 'input_scale', 'input_zero_point', 'input_global_scale', 'output_scale'],
+    ...['output_zero_point', 'weight_format', 'weight.quant_state.bitsandbytes__nf4', 'weight.quant_state.bitsandbytes__fp4'],
+  ];
+
+const PART = new RegExp(
+  `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(blocks|scales|bias))?$`,
+);
+/** Separates the module from the part of it: "mlp.up_proj" and "weight_scale". */
+export function splitName(name: string): [module: string, part: string] {
+  const [, module, part, joined] = PART.exec(name)!;
+  return [module, part ?? joined ?? ''];
+}
+
+function symmetric(config: Config): boolean {
+  const q = config?.quantization_config,
+    groups = Object.values(q?.config_groups ?? {}) as { weights?: Record<string, any> }[];
+  return q?.sym === true || (groups.length > 0 && groups.every(g => g.weights?.symmetric !== false));
+}
 
 /** GPTQ packs along the inputs and AWQ along the outputs. Both store the weight transposed. */
 function gptqOrAwq(w: RawTensor, base: string, find: Find, config: Config): Packing {
@@ -78,16 +98,23 @@ function mlx(w: RawTensor, base: string, find: Find, config: Config): Packing {
   return { params: prod(shape), shape, bits, group };
 }
 
+const isMask = (t: RawTensor) =>
+  /(^|\.)attn\.(bias|masked_bias)$/.test(t.name) && (t.shape.length === 0 || (t.shape.length === 4 && t.shape[0] * t.shape[1] === 1));
+
 /** The packing of all tensors that do not simply store one floating-point number for each weight. */
 export function readPacking(tensors: RawTensor[], config: Config): Map<string, Packing> {
   const byName = new Map(tensors.map(t => [t.name, t])),
     find: Find = name => byName.get(name),
+    even = symmetric(config),
     out = new Map<string, Packing>();
   for (const t of tensors) {
     const [, base, kind] = /^(.*)([._](?:weight|qweight|weight_packed|blocks))$/.exec(t.name) ?? [t.name, t.name, ''];
-    const known = (p: Packing, beside = BESIDE) => {
+    const known = (p: Packing, scales = SCALES.map(x => `.${x}`)) => {
       out.set(t.name, p);
-      if (p.params !== null) for (const b of beside) if (byName.has(base + b)) out.set(base + b, NOT_WEIGHTS);
+      if (p.params === null) return;
+      for (const x of scales) if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
+      for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even ? UNUSED : NOT_WEIGHTS);
+      for (const x of NOTES) if (has(x)) out.set(`${base}.${x}`, UNUSED);
     };
     const has = (name: string) => byName.has(`${base}.${name}`);
     if (kind === '.qweight') known(gptqOrAwq(t, base, find, config));
@@ -101,6 +128,8 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     else if (kind === '.weight' && t.dtype === 'U32' && has('scales')) known(mlx(t, base, find, config), ['.scales', '.biases']);
     else if (kind === '.weight' && (has('weight_scale') || has('weight_scale_inv') || has('SCB')))
       known(dtypeKind(t.dtype) === 'float' || t.dtype === 'I8' ? { params: prod(t.shape) } : UNKNOWN);
+    // Old files contain what the model calculates itself: rotary frequencies, and the causal masks of GPT-2.
+    else if (/(^|\.)rotary_emb\.inv_freq$/.test(t.name) || isMask(t)) out.set(t.name, UNUSED);
     // PyTorch trains only floating-point numbers. Other integers are packed weights, or indices and masks.
     else if (dtypeKind(t.dtype) === 'int' && !out.has(t.name))
       out.set(t.name, /weight/.test(t.name.split('.').at(-1)!) ? UNKNOWN : NOT_WEIGHTS);

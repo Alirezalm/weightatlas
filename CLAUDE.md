@@ -53,7 +53,13 @@ npm run dev                        # live reload, but without the local server
 
 How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
 
-How an estimate flows: `perf.ts` turns the config and tensors into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it.
+How an estimate flows: `arch.ts` has an adapter for each supported `model_type`. It gives every tensor a role and every layer an attention window, and checks the sizes in the config against the tensors. If something does not fit, it returns the reason as a sentence, and the app shows it instead of an estimate. `perf.ts` turns the result into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it.
+
+To support another architecture:
+
+1. Store the config and tensor names of a published model with `test/models/fetch.ts`. The tests of all supported models then include it.
+2. Add the adapter. Take the default values and the rules for the layers from the source code of Hugging Face Transformers, not from memory.
+3. Add the numbers that the authors state to `test/arch.test.ts`, and the name to the limitations in `README.md`.
 
 ## Workflow
 

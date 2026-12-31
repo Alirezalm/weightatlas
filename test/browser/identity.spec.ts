@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { summarise } from '../../src/core/serving.ts';
 import { back, BENCH, cell, expect, GPU, model, openApp, openDemo, pretendGpu, Q8, rms, section, tab, test } from './app.ts';
-import { writeModel } from './serve.ts';
+import { writeLlama, writeModel } from './serve.ts';
 
 test('the second demo model shows its own numbers', async ({ page }) => {
   await openDemo(page);
@@ -117,7 +117,7 @@ test('a load test belongs to the files it ran with, not to their name', async ({
   // The tool is started twice, each time with one folder called "ckpt".
   const start = () =>
     serve(async folder => {
-      await writeModel(join(folder, 'ckpt'), 1, 1e9, { num_hidden_layers: 1, num_attention_heads: 2, hidden_size: 32 });
+      await writeLlama(join(folder, 'ckpt'));
       return [join(folder, 'ckpt')];
     });
   const first = await start(),

@@ -15,7 +15,7 @@ import {
   parseVmStat,
   type Machine,
 } from '../src/core/hardware.ts';
-import { attainable, cacheBytes, estimate, loadedParams, modelShape, weightBytes, type Precision, type Shape } from '../src/core/perf.ts';
+import { attainable, cacheBytes, estimate, weightBytes, type Precision, type Shape } from '../src/core/perf.ts';
 import {
   bestWithin,
   diagnose,
@@ -114,7 +114,7 @@ const shape: Shape = {
   heads: 2,
   headDim: 4,
   vocab: 100,
-  maxContext: null,
+  maxContext: 4096,
   kvPerLayerToken: 10,
   kvHeads: 2,
   tied: false,
@@ -125,6 +125,7 @@ const shape: Shape = {
   moe: null,
   stored: { dense: 2, head: 2, experts: 0 },
   resident: { params: 50, bytes: 100 },
+  roles: new Map(),
 };
 test('speed limits follow from bytes and operations', () => {
   assert.equal(weightBytes(shape, 'stored'), 2300);
@@ -231,25 +232,6 @@ test('roofline: ceilings, workload intensity and benchmark output agree', () => 
     ],
   });
   assert.equal(parseBench('bandwidth 1').sweep, undefined);
-});
-
-test('model shape: tied copies are counted once, unsuitable models say why', () => {
-  const t = (name: string, params: number, layer = -1) => ({ name, params, bytes: params * 2, layer, role: name });
-  const m = (config: any, issues: string[] = []) =>
-    ({
-      name: 'm',
-      issues,
-      config,
-      tensors: [t('model.embed_tokens.weight', 100), t('lm_head.weight', 100), t('mlp.up_proj.weight', 1000, 0)],
-    }) as any;
-  const c = { num_hidden_layers: 1, num_attention_heads: 2, hidden_size: 8 };
-  assert.equal(weightBytes(modelShape(m({ ...c, tie_word_embeddings: true })) as Shape, 'stored'), 2200);
-  assert.equal(weightBytes(modelShape(m({ ...c, tie_word_embeddings: false })) as Shape, 'stored'), 2400);
-  assert.equal(loadedParams(m({ ...c, tie_word_embeddings: true })), 1100);
-  assert.equal(loadedParams(m({ ...c, tie_word_embeddings: false })), 1200);
-  assert.equal(loadedParams({ ...m(null), params: 1200 }), 1200);
-  for (const bad of [m(null), m({ ...c, model_type: 'bert' }), m({ ...c, kv_lora_rank: 1 }), m(c, ['Missing shard: a'])])
-    assert.equal(typeof modelShape(bad), 'string');
 });
 
 const METRICS = `# HELP x
