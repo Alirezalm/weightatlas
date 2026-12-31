@@ -1,6 +1,7 @@
 /** Short benchmarks of the numbers that bound inference speed. Each takes a few seconds. */
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { cpus, homedir, hostname, platform, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -10,7 +11,6 @@ import {
   DISK_MIN,
   gpuSoftware,
   parseBench,
-  parseDd,
   type Bench,
   type Gpu,
   type GpuBench,
@@ -162,9 +162,36 @@ async function cpuBandwidth(threads: number): Promise<number> {
   }
 }
 
-/** Direct reads skip the file cache. `dd` writes its result to the standard error, which `run` does not return. */
-export const linuxDisk = async (file: string): Promise<number | undefined> =>
-  parseDd(await run('sh', ['-c', 'exec dd if="$1" of=/dev/null bs=16M count=64 iflag=direct 2>&1', 'sh', file], 30000));
+/**
+ * Bytes per second when a file is read around the file cache, or nothing if the file is too small to tell. Not done with `dd`,
+ * because the one of Ubuntu 26.04 cannot read directly from some kinds of disks.
+ */
+export async function linuxDisk(file: string, flags = constants.O_DIRECT): Promise<number | undefined> {
+  // Many disks need memory that starts at a multiple of 512 or 4096 bytes. Buffers of Node.js may not, but WebAssembly memory always
+  // does. It is filled once, because the first use of new memory takes time.
+  const block = new Uint8Array(new WebAssembly.Memory({ initial: 256 }).buffer).fill(1);
+  try {
+    const f = await open(file, constants.O_RDONLY | flags);
+    try {
+      const t0 = performance.now();
+      let got = 0,
+        seconds = 0;
+      while (got < 64 * block.length && seconds < 30) {
+        const { bytesRead } = await f.read(block, 0, block.length, got);
+        got += bytesRead;
+        seconds = (performance.now() - t0) / 1000;
+        // The file ends here. Another read would not start at a full block, which direct reads do not allow.
+        if (bytesRead < block.length) break;
+      }
+      return got >= DISK_MIN ? got / seconds : undefined;
+    } finally {
+      await f.close();
+    }
+  } catch (e) {
+    // The message of Node.js contains the path, which must not reach the browser.
+    throw new Error(`The file cannot be read around the file cache (${(e as NodeJS.ErrnoException).code}).`);
+  }
+}
 const NO_DISK = `The storage was not measured. It needs a model file of at least ${bytes(DISK_MIN)} that is not in use.`;
 
 /** The GPUs that the user allows. On shared servers people hide the GPUs of others, and the benchmark must not touch those. */

@@ -6,16 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import {
-  machineAdvice,
-  measuredSetup,
-  parseBench,
-  parseDd,
-  type Bench,
-  type Gpu,
-  type Machine,
-  type Measured,
-} from '../src/core/hardware.ts';
+import { machineAdvice, measuredSetup, parseBench, type Bench, type Gpu, type Machine, type Measured } from '../src/core/hardware.ts';
 import { allowedGpus, linuxDisk, loadBench, renewBench, runBench, saveBench, torchBench } from '../src/node/bench.ts';
 import { readMachine } from '../src/node/machine.ts';
 import { makeServer } from '../src/node/server.ts';
@@ -83,20 +74,27 @@ skip CUDA out of memory
   ]);
 });
 
-test('the speed of the storage counts what was read, not what was asked for', () => {
-  const dd = (records: string, line: string) => `${records} records in\n${records} records out\n${line}\n`;
-  assert.equal(parseDd(dd('64+0', '1073741824 bytes (1.1 GB, 1.0 GiB) copied, 0.5 s, 2.1 GB/s')), 1073741824 / 0.5);
-  // A file of 300 MB ends before the 64 blocks that were asked for. BusyBox writes the line in its own way.
-  assert.equal(parseDd(dd('17+1', '300000000 bytes (286.1MB) copied, 0.15 seconds, 1.9GB/s')), 2e9);
-  // Too little to measure, and an error.
-  assert.equal(parseDd(dd('0+1', '4096 bytes (4.1 kB, 4.0 KiB) copied, 2.1e-05 s, 195 MB/s')), undefined);
-  assert.equal(parseDd("dd: failed to open 'x': Invalid argument"), undefined);
+// Only Linux has direct reads. Elsewhere this tests everything but the flag.
+const direct = platform() === 'linux' ? [] : [0];
+
+test('the speed of the storage counts what was read, not what was asked for', async () => {
+  // The end of this file fills neither a block of the benchmark nor one of the disk.
+  const file = join(state, 'a name with spaces $HOME.bin'),
+    size = 150e6 + 1;
+  await writeFile(file, new Uint8Array(size));
+  const t0 = performance.now(),
+    speed = (await linuxDisk(file, ...direct))!,
+    seconds = (performance.now() - t0) / 1000;
+  // The whole call takes longer than the reads in it.
+  assert.ok(speed >= size / seconds && speed < 1e12, `${speed} bytes per second, ${seconds} s in total`);
+  await writeFile(file, new Uint8Array(50e6));
+  assert.equal(await linuxDisk(file, ...direct), undefined, 'too little to measure');
 });
 
-test('reads a file of this machine around the file cache', { skip: platform() !== 'linux' && 'only Linux has direct reads' }, async () => {
-  const file = join(state, 'a name with spaces $HOME.bin');
-  await writeFile(file, new Uint8Array(150e6));
-  assert.ok((await linuxDisk(file))! > 1e6);
+test('an error of the storage benchmark does not show the path', async () => {
+  await assert.rejects(linuxDisk(join(state, 'missing.bin'), ...direct), {
+    message: 'The file cannot be read around the file cache (ENOENT).',
+  });
 });
 
 test('several GPUs add up what each of them reached', () => {
