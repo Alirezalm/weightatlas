@@ -314,7 +314,7 @@ test('compute measured with 16 bits is no limit for checkpoints that are compute
       return e.stepCompute !== null;
     };
   // These quantize the activations too, as their config says. Some authors publish their models only in FP8.
-  const fewer = /fp8|w8a8|nvfp4|bnb-8bit|^(minimax-m2|deepseek-v3(\.2)?|glm-5\.3)$/;
+  const fewer = /fp8|w8a8|nvfp4|bnb-8bit|^(minimax-m2|deepseek-v3(\.2)?|deepseek-v4(\.1)?-flash|glm-5\.3)$/;
   for (const name of SUPPORTED.filter(x => fewer.test(x))) assert.equal(await limited(name), false, name);
   // In all other formats only the weights are packed, and engines unpack them to 16 bits.
   const others = SUPPORTED.filter(x => !fewer.test(x));

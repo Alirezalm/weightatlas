@@ -27,11 +27,13 @@ export function expand(name: string): string[] {
  * For these there is no estimate: an unknown packing, architectures without an adapter, a model that reads in both directions,
  * and one with scales for a KV cache whose type is not in config.json.
  */
-const UNSUPPORTED = ['bitnet-2b', 'deepseek-v4-flash', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
+const UNSUPPORTED = ['bitnet-2b', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
+/** Built like the smaller DeepSeek V4, but with 150,000 tensors. Only the test for the numbers that its authors state loads it. */
+const LARGE = ['deepseek-v4-pro'];
 export const SUPPORTED: string[] = readdirSync(new URL('.', import.meta.url))
   .filter(f => f.endsWith('.json'))
   .map(f => f.slice(0, -'.json'.length))
-  .filter(x => !UNSUPPORTED.includes(x));
+  .filter(x => ![...UNSUPPORTED, ...LARGE].includes(x));
 
 const headers = new Map<string, Uint8Array>();
 registerReader('fs', async (d, start, end) => {

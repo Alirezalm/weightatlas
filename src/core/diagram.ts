@@ -3,7 +3,7 @@
  * Face Transformers 5.27.1, and for DeepSeek V4 and V4.1 the code of the authors. If a layer has any other parts, there is no
  * diagram.
  */
-import { architecture, type Architecture } from './arch.ts';
+import { architecture, type Architecture, type Role } from './arch.ts';
 import type { Model, Tensor } from './model.ts';
 import { splitName } from './packed.ts';
 
@@ -34,6 +34,8 @@ export interface LayerDiagram {
   layers: number;
   /** All layers with the same steps, sizes and caches. */
   same: number[];
+  /** What the steps do not show. */
+  note: string | null;
   /** The attention and the feed-forward part. Something else can come before them. */
   branches: Branch[];
   /** What comes before the first layer and after the last one. */
@@ -188,6 +190,126 @@ function latentAttention({ a, layer, normName, left, has, use }: Kit): Rows | nu
   };
 }
 
+/** DeepSeek V4 and V4.1: the last tokens one by one, and all earlier ones in groups. An index can select some of the groups. */
+function compressedAttention({ a, config, layer, normName, left, has, use }: Kit): Rows | null {
+  const p = 'attn.',
+    ratio: number = config.compress_ratios[layer],
+    own = has(`${p}compressor.wkv`, `${p}compressor.norm`),
+    pooled = has(`${p}compressor.wgate`),
+    index = has(`${p}indexer.wq_b`, `${p}indexer.weights_proj`),
+    // In V4, the index has a compressor of its own. In V4.1, its keys are made from the compressed keys and values.
+    separate = has(...['wkv', 'wgate', 'norm'].map(x => `${p}indexer.compressor.${x}`)),
+    derived = has(`${p}indexer.wk`, `${p}indexer.k_norm`),
+    [recent, older] = a.caches[layer],
+    source = (kind: 'numbers' | 'index') =>
+      a.caches.findLastIndex((x, i) => i <= layer && x.some((c, k) => (kind === 'index' ? c.kind === kind : k === 1 && c.numbers > 0)));
+  if (!has(...['wkv', 'kv_norm', 'wq_a', 'q_norm', 'wq_b', 'wo_a', 'wo_b'].map(x => p + x))) return null;
+  let lanes = 0;
+  const take = (count: number): Lanes => [lanes, (lanes += count)],
+    half = ([first, end]: Lanes, second: boolean): Lanes => (second ? [first + 1, end] : [first, first + 1]),
+    window = take(1),
+    groups = own ? take(pooled || derived ? 2 : 1) : null,
+    keys = separate ? take(2) : derived ? half(groups!, true) : null,
+    weights = index ? take(1) : null,
+    indexQuery = index ? take(1) : null,
+    query = take(1),
+    queries: Lanes = [indexQuery?.[0] ?? query[0], query[1]],
+    all: Lanes = [0, lanes],
+    rank = left.get(`${p}q_norm`)!.t.params!,
+    // The groups of 4 overlap in V4, so an entry has twice the size before its tokens are added up.
+    tokens = own ? (ratio * left.get(`${p}compressor.wkv`)!.t.params!) / a.hidden / a.headDim : 0,
+    entries = `${ratio > 1 ? `groups of ${n(ratio)} tokens` : 'earlier tokens'}`,
+    rows: Step[][] = [
+      [
+        use(`${p}wkv`, 'Keys and values', 'out', window),
+        ...(own
+          ? [
+              use(
+                `${p}compressor.wkv`,
+                `Keys and values ${pooled ? 'to group' : 'of earlier tokens'}`,
+                'out',
+                pooled ? half(groups!, false) : groups!,
+              ),
+            ]
+          : []),
+        ...(pooled ? [use(`${p}compressor.wgate`, 'Weights of the tokens', 'out', half(groups!, true))] : []),
+        ...(separate
+          ? [
+              use(`${p}indexer.compressor.wkv`, 'Keys of the index', 'out', half(keys!, false)),
+              use(`${p}indexer.compressor.wgate`, 'Weights of the tokens', 'out', half(keys!, true)),
+            ]
+          : []),
+        ...(index ? [use(`${p}indexer.weights_proj`, 'Weights of its heads', 'out', weights!)] : []),
+        use(`${p}wq_a`, 'Compressed queries', 'out', queries),
+      ],
+      [
+        use(`${p}kv_norm`, normName, 'norm', window),
+        ...(pooled ? [plain(`Weighted sum of ${n(tokens)} tokens`, groups!)] : []),
+        ...(separate ? [plain(`Weighted sum of ${n(tokens)} tokens`, keys!)] : []),
+        use(`${p}q_norm`, normName, 'norm', queries),
+      ],
+      [
+        ...(own ? [use(`${p}compressor.norm`, normName, 'norm', groups!)] : []),
+        ...(separate ? [use(`${p}indexer.compressor.norm`, normName, 'norm', keys!)] : []),
+        ...(index ? [use(`${p}indexer.wq_b`, 'Queries of the index', 'out', indexQuery!, rank)] : []),
+        use(`${p}wq_b`, 'Queries', 'out', query, rank),
+      ],
+    ];
+  if (derived)
+    rows.push([use(`${p}indexer.wk`, 'Keys of the index', 'out', keys!, a.headDim)], [use(`${p}indexer.k_norm`, normName, 'norm', keys!)]);
+  // Only V4 has this norm. It has no weights.
+  if (config.model_type === 'deepseek_v4') rows.push([plain(normName, query)]);
+  rows.push([plain(ROTARY, [0, (keys ?? groups ?? window)[1]]), plain(ROTARY, queries)]);
+  if (index) {
+    const from = own ? '' : ` of layer ${source('numbers')}`;
+    rows.push([plain(`Select ${n(older.reads)} ${entries}${from}`, [keys?.[0] ?? weights![0], indexQuery![1]])]);
+  } else if (older && !own) rows.push([plain(`Use the ${n(older.reads)} ${entries} that layer ${source('index')} has selected`, [0, 2])]);
+  rows.push(
+    [plain(ATTENTION, all)],
+    [plain(`${ROTARY}, reversed`, all)],
+    [
+      use(
+        `${p}wo_a`,
+        `Compressed output in ${n(config.o_groups)} parts`,
+        'out',
+        all,
+        (a.heads * a.headDim) / config.o_groups,
+        config.o_groups,
+      ),
+    ],
+    [use(`${p}wo_b`, 'Output', 'in', all)],
+  );
+  const read = older && Number.isFinite(older.reads) ? `up to ${n(older.reads)} ` : 'all ';
+  return {
+    ...{ lanes, rows, after: [] },
+    facts: [
+      headsOf(a),
+      'one vector is the key and the value for all heads',
+      `sees the last ${n(recent.window)} tokens${older ? ` and ${read}${read === 'all ' || ratio > 1 ? entries : `of the ${entries}`}` : ''}`,
+    ],
+  };
+}
+
+/** A table in DeepSeek V4.1 with vectors for short sequences of tokens. */
+function engram({ config, left, use }: Kit): Branch {
+  const size = left.get('engram.embed')!.t.shape[1],
+    input = left.get('engram.wkv')!.t.shape[1],
+    table = use('engram.embed', 'Table', 'in', [0, 2], size),
+    rows = n(input / size);
+  return {
+    title: 'Engram',
+    facts: [`${rows} rows of a table for the last ${n(config.engram_max_ngram_size)} tokens, chosen by their hash`],
+    ...{ before: [], after: [], lanes: 2 },
+    rows: [
+      [table],
+      [use('engram.wkv', 'Keys and value', 'out', [0, 2], input)],
+      [use('engram.k_weight', 'Factors for the keys', 'norm', [0, 1]), use('engram.q_weight', 'Factors for the input', 'norm', [1, 2])],
+      [plain(`Sigmoid of the similarity, for each of the ${n(config.hc_mult)} copies`, [0, 2])],
+      [plain('Multiply the value', [0, 2])],
+    ],
+  };
+}
+
 /** The feed-forward part, dense or with experts. */
 function feedForward({ a, config, normName, left, has, use }: Kit, fixedExperts: boolean): Rows & { title: string } {
   const stated: string | undefined = config.hidden_activation ?? config.hidden_act ?? config.activation_function,
@@ -287,10 +409,16 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
       // Here, the norm after the attention has no weights.
       ['input_layernorm', null, 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
       ['input_layernorm', null, 'post_attention_layernorm', null],
+      ['attn_norm', null, 'ffn_norm', null],
     ].find(p => p.every(x => x === null || has(x))),
     order = `The order of the steps in ${m.config!.model_type} is not known.`;
   if (!places) return order;
   for (const x of BESIDE) left.delete(x);
+  // DeepSeek V4 passes on several copies of the vector. Small matrices decide how much each one counts.
+  const v41 = m.config!.model_type === 'deepseek_v41',
+    copies: number = has('hc_attn_fn', 'hc_ffn_fn') ? config.hc_mult : 1,
+    sum = plain(`Weighted sum of the ${n(copies)} copies`, [0, 1]),
+    mix = (module: string): Step[] => (copies > 1 ? [use(module, 'Weights of the copies', 'out', [0, 1], copies * a.hidden), sum] : []);
 
   // Muse Spark weights the input and the result before it adds them.
   const factors = (part: string, short: string): Step[] =>
@@ -300,45 +428,53 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
         [`add_${short}_beta`, 'Factor for the result'],
       ].flatMap(([name, label]) => (has(name) ? [use(name, label, 'norm', [0, 1])] : [])),
     weightless = !places[1] && (has('self_attn.qkvg_proj') || has('self_attn.gate_proj')),
-    attention = (has('self_attn.kv_a_proj_with_mqa') ? latentAttention : headAttention)(kit);
+    attention = (has('attn.wq_a') ? compressedAttention : has('self_attn.kv_a_proj_with_mqa') ? latentAttention : headAttention)(kit);
   if (!attention) return order;
-  const forward = feedForward(kit, false),
+  const forward = feedForward(
+      kit,
+      m.tensors.some(t => t.layer === layer && a.roles.get(t.name) === 'idle' && t.role === 'ffn.gate.tid2eid'),
+    ),
     branches: Branch[] = [
+      ...(has('engram.embed', 'engram.wkv', 'engram.k_weight', 'engram.q_weight') ? [engram(kit)] : []),
       {
         title: 'Self-attention',
         ...attention,
-        before: norm(places[0]),
+        before: [...mix('hc_attn_fn'), ...norm(places[0])],
         after: [...(weightless ? [plain(normName, [0, 1])] : norm(places[1])), ...factors('attention', 'attn')],
       },
-      { ...forward, before: norm(places[2]), after: [...norm(places[3]), ...factors('feedforward', 'ffn')] },
+      { ...forward, before: [...mix('hc_ffn_fn'), ...norm(places[2])], after: [...norm(places[3]), ...factors('feedforward', 'ffn')] },
     ];
   if (left.size) return order;
 
   const design = (i: number) =>
       JSON.stringify([a.caches[i].map(c => Object.values(c).map(String)), [...all[i]].map(([k, { t }]) => [k, t.params]).sort()]),
     mine = design(layer),
-    find = (names: string[]) =>
-      m.tensors.find(
-        t => t.layer < 0 && a.roles.get(t.name) !== 'unused' && names.some(x => new RegExp(`(^|\\.)${x}\\.weight$`).test(t.name)),
-      ),
-    outside = (names: string[], label: string, size: [number, number]): Step[] => {
-      const tensor = find(names);
+    /** The first one with this name and purpose, because other parts of a file can use the same names. */
+    outside = (names: string[], label: string, size: [number, number], roles: Role[] = ['idle', 'head']): Step[] => {
+      const named = new RegExp(`(^|\\.)(${names.join('|')})(\\.weight)?$`),
+        tensor = m.tensors.find(t => t.layer < 0 && roles.includes(a.roles.get(t.name)!) && named.test(t.name));
       return tensor ? [{ label, module: splitName(tensor.name)[0].split('.').at(-1)!, tensor, size, lanes: [0, 1] }] : [];
     };
   return {
     layer,
     layers: a.layers,
     same: a.caches.flatMap((_, i) => (design(i) === mine ? [i] : [])),
+    note:
+      copies > 1
+        ? `The layers pass on ${n(copies)} copies of the vector. Each part works on a weighted sum of them, and its result is added to a mix of all copies.${v41 ? ' The weights of this sum come from the part before it.' : ''}`
+        : null,
     branches,
     input: [
-      ...outside(['embed_tokens', 'wte'], 'Token embedding', [a.vocab, a.hidden]),
+      ...outside(['embed_tokens', 'wte', 'embed'], 'Token embedding', [a.vocab, a.hidden]),
       ...outside(['wpe'], 'Position embedding, added', [a.maxContext, a.hidden]),
     ],
     output: [
-      ...outside(['norm', 'ln_f'], normName, [a.hidden, a.hidden]),
+      ...outside(['hc_head_fn'], 'Weights of the copies', [copies * a.hidden, copies], ['head']),
+      ...(copies > 1 ? [sum] : []),
+      ...outside(['norm', 'ln_f'], normName, [a.hidden, a.hidden], ['norm']),
       ...(a.tied
         ? outside(['embed_tokens', 'wte'], 'Output, with the weights of the embedding', [a.hidden, a.vocab])
-        : outside(['lm_head'], 'Output', [a.hidden, a.vocab])),
+        : outside(['lm_head', 'head'], 'Output', [a.hidden, a.vocab], ['head'])),
     ],
   };
 }

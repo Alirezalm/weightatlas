@@ -188,7 +188,7 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 - Qwen2, Qwen2.5-VL (text only), Qwen3 and Qwen3-MoE
 - Gemma 2 and Gemma 3
 - gpt-oss
-- DeepSeek V3, V3.1, V3.2 and R1
+- DeepSeek V3, V3.1, V3.2, V4, V4.1 (text only) and R1
 - Kimi K2 and Kimi K2.5 (text only)
 - Muse Spark Open (text only)
 - GLM-4.5, GLM-4.6, GLM-4.7, GLM-4.7-Flash and GLM-5
@@ -203,7 +203,7 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 | MLX quantization | yes | yes |
 | FP8 and int8 | yes | from memory bandwidth only, without TTFT |
 | GPTQ, AWQ, MXFP4, and 4-bit weights of bitsandbytes and compressed-tensors | no, only their number and size | yes |
-| NVFP4 | no, only their number and size | from memory bandwidth only, without TTFT |
+| NVFP4, and the FP4 experts of DeepSeek V4 | no, only their number and size | from memory bandwidth only, without TTFT |
 | Others, such as BitNet | no | no |
 
 ### Hardware
@@ -219,10 +219,12 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 
 - GGUF files and PyTorch `.bin` files are not supported.
 - Models such as Qwen3-Next have no speed estimate and no diagram yet, because they use other types of attention.
-- For FP8, int8 and NVFP4 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 or 4 bits.
+- For FP8, int8, FP4 and NVFP4 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 or 4 bits.
 - For checkpoints with 32-bit weights, such as GPT-2, select a weight precision of 16 bits on the Roofline page. Engines such as vLLM load them with 16 bits, so they can be faster than the limits for the stored precision.
 - For models that also read images or sound, the estimate covers only the text part.
 - Some checkpoints contain extra layers for speculative decoding. The app names them, but the estimates leave them out.
+- DeepSeek V4.1 has lookup tables with 197 billion parameters. The estimates do not count them as GPU memory, because an engine can keep them in main memory.
+- DeepSeek V4 and V4.1 are supported with the original names of the tensors. MLX versions use others, so they have no estimate yet.
 - For several GPUs, the time for sending data between them is not counted. The limits are still valid, but real systems can be further away from them.
 - GPUs that are split into instances (MIG) cannot be measured.
 - AMD and Intel GPUs are not supported, and Windows has not been tested.

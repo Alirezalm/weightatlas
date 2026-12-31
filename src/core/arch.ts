@@ -4,7 +4,8 @@
  * architecture exactly, there is no estimate, and the reason is shown instead.
  *
  * Configs leave out fields that have their default value, so the defaults belong to the format. These are the ones of
- * Hugging Face Transformers 5.27.1, and the rules for the layers follow its models.
+ * Hugging Face Transformers 5.27.1, and the rules for the layers follow its models. DeepSeek V4 and V4.1 follow the code that
+ * the authors publish with the weights.
  */
 import type { Model, Tensor } from './model.ts';
 import { splitName } from './packed.ts';
@@ -229,6 +230,87 @@ const selects = (layer: number, c: Config): boolean =>
       ? c.index_topk_pattern[layer] === 'F'
       : Math.max(layer - c.index_skip_topk_offset + 1, 0) % Math.max(c.index_topk_freq, 1) === 0;
 
+/**
+ * DeepSeek V4 keeps the last tokens one by one, and all earlier ones in groups that have one entry together. For all heads, one
+ * vector is the key and the value. Four copies of the vector of a token pass each layer, and small matrices decide how to mix them.
+ */
+const V4_LAYER: Modules = {
+    ...all('', ['attn_norm', 'ffn_norm', 'hc_attn_base', 'hc_attn_scale', 'hc_ffn_base', 'hc_ffn_scale'], 'norm'),
+    ...all('attn.', ['q_norm', 'kv_norm'], 'norm'),
+    ...all('attn.', ['attn_sink', 'wq_a', 'wq_b', 'wo_a', 'wo_b'], 'attention'),
+    ...{ hc_attn_fn: 'attention', hc_ffn_fn: 'mlp', 'attn.wkv': 'cache', 'ffn.gate': 'mlp' },
+    ...all('ffn.shared_experts.', ['w1', 'w2', 'w3'], 'mlp'),
+    ...all('ffn.experts.*.', ['w1', 'w2', 'w3'], 'experts'),
+  },
+  V4_INDEX = all('attn.indexer.', ['wq_b', 'weights_proj'], 'attention');
+/** Makes one entry from the tokens of a group. */
+const compressor = (prefix: string): Modules => ({ [`${prefix}wkv`]: 'cache', [`${prefix}wgate`]: 'attention', [`${prefix}norm`]: 'norm' });
+/** The last tokens, one by one. The caches with groups differ from it. */
+const v4Window = (c: Config, bits: number): Cache => ({
+  ...{ kind: 'kv', from: ['attn.wkv'], numbers: c.head_dim, bits, tokens: 1, window: c.sliding_window, reads: Infinity },
+  ops: 4 * c.num_attention_heads * c.head_dim,
+});
+/** Keys of an index with 4 bits, and one scale of 8 bits for 32 of them. */
+const v4Index = (c: Config): Cache => ({
+  ...{ kind: 'index', from: [], numbers: c.index_head_dim, bits: 4 * c.index_head_dim + 8 * Math.ceil(c.index_head_dim / 32) },
+  ...{ tokens: 1, window: Infinity, reads: Infinity, selects: c.index_topk, ops: 2 * c.index_n_heads * c.index_head_dim },
+});
+const v4Sizes = (layer: number, c: Config): Record<string, number> => {
+  const { hidden_size: hidden, head_dim: head, index_head_dim: key } = c,
+    // Groups of 4 overlap in V4, so each token has a part in two of them.
+    groups = c.compress_ratios[layer] === 4 ? 2 : 1;
+  return {
+    'attn.wq_a': c.q_lora_rank * hidden,
+    'attn.wq_b': c.num_attention_heads * head * c.q_lora_rank,
+    'attn.wkv': head * hidden,
+    'attn.wo_a': c.o_lora_rank * c.num_attention_heads * head,
+    'attn.wo_b': hidden * c.o_groups * c.o_lora_rank,
+    'attn.compressor.wkv': groups * head * hidden,
+    'attn.indexer.compressor.wkv': groups * key * hidden,
+    'attn.indexer.wk': key * head,
+    'attn.indexer.wq_b': c.index_n_heads * key * c.q_lora_rank,
+  };
+};
+/** V4 was trained with 8-bit keys and values, except for the numbers with the position, and one scale of 8 bits for 64 of them. */
+function v4Caches(layer: number, c: Config): Cache[] {
+  const ratio: number = c.compress_ratios[layer],
+    plain = c.head_dim - c.qk_rope_head_dim,
+    recent = v4Window(c, 8 * plain + 8 * Math.ceil(plain / 64) + 16 * c.qk_rope_head_dim),
+    groups: Cache = { ...recent, from: ['attn.compressor.wkv'], tokens: ratio, window: Infinity };
+  if (!ratio) return [recent];
+  if (ratio !== 4) return [recent, groups];
+  return [recent, { ...groups, reads: c.index_topk }, { ...v4Index(c), from: ['attn.indexer.compressor.wkv'], tokens: ratio }];
+}
+/**
+ * In V4.1, only a few layers compress older tokens, and the layers after them use the same entries. Some layers select from them
+ * with an index, and the ones after them use the selection. What a step has read already does not count again. It was trained
+ * with one scale of 8 bits for 32 numbers of 8 bits, or for 16 numbers of 4 bits in the compressed entries.
+ */
+function v41Caches(layer: number, c: Config): Cache[] {
+  const ratio: number = c.compress_ratios[layer],
+    own = c.kv_source_layer_ids.includes(layer),
+    recent = v4Window(c, 8 * c.head_dim + 8 * Math.ceil(c.head_dim / 32)),
+    older = { tokens: ratio, ...(own ? {} : { from: ['attn.wkv'], numbers: 0, bits: 0 }) },
+    // From one layer on, the index compares only with the best blocks of that layer.
+    blocks = c.candidate_source_layer_id >= 0 && layer > c.candidate_source_layer_id,
+    out = [recent];
+  if (!ratio) return out;
+  out.push({
+    ...{ ...recent, from: ['attn.compressor.wkv'], bits: 4 * c.head_dim + 8 * Math.ceil(c.head_dim / 16), window: Infinity },
+    ...{ reads: c.index_topk, ...older },
+  });
+  if (c.index_source_layer_ids.includes(layer))
+    out.push({
+      ...{ ...v4Index(c), from: ['attn.indexer.wk'], reads: blocks ? c.candidate_topk_blocks * c.candidate_block_size : Infinity },
+      ...older,
+    });
+  return out;
+}
+const V4: Pick<Adapter, 'attention' | 'sizes' | 'experts' | 'stack' | 'embedding' | 'output' | 'draft'> = {
+  ...{ attention: 'Compressed, sparse', sizes: v4Sizes, experts: c => c.n_routed_experts },
+  ...{ stack: 'layers', embedding: 'embed', output: 'head', draft: /^mtp\./ },
+};
+
 const GEMMA3: Adapter = {
     ...LIKE_LLAMA,
     defaults: defaults(2304, 26, 8, 4, 256, 131_072, { sliding_window: 4096, sliding_window_pattern: 6, tie_word_embeddings: true }),
@@ -422,6 +504,65 @@ const ADAPTERS: Record<string, Adapter> = {
     }),
     caches: (layer, c) => [latentCache(c, c.index_topk), ...(selects(layer, c) ? [indexCache(c)] : [])],
     layer: (layer, c) => latent(c, selects(layer, c)).flatMap(x => deepseekLayer(x, isDense(layer, c))),
+  },
+  deepseek_v4: {
+    ...V4,
+    defaults: defaults(4096, 43, 64, 1, 512, 1_048_576, {
+      ...{ q_lora_rank: 1024, o_lora_rank: 1024, o_groups: 8, qk_rope_head_dim: 64, sliding_window: 128 },
+      ...{ n_routed_experts: 256, num_experts_per_tok: 6, num_hash_layers: 3 },
+      ...{ index_n_heads: 64, index_head_dim: 128, index_topk: 512 },
+    }),
+    needs: ['compress_ratios'],
+    caches: v4Caches,
+    layer: (layer, c) => {
+      const ratio = c.compress_ratios[layer],
+        [older, keys] = ['attn.compressor.', 'attn.indexer.compressor.'];
+      return [
+        {
+          ...V4_LAYER,
+          ...(ratio ? { ...compressor(older), [`${older}ape`]: 'norm' } : {}),
+          ...(ratio === 4 ? { ...compressor(keys), [`${keys}ape`]: 'norm', ...V4_INDEX } : {}),
+          // In the first layers, a table states the experts for each token.
+          ...(layer < c.num_hash_layers ? { 'ffn.gate.tid2eid': 'idle' } : {}),
+        },
+      ];
+    },
+    outside: { norm: 'norm', hc_head_fn: 'head', hc_head_base: 'norm', hc_head_scale: 'norm' },
+  },
+  deepseek_v41: {
+    ...V4,
+    // Transformers does not have this model, so nobody states default values.
+    defaults: { tie_word_embeddings: false },
+    needs: [
+      ...['hidden_size', 'num_hidden_layers', 'num_attention_heads', 'head_dim', 'max_position_embeddings', 'sliding_window'],
+      ...['q_lora_rank', 'o_lora_rank', 'o_groups', 'n_routed_experts', 'num_experts_per_tok', 'compress_ratios'],
+      ...['kv_source_layer_ids', 'index_source_layer_ids', 'index_n_heads', 'index_head_dim', 'index_topk'],
+      ...['candidate_source_layer_id', 'candidate_topk_blocks', 'candidate_block_size', 'engram_layer_ids'],
+    ],
+    language: config => config.text_config ?? {},
+    caches: v41Caches,
+    layer: (layer, c) => {
+      const { 'attn.compressor.wgate': gate, ...plain } = compressor('attn.compressor.');
+      return [
+        {
+          ...{ ...V4_LAYER, 'ffn.gate.bias_vl': 'mlp' },
+          ...(c.kv_source_layer_ids.includes(layer)
+            ? {
+                ...plain,
+                ...(c.compress_ratios[layer] > 1 ? { 'attn.compressor.wgate': gate } : {}),
+                ...{ 'attn.indexer.wk': 'cache', 'attn.indexer.k_norm': 'norm' },
+              }
+            : {}),
+          ...(c.index_source_layer_ids.includes(layer) ? V4_INDEX : {}),
+          // Rows of a large table for the last words of the text, chosen by their hash.
+          ...(c.engram_layer_ids.includes(layer)
+            ? { 'engram.embed': 'table', 'engram.wkv': 'mlp', ...all('engram.', ['q_weight', 'k_weight'], 'norm') }
+            : {}),
+        },
+      ];
+    },
+    outside: { norm: 'norm' },
+    idle: /^(vision|aligner)\.|^image_(start|end|newline)$/,
   },
   muse_spark: MUSE_SPARK,
   muse_spark_text: MUSE_SPARK,

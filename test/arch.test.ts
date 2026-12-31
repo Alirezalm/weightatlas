@@ -9,9 +9,12 @@ import { cacheBytes, loadedParams, modelShape, work, type Shape } from '../src/c
 import { published, SUPPORTED, type Published } from './models/load.ts';
 
 type Change = (p: Published) => void;
+const unchanged = new Map<string, Shape>();
 async function shapeOf(name: string, change?: Change): Promise<Shape> {
-  const s = modelShape(await published(name, change));
+  const had = change ? undefined : unchanged.get(name),
+    s = had ?? modelShape(await published(name, change));
   if (typeof s === 'string') throw new Error(`${name}: ${s}`);
+  if (!change) unchanged.set(name, s);
   return s;
 }
 const reason = async (name: string, change?: Change) => modelShape(await published(name, change));
@@ -47,6 +50,9 @@ test('every layer looks back as far as the authors state', async () => {
     ['deepseek-v3', 0, 0, 61],
     ['kimi-k2.5', 0, 0, 61],
     ['glm-4.7-flash', 0, 0, 47],
+    // The first two layers of DeepSeek V4 see only the last tokens. The others also see groups of earlier ones.
+    ['deepseek-v4-flash', 2, 128, 41],
+    ['deepseek-v4.1-flash', 2, 128, 38],
   ] as [string, number, number, number][]) {
     const { windows } = await shapeOf(name),
       limited = windows.filter(Number.isFinite);
@@ -88,11 +94,13 @@ test('the cache holds what the matrices for it produce', async () => {
   for (const name of SUPPORTED) {
     const m = await published(name),
       s = await shapeOf(name),
-      made = (module: string) =>
-        m.tensors
-          .filter(t => new RegExp(`(^|\\.)layers\\.\\d+\\.self_attn\\.${module}\\.(q?weight|weight_packed)$`).test(t.name))
-          .filter(t => !/^vision/.test(t.name) && t.layer < s.layers)
-          .reduce((n, t) => n + t.rows, 0),
+      inLayers = (end: string) => {
+        const wanted = new RegExp(`(^|\\.)layers\\.\\d+\\.${end}$`);
+        return m.tensors.filter(t => t.layer < s.layers && wanted.test(t.name) && !/^vision/.test(t.name));
+      },
+      made = (module: string) => inLayers(`self_attn\\.${module}\\.(q?weight|weight_packed)`).reduce((n, t) => n + t.rows, 0),
+      // DeepSeek V4 normalizes every entry before it keeps it, so the norm is as long as the entry.
+      normed = (module: string) => inLayers(`attn\\.${module}\\.weight`).reduce((n, t) => n + t.params!, 0),
       kept = (kind: 'kv' | 'index') => s.caches.flat().reduce((n, c) => n + (c.kind === kind ? c.numbers : 0), 0),
       // Some files have one matrix for all of them, and bitsandbytes does not keep the shape.
       stated: Record<string, number> = {
@@ -100,8 +108,8 @@ test('the cache holds what the matrices for it produce', async () => {
         'llama-3.2-1b-bnb-4bit': 16 * 2 * 512,
         'muse-spark-open-mlx-4bit': 62 * 2 * 1024,
       };
-    assert.equal(kept('kv'), stated[name] ?? made('([kv]_proj|kv_a_proj_with_mqa)'), name);
-    assert.equal(kept('index'), made('indexer\\.wk'), name);
+    assert.equal(kept('kv'), stated[name] ?? made('([kv]_proj|kv_a_proj_with_mqa)') + normed('(kv_norm|compressor\\.norm)'), name);
+    assert.equal(kept('index'), made('indexer\\.wk') + normed('indexer\\.(k_norm|compressor\\.norm)'), name);
   }
 });
 
@@ -135,6 +143,57 @@ test('an index selects the tokens that attention reads', async () => {
       name,
     );
   }
+});
+
+test('DeepSeek V4 keeps the last tokens one by one and earlier ones in groups', async () => {
+  // By hand from the code of the authors, in bytes. V4 has 448 numbers with 8 bits and 7 scales, and 64 numbers with 16 bits.
+  // V4.1 has 512 numbers with 8 bits and 16 scales, and in the compressed entries 512 with 4 bits and 32 scales. The keys of the
+  // index are 128 numbers with 4 bits and 4 scales.
+  const layers = async (name: string) =>
+      (await shapeOf(name)).caches.map(layer =>
+        layer.map(c => [c.kind, c.numbers, c.bits! / 8, c.tokens, c.window, c.reads].map(x => (x === Infinity ? 'all' : x)).join(' ')),
+      ),
+    v4 = await layers('deepseek-v4-flash'),
+    recent = 'kv 512 583 1 128 all';
+  assert.deepEqual(v4[0], [recent]);
+  assert.deepEqual(v4[2], [recent, 'kv 512 583 4 all 512', 'index 128 68 4 all all']);
+  assert.deepEqual(v4[3], [recent, 'kv 512 583 128 all all']);
+  // In V4.1, layer 2 keeps groups of two tokens for the layers up to 7. Every token of layer 20 serves all layers after it, and
+  // their indexes compare only with the best 2048 blocks of 8 tokens.
+  const v41 = await layers('deepseek-v4.1-flash'),
+    last = 'kv 512 528 1 128 all';
+  assert.deepEqual(v41[1], [last]);
+  assert.deepEqual(v41[2], [last, 'kv 512 288 2 all 512', 'index 128 68 2 all all']);
+  assert.deepEqual(v41[7], [last, 'kv 0 0 2 all 512']);
+  assert.deepEqual(v41[20], [last, 'kv 512 288 1 all 512', 'index 128 68 1 all all']);
+  assert.deepEqual(v41[24], [last, 'kv 0 0 1 all 512', 'index 0 0 1 all 16384']);
+  assert.deepEqual(v41[39], [last, 'kv 0 0 1 all 512']);
+});
+
+test('DeepSeek V4 needs as much less than V3.2 as its authors state', async () => {
+  // "In the 1M-token context setting, DeepSeek-V4-Pro requires only 27% of single-token inference FLOPs and 10% of KV cache
+  // compared with DeepSeek-V3.2."
+  const tokens = 1_000_000,
+    [v4, v32] = [await shapeOf('deepseek-v4-pro'), await shapeOf('deepseek-v3.2')],
+    ops = (s: Shape) => {
+      const w = work(s, { precision: 'stored', cache: 'stored', prompt: tokens - 2, output: 2, users: 1 });
+      return w.opsPerStep + w.indexOps.step;
+    };
+  assert.equal(Math.round((100 * ops(v4)) / ops(v32)), 27);
+  // They do not state how many bits they count for V3.2. With 16 or 8 for both, the cache is a bit more than a tenth.
+  for (const bits of [16, 8] as const) {
+    const ratio = cacheBytes(v4, tokens, bits) / cacheBytes(v32, tokens, bits);
+    assert.ok(ratio > 0.095 && ratio < 0.12, `${ratio}`);
+  }
+});
+
+test('lookup tables are not a part of what a token reads or what a GPU has to hold', async () => {
+  // Stated in the config: two tables with rows of 256 numbers.
+  const s = await shapeOf('deepseek-v4.1-flash'),
+    m = await published('deepseek-v4.1-flash');
+  assert.equal(s.spare.table, (384_006_168 + 384_016_682) * 256);
+  const drafts = m.tensors.filter(t => t.name.startsWith('mtp.')).reduce((n, t) => n + t.params!, 0);
+  assert.deepEqual([s.spare.draft, loadedParams(m, s)], [drafts, m.params! - s.spare.table - drafts]);
 });
 
 test('the active parameters of a mixture of experts are the ones the authors state', async () => {
@@ -172,12 +231,15 @@ test('the active parameters of a mixture of experts are the ones the authors sta
     // "a 30B-A3B MoE model"
     ['glm-4.7-flash', 30, 3, true],
     ['glm-4.7-flash-mlx-4bit', 30, 3, true],
+    // "284B parameters (13B activated)" and "1.6T parameters (49B activated)"
+    ['deepseek-v4-flash', 284, 13, true],
+    ['deepseek-v4-pro', 1600, 49, true],
   ] as [string, number, number, boolean][]) {
     const s = await shapeOf(name),
       all = (s.dense + s.head + s.experts + s.vocab * s.hidden) / 1e9,
       perToken = (s.dense + (withHead ? s.head : 0) + (s.experts * s.moe!.used) / s.moe!.total) / 1e9;
-    // "1 trillion" is rounded more than the others.
-    assert.ok(Math.abs(all / total - 1) < (total === 1000 ? 0.03 : 0.01), `${name}: ${all}`);
+    // Trillions are rounded more than the others.
+    assert.ok(Math.abs(all / total - 1) < (total >= 1000 ? 0.03 : 0.01), `${name}: ${all}`);
     assert.ok(Math.abs(perToken - active) < 1, `${name}: ${perToken}`);
   }
 });
@@ -308,6 +370,12 @@ test('a model that does not fit an architecture exactly has no estimate, and the
       'glm-5.3',
       p => (p.config.indexer_types[2] = 'shared'),
       'model.layers.2.self_attn.indexer.k_norm.bias is not part of the architecture glm_moe_dsa.',
+    ],
+    ['deepseek-v4-flash', p => delete p.config.compress_ratios, 'config.json does not state compress_ratios.'],
+    [
+      'deepseek-v4.1-flash',
+      p => (p.config.text_config.kv_source_layer_ids = [2, 8, 14]),
+      'layers.20.attn.compressor.norm.weight is not part of the architecture deepseek_v41.',
     ],
     [LLAMA, p => (p.config.model_type = 'constructor'), 'The architecture constructor is not supported.'],
     [LLAMA, p => delete p.config.model_type, 'config.json does not state the model type.'],

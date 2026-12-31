@@ -592,7 +592,13 @@ test('structure follows the data flow and keeps the residual stream vertical', a
     'output.LayerNorm.weight',
   ];
   assert.deepEqual(order([...bert].reverse()), bert);
-  assert.equal(componentOf({ name: 'lm_head.weight', role: 'lm_head.weight', layer: -1 }), 'embedding');
+  const deepseek = [
+    ...['engram.embed.weight', 'engram.wkv.weight', 'engram.k_weight', 'hc_attn_fn', 'attn_norm.weight'],
+    ...['attn.wq_a.weight', 'attn.q_norm.weight', 'attn.wkv.weight', 'attn.kv_norm.weight', 'attn.wo_a.weight'],
+    ...['hc_ffn_fn', 'ffn_norm.weight', 'ffn.gate.weight', 'ffn.shared_experts.w1.weight', 'ffn.shared_experts.w2.weight'],
+  ];
+  assert.deepEqual(order([...deepseek].reverse()), deepseek);
+  for (const name of ['lm_head.weight', 'head.weight']) assert.equal(componentOf({ name, role: name, layer: -1 }), 'embedding');
   assert.equal(componentOf({ name: '', role: 'attention.output.LayerNorm.weight', layer: 2 }), 'norm');
   assert.equal(componentOf({ name: '', role: 'attention.output.dense.weight', layer: 2 }), 'attention');
 

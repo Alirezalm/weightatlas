@@ -35,10 +35,13 @@ interface Hardware {
 function simulate(m: Model, s: Shape, hw: Hardware, l: Load, prompts: number | 'balanced', engine: Engine | null): number {
   const used = (name: string) => (s.roles.get(name) === 'experts' ? s.moe!.used / s.moe!.total : 1),
     read = m.tensors.filter(t => !['idle', 'table', 'draft', 'unused'].includes(s.roles.get(t.name)!)),
-    matrices = read.filter(t => t.shape.length > 1 && s.roles.get(t.name) !== 'head'),
+    // Only a token that yields output passes the head.
+    ops = (head: boolean) =>
+      read
+        .filter(t => t.shape.length > 1 && (s.roles.get(t.name) === 'head') === head)
+        .reduce((sum, t) => sum + 2 * t.params! * used(t.name), 0),
     weights = read.reduce((sum, t) => sum + t.bytes * used(t.name), 0),
-    opsPerToken = matrices.reduce((sum, t) => sum + 2 * t.params! * used(t.name), 0),
-    opsPerOutput = 2 * s.vocab * s.hidden,
+    [opsPerToken, opsPerOutput] = [ops(false), ops(true)],
     /** For the token at each position: bytes of all entries that it needs, its own included, bytes of its own, and operations. */
     positions = Array.from({ length: l.prompt + l.output }, (_, i) => {
       const sum = { needs: 0, writes: 0, ops: 0 };
@@ -91,19 +94,19 @@ function simulate(m: Model, s: Shape, hw: Hardware, l: Load, prompts: number | '
   return (requests * l.output) / time;
 }
 
-/** DeepSeek V3.2 converted to BF16, so that compute has a limit, and with an index that selects fewer tokens than the test uses. */
-const sparse = (p: Published) => {
-  p.config.index_topk = 200;
+/** A DeepSeek model converted to BF16, so that compute has a limit, and with an index that selects fewer entries than the test uses. */
+const sparse = (selected: number) => (p: Published) => {
+  p.config.index_topk = selected;
   delete p.config.quantization_config;
   for (const [name, text] of Object.entries(p.tensors))
-    if (name.endsWith('_scale_inv')) delete p.tensors[name];
-    else p.tensors[name] = text.replace('F8_E4M3', 'BF16');
+    if (/_scale_inv$|\.scale$/.test(name)) delete p.tensors[name];
+    else p.tensors[name] = text.replace('F8_E4M3', 'BF16').replace(/^I8 (\d+) (\d+)$/, (_, rows, bytes) => `BF16 ${rows} ${2 * bytes}`);
 };
 
 test('no schedule beats the limit for several users', async () => {
   const best: string[] = [],
-    changes: Record<string, typeof sparse> = { 'deepseek-v3.2': sparse },
-    names = ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b', 'glm-4.5-air', 'glm-4.7-flash', 'deepseek-v3.2'];
+    changes: Record<string, ReturnType<typeof sparse>> = { 'deepseek-v3.2': sparse(200), 'deepseek-v4-flash': sparse(20) },
+    names = ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b', 'glm-4.5-air', 'glm-4.7-flash', 'deepseek-v3.2', 'deepseek-v4-flash'];
   for (const name of names) {
     const m = await published(name, changes[name]),
       s = modelShape(m) as Shape;

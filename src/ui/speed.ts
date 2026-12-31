@@ -169,7 +169,7 @@ export class SpeedView {
       h('p', { class: `verdict sev ${e.fits ? 'ok' : 'critical'}` }, h('span', {}, verdict)),
       block(
         'GPU memory',
-        `The engine needs a part of it for itself, so fewer requests fit in practice.${memory < installed ? ` macOS recommends using at most ${bytes(memory)} of ${bytes(installed)} for the GPU.` : ''}`,
+        `The engine needs a part of it for itself, so fewer requests fit in practice.${memory < installed ? ` macOS recommends using at most ${bytes(memory)} of ${bytes(installed)} for the GPU.` : ''}${shape.spare.table ? ` The lookup tables with ${count(shape.spare.table)} parameters are not counted, because engines can keep them in main memory.` : ''}`,
         h('div', { class: 'stack tall' }, bar(e.weights, 'm-w'), bar(cache, 'm-kv'), left ? bar(left, 'm-free') : null),
         h(
           'div',
@@ -244,7 +244,7 @@ export class SpeedView {
         ? h(
             'p',
             { class: 'muted' },
-            `Every token is compared with the short keys of all earlier ones to select those that attention reads: ${count(Math.round(w.indexOps.step))} FLOP of each decode step. Engines use 8 bits or fewer for this, and the benchmark measures only 16, so the limits leave it out.`,
+            `An index compares every token with the short keys of earlier ones to select those that attention reads: ${count(Math.round(w.indexOps.step))} FLOP of each decode step. Engines use 8 bits or fewer for this, and the benchmark measures only 16, so the limits leave it out.`,
           )
         : null,
     );

@@ -209,22 +209,114 @@ test('an index next to the attention selects the tokens, and layers without one 
     assert.ok(lines((await diagram('glm-5.3', layer)).branches[0]).includes(`Use the 2,048 tokens that layer ${source} has selected`));
 });
 
+test('DeepSeek V4 has a lane for each kind of keys, and passes on several copies of the vector', async () => {
+  // From model.py of the authors. Layer 2 has groups of 4 tokens that overlap, and an index for them. Layer 3 has groups of 128.
+  const d = await diagram('deepseek-v4-flash', 2),
+    [attention, experts] = d.branches,
+    copies = (name: string) => [`${name} 16384→24`, 'Weighted sum of the 4 copies'];
+  assert.deepEqual(lines(attention), [
+    ...copies('hc_attn_fn'),
+    'attn_norm 4096→4096',
+    [
+      ...['attn.wkv 4096→512', 'attn.compressor.wkv 4096→1024', 'attn.compressor.wgate 4096→1024'],
+      ...['attn.indexer.compressor.wkv 4096→256', 'attn.indexer.compressor.wgate 4096→256', 'attn.indexer.weights_proj 4096→64'],
+      'attn.wq_a 4096→1024',
+    ].join(' | '),
+    'attn.kv_norm 512→512 | Weighted sum of 8 tokens | Weighted sum of 8 tokens | attn.q_norm 1024→1024',
+    'attn.compressor.norm 512→512 | attn.indexer.compressor.norm 128→128 | attn.indexer.wq_b 1024→8192 | attn.wq_b 1024→32768',
+    'RMSNorm',
+    'Rotary position embedding | Rotary position embedding',
+    'Select 512 groups of 4 tokens',
+    'Scaled dot-product attention',
+    'Rotary position embedding, reversed',
+    'attn.wo_a 4096→1024',
+    'attn.wo_b 8192→4096',
+  ]);
+  assert.equal(attention.facts[2], 'sees the last 128 tokens and up to 512 groups of 4 tokens');
+  assert.deepEqual(lines(experts), [
+    ...copies('hc_ffn_fn'),
+    'ffn_norm 4096→4096',
+    'ffn.experts.*.w1 4096→2048 | ffn.experts.*.w3 4096→2048 | ffn.gate 4096→256 | ffn.shared_experts.w1 4096→2048 | ffn.shared_experts.w3 4096→2048',
+    'Cut above 10, SiLU | Cut beyond ±10 | Cut above 10, SiLU | Cut beyond ±10',
+    'Multiply | Multiply',
+    'ffn.experts.*.w2 2048→4096 | ffn.shared_experts.w2 2048→4096',
+    'Sum of the 6 selected experts, weighted by the router',
+    'Add',
+  ]);
+  // The config states three layers in which a table selects the experts.
+  const chosen = async (layer: number) => (await diagram('deepseek-v4-flash', layer)).branches[1].facts[1];
+  assert.deepEqual([await chosen(2), await chosen(3)], ['a table states the 6 experts for each token', '6 of them work on each token']);
+  const far = (await diagram('deepseek-v4-flash', 3)).branches[0];
+  assert.equal(far.facts[2], 'sees the last 128 tokens and all groups of 128 tokens');
+  assert.equal(lines(far)[4], 'attn.kv_norm 512→512 | Weighted sum of 128 tokens | attn.q_norm 1024→1024');
+  assert.match(d.note!, /^The layers pass on 4 copies of the vector\./);
+  assert.deepEqual(
+    [...d.input, ...d.output].map(s => s.tensor?.name ?? s.label),
+    ['embed.weight', 'hc_head_fn', 'Weighted sum of the 4 copies', 'norm.weight', 'head.weight'],
+  );
+});
+
+test('layers of DeepSeek V4.1 say which layer has made or selected what they read', async () => {
+  // From inference_model.py of the authors, and from the lists in the config.
+  const attention = async (layer: number) => {
+    const d = await diagram('deepseek-v4.1-flash', layer);
+    return lines(d.branches.find(b => b.title === 'Self-attention')!);
+  };
+  assert.deepEqual((await attention(2)).slice(3, 10), [
+    'attn.wkv 5120→512 | attn.compressor.wkv 5120→512 | attn.compressor.wgate 5120→512 | attn.indexer.weights_proj 5120→32 | attn.wq_a 5120→1280',
+    'attn.kv_norm 512→512 | Weighted sum of 2 tokens | attn.q_norm 1280→1280',
+    'attn.compressor.norm 512→512 | attn.indexer.wq_b 1280→4096 | attn.wq_b 1280→32768',
+    'attn.indexer.wk 512→128',
+    'attn.indexer.k_norm 128→128',
+    'Rotary position embedding | Rotary position embedding',
+    'Select 512 groups of 2 tokens',
+  ]);
+  for (const [layer, step] of [
+    [3, 'Use the 512 groups of 2 tokens that layer 2 has selected'],
+    [13, 'Use the 512 groups of 2 tokens that layer 8 has selected'],
+    [20, 'Select 512 earlier tokens'],
+    [23, 'Use the 512 earlier tokens that layer 20 has selected'],
+    [28, 'Select 512 earlier tokens of layer 20'],
+    [39, 'Use the 512 earlier tokens that layer 36 has selected'],
+  ] as [number, string][])
+    assert.ok((await attention(layer)).includes(step), `${layer}: ${step}`);
+  // Two layers start with a table. Its config states 8 heads of 256 numbers for sequences of 2, 3 and 4 tokens.
+  const [table, ...rest] = (await diagram('deepseek-v4.1-flash', 14)).branches;
+  assert.equal(rest.length, 2);
+  assert.deepEqual(table.facts, ['24 rows of a table for the last 4 tokens, chosen by their hash']);
+  assert.deepEqual(lines(table), [
+    'engram.embed 384016682→256',
+    'engram.wkv 6144→25600',
+    'engram.k_weight 20480→20480 | engram.q_weight 20480→20480',
+    'Sigmoid of the similarity, for each of the 4 copies',
+    'Multiply the value',
+  ]);
+});
+
 test('every supported model has a diagram that contains all of its weights', async () => {
-  for (const name of SUPPORTED)
-    for (const layer of [0, 1, 3]) {
+  for (const name of SUPPORTED) {
+    const m = await published(name),
+      seen = new Set<number>(),
+      { layers } = await diagram(name);
+    // One layer of each kind.
+    for (let layer = 0; layer < layers; layer++) {
+      if (seen.has(layer)) continue;
       const d = await diagram(name, layer),
-        m = await published(name),
         steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [...b.before, ...b.rows.flat(), ...b.after])];
+      for (const x of d.same) seen.add(x);
       for (const s of steps) if (s.size) assert.ok(s.size.every(Number.isInteger), `${name}, ${s.module}: ${s.size}`);
       // An independent count: the names in the file, without numbers, scales and biases.
       const drawn = new Set(steps.flatMap(s => (s.tensor && s.tensor.layer >= 0 ? [s.tensor.role] : []))),
         inFile = new Set(
           m.tensors
             .filter(t => t.layer === layer && t.params && !t.unused && !/bias$|sinks$|vis(ual|ion)|audio/.test(t.name))
+            // In DeepSeek V4, single numbers have more names.
+            .filter(t => !/^mtp|\.(attn_sink|ape|tid2eid|bias_vl|hc_\w+_(base|scale))$/.test(t.name))
             .map(t => t.role),
         );
-      assert.deepEqual([...drawn].sort(), [...inFile].sort(), name);
+      assert.deepEqual([...drawn].sort(), [...inFile].sort(), `${name}, layer ${layer}`);
     }
+  }
 });
 
 test('without a supported architecture there is a reason instead of a diagram', async () => {

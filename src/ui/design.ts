@@ -9,8 +9,8 @@ import { h } from './dom.ts';
 const n = (x: number) => x.toLocaleString('en-US');
 
 function step(s: Step): HTMLElement {
-  // A vector is multiplied number by number, so nothing changes its length.
-  const size = s.size && (s.tensor?.rows === 1 ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
+  // With one weight for each number, nothing changes the length of the vector.
+  const size = s.size && (s.tensor?.params === s.size[0] ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
     text = [
       h('b', {}, s.label),
       // Long names break after a dot or an underscore.
@@ -41,7 +41,7 @@ const wire = (place = '') => h('i', { class: 'net-wire', style: place, 'aria-hid
 
 /** Steps in lanes. Every step gets a line from the last step above it in each of its lanes. */
 function lanes(b: Branch): HTMLElement {
-  const grid = h('div', { class: 'net-lanes', style: `grid-template-columns:repeat(${b.lanes},minmax(0,1fr))` }),
+  const grid = h('div', { class: 'net-lanes', style: `grid-template-columns:repeat(${b.lanes},minmax(96px,1fr))` }),
     /** For each lane the row of the last step, and the step itself. Before the first row it is the input. */
     last: [row: number, step: Step | null][] = Array.from({ length: b.lanes }, () => [-1, null]);
   b.rows.forEach((row, r) => {
@@ -133,7 +133,10 @@ export class DesignView {
   }
 
   private draw(m: Model, d: LayerDiagram): HTMLElement[] {
-    const others = d.layers - d.same.length,
+    const like =
+        d.same.length === d.layers
+          ? `All ${n(d.layers)} layers are built like this one.`
+          : `${d.same.length === 1 ? 'No other layer is' : `${n(d.same.length)} of ${n(d.layers)} layers are`} built like this one. The others differ in size, steps or cache.`,
       select = h(
         'select',
         {
@@ -158,17 +161,24 @@ export class DesignView {
           h(
             'p',
             { class: 'muted' },
-            `${others ? `${n(d.same.length)} of ${n(d.layers)} layers are built like this one. The others differ in size, steps or cache.` : `All ${n(d.layers)} layers are built like this one.`} The numbers are the lengths of the vectors that go in and come out. Select a step to see its weights.`,
+            `${like} The numbers are the lengths of the vectors that go in and come out. Select a step to see its weights.`,
           ),
         ),
         select,
       ),
       h(
         'div',
-        { class: 'net' },
+        // A layer with many steps side by side needs more space.
+        { class: 'net', style: `--lanes:${Math.max(...d.branches.map(b => b.lanes))}` },
         outside(d.input).flatMap((x, i) => (i ? [wire(), x] : [x])),
         wire(),
-        h('div', { class: 'net-layer' }, h('p', { class: 'muted' }, `Layer ${d.layer}, one of ${n(d.layers)}`), d.branches.map(branch)),
+        h(
+          'div',
+          { class: 'net-layer' },
+          h('p', { class: 'muted' }, `Layer ${d.layer}, one of ${n(d.layers)}`),
+          d.note ? h('p', { class: 'muted' }, d.note) : null,
+          d.branches.map(branch),
+        ),
         wire(),
         outside(d.output).flatMap((x, i) => (i ? [wire(), x] : [x])),
       ),
