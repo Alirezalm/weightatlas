@@ -51,6 +51,8 @@ export async function compareWithTuned(page: Page): Promise<void> {
   await expect(page.getByRole('status')).toBeHidden();
 }
 
+export const GPU: Gpu = { index: 0, name: 'Test GPU', vendor: 'nvidia', memory: 80e9, spec: null };
+export const BENCH: Bench = { gpuBandwidth: 100e9, gpuFlops: 1e12, at: 0, notes: [] };
 /** Replaces the GPU of this machine, so estimates can be tested on any machine. Everything else is read as usual. */
 export async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null): Promise<void> {
   await page.route('**/api/machine', async route => {

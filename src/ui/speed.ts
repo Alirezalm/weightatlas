@@ -1,5 +1,5 @@
 /** Best possible speed of a model on a machine, before anything is installed. */
-import type { ModelEntry } from '../core/discover.ts';
+import { fingerprint, type ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { GPU_SPECS } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
@@ -166,8 +166,8 @@ export class SpeedView {
         ),
       ),
       this.step(shape, hw.setup, e),
-      this.roofline(shape, hw, load, entry!.name) ?? '',
-      this.curves(shape, hw.setup, load, e.maxUsers, entry!.name) ?? '',
+      this.roofline(shape, hw, load, fingerprint(entry!)) ?? '',
+      this.curves(shape, hw.setup, load, e.maxUsers, fingerprint(entry!)) ?? '',
       this.others(shape, load),
       h(
         'p',
@@ -218,7 +218,7 @@ export class SpeedView {
   }
 
   /** Where this workload sits on the roofline of the chosen hardware, and how close the last load test came. */
-  private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, model: string): HTMLElement | null {
+  private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, files: string): HTMLElement | null {
     if (!hw.setup.flops) return null;
     const here = st.hw === 'here',
       b = here ? box.bench : null,
@@ -235,7 +235,7 @@ export class SpeedView {
     const marks = [at(`decode, concurrency ${l.users}`, e.opsPerStep, e.bytesPerStep), at('prefill', e.prefillOps, e.prefillBytes)],
       run = here ? JSON.parse(localStorage.getItem('run') ?? 'null') : null;
     const levels =
-      run?.shape === model && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
+      run?.files === files && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
         ? run.levels.filter((x: any) => x.itl?.p50 > 0)
         : [];
     // A step of the server does the work of this model once, in the time between two tokens.
@@ -276,7 +276,7 @@ export class SpeedView {
     hw: Setup,
     l: { precision: Precision; prompt: number; output: number },
     room: number,
-    model: string,
+    files: string,
   ): HTMLElement | null {
     if (room < 1) return null;
     const most = Math.min(512, room),
@@ -286,7 +286,7 @@ export class SpeedView {
     const best = e.reduce((a, x, i) => (x.total > e[a].total ? i : a), 0),
       run = JSON.parse(localStorage.getItem('run') ?? 'null');
     // A load test of the same model on this machine belongs in the same picture.
-    const got = st.hw === 'here' && run?.shape === model && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
+    const got = st.hw === 'here' && run?.files === files && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
       ticks = [...new Set([...xs, ...got.map((x: any) => x.users)])].sort((a, b) => a - b);
     this.total.set(
       [

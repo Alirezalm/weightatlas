@@ -8,8 +8,9 @@ import { encodeSafetensors } from '../../src/core/demo.ts';
 export const TENSOR = 'model.layers.0.self_attn.q_proj.weight';
 
 /** One 32 × 32 matrix filled with `value`, so its RMS is known. Size and time are the same for every file. */
-export async function writeModel(folder: string, value: number, seconds = 1e9): Promise<void> {
+export async function writeModel(folder: string, value: number, seconds = 1e9, config?: object): Promise<void> {
   await mkdir(folder, { recursive: true });
+  if (config) await writeFile(join(folder, 'config.json'), JSON.stringify(config));
   const file = join(folder, 'model.safetensors');
   await writeFile(file, encodeSafetensors([{ name: TENSOR, shape: [32, 32], data: new Float32Array(32 * 32).fill(value) }]));
   await utimes(file, seconds, seconds);

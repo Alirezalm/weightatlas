@@ -1,5 +1,4 @@
-import type { Gpu } from '../../src/core/hardware.ts';
-import { cell, colors, compareWithTuned, expect, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
+import { BENCH, cell, colors, compareWithTuned, expect, GPU, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
 
 test('home page', async ({ page }) => {
   await page.goto('/');
@@ -83,8 +82,7 @@ test('every section', async ({ page }) => {
 });
 
 test('speed limit from a measured GPU', async ({ page }) => {
-  const gpu: Gpu = { index: 0, name: 'Test GPU', vendor: 'nvidia', memory: 80e9, spec: null };
-  await pretendGpu(page, [gpu], { gpuBandwidth: 100e9, gpuFlops: 1e12, at: 0, notes: [] });
+  await pretendGpu(page, [GPU], BENCH);
   await openDemo(page);
   await section(page, 'Roofline').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base');
