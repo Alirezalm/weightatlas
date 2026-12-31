@@ -243,10 +243,8 @@ function layerWindows(a: Adapter, c: Config): number[] | string {
 
 /** Everything that estimates need to know about a model, or a sentence with the reason why there can be none. */
 export function architecture(m: Model): Architecture | string {
-  const a = fit(m),
-    // The index can also name files that never existed. That does not matter if every tensor is there.
-    incomplete = m.issues.some(x => /^(Missing shard|Found \d+ of)/.test(x));
-  return typeof a === 'string' && incomplete ? 'Some shards of this model are missing, so its size is unknown.' : a;
+  if (m.issues.some(x => /^(Missing shard|Found \d+ of)/.test(x))) return 'Some shards of this model are missing, so its size is unknown.';
+  return fit(m);
 }
 
 function fit(m: Model): Architecture | string {

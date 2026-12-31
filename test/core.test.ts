@@ -11,7 +11,7 @@ import { parseHeader } from '../src/core/safetensors.ts';
 import { diffMarginals, HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
 import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
-import { blob, open, raw } from './files.ts';
+import { blob, open, openFiles, raw } from './files.ts';
 
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
 /** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
@@ -67,6 +67,22 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
       ['runs / step_10', 1],
     ],
   );
+});
+
+test('an index is out of date, but nothing is missing, if every tensor is in another file', async () => {
+  const x = { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) },
+    problems = async (weight_map: Record<string, string>) => {
+      const m = await openFiles({ 'model.safetensors': raw({ a: x, b: x }), 'model.safetensors.index.json': { weight_map } });
+      return [m.issues, m.outdated, findFindings(m, new Map()).map(f => [f.id, f.severity])];
+    },
+    [first, second] = ['model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors'];
+  assert.deepEqual(await problems({ a: 'model.safetensors', b: 'model.safetensors' }), [[], [], []]);
+  // As in mlx-community/gemma-3-4b-it-4bit, which has the index of the original model.
+  assert.deepEqual(await problems({ a: first, b: second }), [[], [first, second], [['index', 'info']]]);
+  assert.deepEqual((await problems({ a: first, c: second }))[0], [`Missing shard: ${second}`]);
+  assert.deepEqual((await problems({ a: 'model.safetensors', c: 'model.safetensors' }))[0], [
+    '1 tensor(s) listed in the index are absent from their shard, e.g. c',
+  ]);
 });
 
 test('models with the same folder name get names that differ', () => {

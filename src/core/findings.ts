@@ -63,6 +63,13 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     opaque.map(t => ({ tensor: t.name, detail: `${t.dtype}, ${bytes(t.bytes)}` })),
   );
   add(
+    'index',
+    'info',
+    () => 'The index is out of date',
+    'It names files that do not exist, but their tensors are in other files. vLLM still looks for these files and stops with an error. Without the index, it loads the files that are there.',
+    model.outdated.map(detail => ({ detail })),
+  );
+  add(
     'padding',
     'info',
     () => 'Unused bytes in the file',

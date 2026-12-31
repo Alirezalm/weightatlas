@@ -81,6 +81,8 @@ export interface Model {
   config: Record<string, any> | null;
   metadata: Record<string, string>;
   issues: string[];
+  /** Files that the index names and that do not exist, although none of their tensors is missing. */
+  outdated: string[];
   /** Changes when any file changes; used as the cache key. */
   fingerprint: string;
 }
@@ -114,7 +116,8 @@ export function parseName(name: string): { layer: number; stack: string; role: s
 }
 
 export async function loadModel(entry: ModelEntry): Promise<Model> {
-  const issues: string[] = [];
+  const issues: string[] = [],
+    outdated: string[] = [];
   const config = entry.config ? await readJson(entry.config, issues) : null;
   const raw: { t: RawTensor; src: SourceDesc }[] = [];
   const metadata: Record<string, string> = {};
@@ -142,13 +145,14 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
   if (entry.index) {
     const map = (await readJson(entry.index, issues))?.weight_map as Record<string, string> | undefined;
     if (map) {
-      const have = new Set(entry.files.map(f => f.name));
-      const missingFiles = [...new Set(Object.values(map))].filter(f => !have.has(f));
-      if (missingFiles.length) issues.push(`Missing shard${missingFiles.length > 1 ? 's' : ''}: ${missingFiles.join(', ')}`);
-      const lost = Object.entries(map)
-        .filter(([n, f]) => have.has(f) && !seen.has(n))
-        .map(([n]) => n);
-      if (lost.length) issues.push(`${lost.length} tensor(s) listed in the index are absent from their shard, e.g. ${lost[0]}`);
+      // Converted models often keep the index of the original, which names other files. Only a lost tensor is a problem.
+      const have = new Set(entry.files.map(f => f.name)),
+        lost = Object.entries(map).filter(([n]) => !seen.has(n)),
+        missing = new Set(lost.map(([, f]) => f).filter(f => !have.has(f))),
+        cut = lost.filter(([, f]) => have.has(f));
+      if (missing.size) issues.push(`Missing shard${missing.size > 1 ? 's' : ''}: ${[...missing].join(', ')}`);
+      if (cut.length) issues.push(`${cut.length} tensor(s) listed in the index are absent from their shard, e.g. ${cut[0][0]}`);
+      outdated.push(...[...new Set(Object.values(map))].filter(f => !have.has(f) && !missing.has(f)));
     }
   } else {
     const total = /-of-(\d{5})\.safetensors$/.exec(entry.files[0].name);
@@ -166,6 +170,7 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
     config,
     metadata,
     issues,
+    outdated,
     fingerprint: fingerprint(entry),
   };
 }

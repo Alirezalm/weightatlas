@@ -209,11 +209,14 @@ test('a model that does not fit an architecture exactly has no estimate, and the
     assert.equal(await reason(name, change ?? undefined), expected);
   const m = await published(LLAMA);
   assert.equal(modelShape({ ...m, config: null }), 'There is no config.json next to the weights.');
-  // Missing files explain what is missing. A wrong index does not matter if nothing is missing, as in the MLX version of Gemma 3 4B.
+  // Missing files explain what is missing. Nobody knows what else is in them, even if everything else fits.
   const cut = await published(LLAMA, rename('model.norm.weight', null));
   assert.equal(modelShape(cut), 'The files have no norm.');
   assert.equal(modelShape({ ...cut, issues: ['Found 1 of 2 shards'] }), 'Some shards of this model are missing, so its size is unknown.');
-  assert.deepEqual(modelShape({ ...m, issues: ['Missing shard: model-00002-of-00002.safetensors'] }), modelShape(m));
+  assert.equal(
+    modelShape({ ...m, issues: ['Missing shard: model-00002-of-00002.safetensors'] }),
+    'Some shards of this model are missing, so its size is unknown.',
+  );
 });
 
 test('only some layers have experts if the config says so', async () => {
