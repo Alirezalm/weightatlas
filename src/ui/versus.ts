@@ -1,6 +1,6 @@
 /** Two models side by side: what differs in the design, and what each difference costs. */
 import { attentionKind, contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
-import { bytes, count, plural } from '../core/format.ts';
+import { bytes, count, moreOrLess, plural } from '../core/format.ts';
 import { sizeOf, type Model, type Tensor } from '../core/model.ts';
 import { estimate, type Shape } from '../core/perf.ts';
 import { componentOf, flowRank } from '../core/structure.ts';
@@ -12,11 +12,6 @@ import { block, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
 import { bound, hardware, loadNow, shapeNow } from './scenario.ts';
 import { readBar, readKeys } from './whatif.ts';
-
-const ratio = (r: number) => {
-  const k = Math.max(r, 1 / r);
-  return `${Number(k.toPrecision(k < 10 ? 2 : 3))}× ${r > 1 ? 'more' : 'less'}`;
-};
 
 export class VersusView {
   readonly el = h('div', { class: 'stage scroll' });
@@ -168,7 +163,7 @@ export class VersusView {
               h('th', {}, f.label, f.note ? h('small', { class: 'muted' }, f.note) : null),
               cell(x),
               cell(y),
-              h('td', {}, x && y && f.comparable?.(a, b) !== false ? (Math.abs(x / y - 1) < 0.02 ? 'the same' : ratio(x / y)) : '–'),
+              h('td', {}, x && y && f.comparable?.(a, b) !== false ? moreOrLess(x, y) : '–'),
             );
           }),
         ),
@@ -199,11 +194,11 @@ export class VersusView {
       ['Attention window', (_, x) => s(x, window)],
       [
         'Feed-forward',
-        (m, x) =>
+        (_, x) =>
           s(x, y =>
             y.moe
               ? `MoE, ${y.moe.total} experts, top-${y.moe.used}`
-              : `dense, intermediate size ${n(conf(m).intermediate_size ?? 4 * y.hidden)}`,
+              : `dense${y.intermediate === null ? '' : `, intermediate size ${n(y.intermediate)}`}`,
           ),
       ],
       ['Vocabulary size', (m, x) => (typeof x === 'string' ? n(conf(m).vocab_size) : n(x.vocab))],

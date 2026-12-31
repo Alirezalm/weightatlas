@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { demoModels, encodeSafetensors } from '../src/core/demo.ts';
 import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
-import { pct } from '../src/core/format.ts';
+import { moreOrLess, pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
 import { metricById, metricPosition } from '../src/core/metrics.ts';
 import { loadModel, matchTensors, matrixShape, parseName } from '../src/core/model.ts';
@@ -157,6 +157,22 @@ test('a second folder with a known name gets a number when its parents are unkno
     ['ckpt', 'ckpt (2)', 'ckpt (3)'],
   );
   assert.equal(new Set(list.map(m => m.id)).size, 3);
+});
+
+test('compares two numbers without calling a small difference none', () => {
+  for (const [x, y, text] of [
+    [300, 300, 'the same'],
+    [102, 100, '2% more'],
+    [98, 100, '2% less'],
+    [100.4, 100, '0.4% more'],
+    [1e6 + 1, 1e6, '<0.01% more'],
+    [150, 100, '50% more'],
+    [100, 150, '33.3% less'],
+    [200, 100, '2× as much'],
+    [100, 200, '2× less'],
+    [100, 1234, '12.3× less'],
+  ] as [number, number, string][])
+    assert.equal(moreOrLess(x, y), text, `${x} and ${y}`);
 });
 
 test('parses names and shapes', () => {

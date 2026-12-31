@@ -97,7 +97,7 @@ test('contrast names the reason for a smaller cache', async () => {
     wide = { ...s, kvHeads: 16, kvPerToken: s.kvPerToken * 2 },
     l: Load = { precision: 16, cache: 'stored', prompt: 200, output: 40, users: 1 };
   assert.match(contrast(s, wide, 'A', 'B', hw, l)[0], /^A needs 2× less KV cache than B for 240 tokens: 8 KV heads instead of 16\./);
-  assert.match(contrast(s, s, 'A', 'B', hw, l).join(' '), /about the same KV cache.*same throughput bound/);
+  assert.match(contrast(s, s, 'A', 'B', hw, l).join(' '), /the same KV cache.*same throughput bound/);
   assert.match(contrast(s, wide, 'A', 'B', { ...hw, memory: 10 }, l).at(-1)!, /A and B do not fit/);
 });
 
@@ -159,5 +159,11 @@ test('a sliding window makes the cache smaller, but only from its size on', asyn
     contrast(full, gemma, 'A', 'B', null, load(8000))[0],
     /^B needs 4\.8× less KV cache than A for 8,192 tokens: a window of 512 tokens in 22 layers\./,
   );
-  assert.match(contrast(full, gemma, 'A', 'B', null, load(300))[0], /^Both need about the same KV cache for 492 tokens, 13\.1 MB\.$/);
+  assert.equal(contrast(full, gemma, 'A', 'B', null, load(300))[0], 'Both need the same KV cache for 492 tokens, 13.1 MB.');
+  // One layer more is not the same, so both sizes are stated.
+  const longer = { ...full, layers: 27, windows: [...full.windows, Infinity] };
+  assert.equal(
+    contrast(longer, gemma, 'A', 'B', null, load(300))[0],
+    'Both need about the same KV cache for 492 tokens, 13.6 MB and 13.1 MB.',
+  );
 });

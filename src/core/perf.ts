@@ -14,6 +14,8 @@ export interface Shape extends Architecture {
   /** Numbers in the key-value cache for one token in one layer, and the bits for each if the engine follows the checkpoint. */
   kvPerToken: number;
   kvBits: number;
+  /** Values between the matrices of a feed-forward layer. Null if the layers differ or have experts. */
+  intermediate: number | null;
   /** Parameters outside experts that every token uses, without the output layer. */
   dense: number;
   head: number;
@@ -45,13 +47,16 @@ export function modelShape(m: Model): Shape | string {
     kvBits = cacheScheme(m);
   if (typeof a === 'string') return a;
   if (typeof kvBits === 'string') return `The config asks for a KV cache of type ${kvBits}, which is not supported.`;
-  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], unused: [0, 0, 0] };
+  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], unused: [0, 0, 0] },
+    widths = new Set<number>();
   for (const t of m.tensors) {
     const role = a.roles.get(t.name)!,
       part = sum[role in sum ? (role as keyof typeof sum) : 'dense'];
     part[0] += t.params!; // There is no architecture without it.
     part[1] += t.bytes;
-    if (multiplies(t, role)) part[2] += t.params!;
+    if (!multiplies(t, role)) continue;
+    part[2] += t.params!;
+    if (role === 'mlp' && t.params) widths.add(t.params / a.hidden);
   }
   const per = ([p, b]: number[]) => (p ? b / p : 0);
   return {
@@ -59,6 +64,7 @@ export function modelShape(m: Model): Shape | string {
     name: m.name,
     kvPerToken: 2 * a.kvHeads * a.headDim,
     kvBits,
+    intermediate: !a.moe && widths.size === 1 ? [...widths][0] : null,
     dense: sum.dense[0],
     head: sum.head[0],
     experts: sum.experts[0],

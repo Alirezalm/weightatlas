@@ -123,6 +123,28 @@ test('a token reads neither vision towers nor embeddings, and copies and masks a
   assert.equal((await published('llama-7b')).params, 6_738_417_664 - 32 * 64);
 });
 
+test('the size of the feed-forward layers is the one of their matrices', async () => {
+  for (const name of SUPPORTED) {
+    const { config } = await published(name),
+      s = await shapeOf(name),
+      // GPT-2 has another name for it and leaves it out. Its authors state "3072 dimensional inner states".
+      stated = name === 'gpt2' ? 3072 : (config!.text_config ?? config).intermediate_size;
+    assert.equal(s.intermediate, s.moe ? null : stated, name);
+  }
+  // It has no single size if one layer differs, whatever the config says.
+  const pruned = await shapeOf('llama-3.2-1b', p => {
+    for (const x of ['gate_proj', 'up_proj', 'down_proj']) {
+      const all = `model.layers.{0-15}.mlp.${x}.weight`,
+        text = p.tensors[all];
+      assert.ok(text, all);
+      delete p.tensors[all];
+      p.tensors[`model.layers.{0-14}.mlp.${x}.weight`] = text;
+      p.tensors[`model.layers.15.mlp.${x}.weight`] = text.replace('8192', '4096');
+    }
+  });
+  assert.equal(pruned.intermediate, null);
+});
+
 test('fields that a config leaves out have the default value of the architecture', async () => {
   // This config states neither the heads nor the size of the vocabulary. The original has them.
   const a = await shapeOf('gemma-3-4b-mlx-4bit'),

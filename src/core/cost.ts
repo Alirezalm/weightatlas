@@ -1,5 +1,5 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
-import { bytes, count, plural } from './format.ts';
+import { bytes, count, plural, times } from './format.ts';
 import type { Model } from './model.ts';
 import {
   attendedPerStep,
@@ -145,7 +145,6 @@ export const attentionKind = (s: Shape): string =>
 /** Without a limit for compute, a throughput bound counts less than others do, so a ratio of the two means nothing. */
 const comparable = (hw: Setup, l: Load) => (a: Shape, b: Shape) => !computeLimit(a, hw, l) === !computeLimit(b, hw, l);
 
-const times = (r: number) => `${Number(r.toPrecision(r < 10 ? 2 : 3))}×`;
 /** What sets two designs apart, in sentences. `a` and `b` are the names to use. */
 export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup | null, l: Load): string[] {
   const out: string[] = [],
@@ -171,7 +170,8 @@ export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup |
     out.push(
       `${name} needs ${times(Math.max(ka, kb) / Math.min(ka, kb))} less KV cache than ${other} for ${length}: ${why.length ? `${why.join(', ')} and ` : ''}${last}. The same memory holds that many more requests of this length.`,
     );
-  } else out.push(`Both need about the same KV cache for ${length}, ${bytes(ka)}.`);
+  } else if (ka === kb) out.push(`Both need the same KV cache for ${length}, ${bytes(ka)}.`);
+  else out.push(`Both need about the same KV cache for ${length}, ${bytes(ka)} and ${bytes(kb)}.`);
   for (const [s, n, o, on] of [
     [a, na, b, nb],
     [b, nb, a, na],

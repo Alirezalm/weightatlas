@@ -42,3 +42,12 @@ export const pct = (x: number): string =>
 export const db = (x: number): string => (Number.isNaN(x) ? '–' : x === Infinity ? 'exact' : `${x.toFixed(1)} dB`);
 export const shape = (s: number[]): string => (s.length ? s.join(' × ') : 'scalar');
 export const plural = (n: number, word: string): string => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+
+export const times = (r: number): string => `${Number(r.toPrecision(r < 10 ? 2 : 3))}×`;
+/** Compares `x` with `y`: in percent within a factor of two, because a small difference is not "1×". */
+export function moreOrLess(x: number, y: number): string {
+  if (x === y) return 'the same';
+  const r = x / y;
+  if (r > 0.5 && r < 2) return `${pct(Math.abs(r - 1))} ${r > 1 ? 'more' : 'less'}`;
+  return r > 1 ? `${times(r)} as much` : `${times(1 / r)} less`;
+}

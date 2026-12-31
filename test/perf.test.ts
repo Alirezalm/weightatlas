@@ -133,6 +133,7 @@ const shape: Shape = {
   maxContext: 4096,
   kvPerToken: 5,
   kvBits: 16,
+  intermediate: null,
   kvHeads: 2,
   tied: false,
   windows: [Infinity, 100],
