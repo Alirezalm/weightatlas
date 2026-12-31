@@ -21,7 +21,12 @@ def empty(*_, **__):
 empty_like = randn = randn_like = mm = empty
 
 
+def init():
+    raise RuntimeError("The NVIDIA driver on your system is too old (found version 12060). Please update your GPU driver.")
+
+
 class cuda:
+    init = staticmethod(init)
     is_available = staticmethod(lambda: "FAKE_NO_GPU" not in os.environ)
     device_count = staticmethod(lambda: len(os.environ["CUDA_VISIBLE_DEVICES"].split(",")))
     mem_get_info = staticmethod(lambda i: (1e9 if i == 1 else 80e9, 80e9))

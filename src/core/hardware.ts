@@ -11,8 +11,9 @@ export interface Spec {
 export interface Gpu {
   index: number;
   name: string;
-  vendor: 'nvidia' | 'apple' /** Bytes the GPU can use. */;
-  memory: number;
+  vendor: 'nvidia' | 'apple';
+  /** Bytes the GPU can use. Null if the system does not say, which happens when the GPU shares the memory of the CPU. */
+  memory: number | null;
   cores?: number;
   uuid?: string;
   spec: Spec | null;
@@ -26,7 +27,7 @@ export interface GpuLive {
   index: number;
   util: number | null;
   memUtil: number | null;
-  memUsed: number;
+  memUsed: number | null;
   power: number | null;
   clock: number | null;
   temp: number | null;
@@ -87,8 +88,10 @@ export interface GpuBench {
   sweep?: [intensity: number, flops: number][];
   /** Bytes that the system recommends to use at most. */
   usable?: number;
+  /** Bytes of memory, as the benchmark program sees them. */
+  memory?: number;
   /** Just before the start: lowest utilization in percent, bytes in use, and the programs that use them. */
-  busy?: { util: number | null; memUsed: number; programs: string[] };
+  busy?: { util: number | null; memUsed: number | null; programs: string[] };
   /** Why there is no result. Then none of the numbers above is given. */
   problem?: string;
 }
@@ -123,7 +126,7 @@ export function parseBench(out: string): { gpus: GpuBench[]; disk?: number } {
     if (key === 'disk' && positive(Number(rest[0]))) disk = Number(rest[0]);
     else if (key === 'gpu' && /^\d+$/.test(rest[0])) gpus.push({ gpu: { index: Number(rest[0]) }, kernels: new Map() });
     else if (!now) continue;
-    else if (key === 'usable' && positive(Number(rest[0]))) now.gpu.usable = Number(rest[0]);
+    else if ((key === 'usable' || key === 'memory') && positive(Number(rest[0]))) now.gpu[key] = Number(rest[0]);
     else if (key === 'skip') now.gpu.problem = rest.join(' ');
     else if (key === 'run') {
       const id = rest.slice(0, 3).join(),
@@ -169,8 +172,9 @@ export const benchProblems = (m: Machine, b: Bench): string[] => [
 export function measuredSetup(m: Machine, b: Bench | null, count = Infinity): (Setup & { gpus: Gpu[] }) | null {
   const all = m.gpus
     .flatMap(gpu => {
-      const r = b?.gpus.find(x => x.index === gpu.index);
-      return r?.bandwidth ? [{ gpu, bandwidth: r.bandwidth.best, flops: r.flops?.best ?? null, usable: r.usable }] : [];
+      const r = b?.gpus.find(x => x.index === gpu.index),
+        memory = r?.usable ?? gpu.memory ?? r?.memory;
+      return r?.bandwidth && memory ? [{ gpu, bandwidth: r.bandwidth.best, flops: r.flops?.best ?? null, memory }] : [];
     })
     .sort((x, y) => y.bandwidth - x.bandwidth);
   if (!all.length) return null;
@@ -185,7 +189,7 @@ export function measuredSetup(m: Machine, b: Bench | null, count = Infinity): (S
     gpus: all.slice(0, count).map(x => x.gpu),
     bandwidth: top(all.map(x => x.bandwidth)),
     flops: all.every(x => x.flops !== null) ? top(all.map(x => x.flops!)) : null,
-    memory: top(all.map(x => x.usable ?? x.gpu.memory)),
+    memory: top(all.map(x => x.memory)),
   };
 }
 
@@ -275,7 +279,9 @@ export function parseNvidia(csv: string, fields: string[]): Record<string, strin
       );
     });
 }
-const n = (x: string | undefined): number | null => (x === undefined || Number.isNaN(Number(x)) ? null : Number(x));
+const n = (x: string | undefined): number | null => (x === undefined || Number.isNaN(Number(x)) ? null : Number(x)),
+  /** nvidia-smi states memory in MiB. */
+  mib = (x: string | undefined): number | null => (n(x) === null ? null : n(x)! * 2 ** 20);
 
 export function nvidiaGpus(csv: string, fields = NV_STATIC): { gpus: Gpu[]; driver?: string } {
   const list = parseNvidia(csv, fields);
@@ -289,7 +295,7 @@ export function nvidiaGpus(csv: string, fields = NV_STATIC): { gpus: Gpu[]; driv
         name: r.name ?? 'NVIDIA GPU',
         uuid: r.uuid,
         vendor: 'nvidia',
-        memory: (n(r['memory.total']) ?? 0) * 2 ** 20,
+        memory: mib(r['memory.total']),
         spec: nvidiaSpec(r.name ?? ''),
         maxClock: n(r['clocks.max.sm']) ?? undefined,
         maxMemClock: n(r['clocks.max.mem']) ?? undefined,
@@ -328,7 +334,7 @@ export function nvidiaLive(csv: string, fields = NV_LIVE): GpuLive[] {
       index: n(r.index) ?? i,
       util: n(r['utilization.gpu']),
       memUtil: n(r['utilization.memory']),
-      memUsed: (n(r['memory.used']) ?? 0) * 2 ** 20,
+      memUsed: mib(r['memory.used']),
       power: n(r['power.draw']),
       clock: n(r['clocks.sm']),
       temp: n(r['temperature.gpu']),

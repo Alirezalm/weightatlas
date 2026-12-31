@@ -116,6 +116,36 @@ test('several GPUs add up what each of them reached', () => {
   assert.equal(measuredSetup(machine(gpu(1)), b)!.bandwidth, 2e12);
 });
 
+test('the benchmark tells how much memory a GPU has if the system does not', () => {
+  const { gpus } = parseBench('gpu 0\nmemory 16402911232\nrun read 0 4e9 0.05'),
+    unknown = machine(gpu(0, { memory: null }));
+  assert.equal(measuredSetup(unknown, bench(...gpus))!.memory, 16402911232);
+  // What the system says counts, if it says something.
+  assert.equal(measuredSetup(machine(gpu(0)), bench(...gpus))!.memory, 80e9);
+  // Without either there is no limit, because nobody knows what fits.
+  assert.equal(measuredSetup(unknown, bench({ index: 0, bandwidth: steady(8e10) })), null);
+});
+
+test('CUDA finds the GPUs that are to be measured', async () => {
+  const dir = await mkdtemp(join(state, 'python-')),
+    asked = async (...uuids: string[]) =>
+      (
+        await torchBench(
+          uuids.map((uuid, index) => gpu(index, { uuid })),
+          dir,
+        )
+      ).trim();
+  process.env.WEIGHTATLAS_PYTHON = join(dir, 'python');
+  await writeFile(process.env.WEIGHTATLAS_PYTHON, '#!/bin/sh\necho "$CUDA_VISIBLE_DEVICES"', { mode: 0o755 });
+  try {
+    assert.equal(await asked('GPU-aaa', 'GPU-bbb'), 'GPU-aaa,GPU-bbb');
+    // The UUID of a Jetson as nvidia-smi prints it. With it, CUDA finds no GPU.
+    assert.equal(await asked('b1daf7fc-9537-5e5e-a079-0f55914fb847'), '0');
+  } finally {
+    delete process.env.WEIGHTATLAS_PYTHON;
+  }
+});
+
 test('a disturbed or outdated benchmark is reported', () => {
   const titles = (b: Bench, m = machine(gpu(0), gpu(1))) => machineAdvice(m, null, b).map(a => a.title),
     ok = { bandwidth: steady(3e12), flops: steady(8e14), busy: { util: 5, memUsed: 1e9, programs: [] } };
@@ -209,7 +239,10 @@ test('the benchmark finds PyTorch where the user has it, and runs no code from t
     process.env.PYTHONOPTIMIZE = '1';
     assert.match((await measure())[1].problem!, /^Less than 3 GB of its memory is free/);
     process.env.FAKE_NO_GPU = '1';
-    await assert.rejects(measure(), /^Error: PyTorch cannot use the GPU$/);
+    await assert.rejects(
+      measure(),
+      /^Error: PyTorch cannot use the GPU: The NVIDIA driver on your system is too old \(found version 12060\)$/,
+    );
     delete process.env.FAKE_NO_GPU;
     // The path of the interpreter can start at the current folder.
     await writeFile(join(model, 'python'), `#!/bin/sh\nexec python3 "$@"`, { mode: 0o755 });

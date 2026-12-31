@@ -92,18 +92,23 @@ for _ in 1...3 {
 `;
 
 const TORCH = `
-import time, torch
-if not torch.cuda.is_available(): raise SystemExit("PyTorch cannot use the GPU")
+import math, time, torch
+if not torch.cuda.is_available():
+    try: torch.cuda.init(); why = ""
+    except Exception as e: why = ": " + str(e).split(". ")[0]
+    raise SystemExit("PyTorch cannot use the GPU" + why)
+def seconds(f, repeat):
+    torch.cuda.synchronize(); s = time.perf_counter()
+    for _ in range(repeat): f()
+    torch.cuda.synchronize(); return (time.perf_counter() - s) / repeat
 # Prints the operations, the bytes, and the seconds of each run. The first run pays for setup and rising clocks, so it is left out.
-def run(kernel, ops, size, f, n, repeat=1):
-    t = []
-    for _ in range(n + 1):
-        torch.cuda.synchronize(); s = time.perf_counter()
-        for _ in range(repeat): f()
-        torch.cuda.synchronize(); t.append((time.perf_counter() - s) / repeat)
-    print("run", kernel, ops, size, *t[1:], flush=True)
+# Short operations are repeated within a run. From 20 ms on, the time for starting them does not matter any more.
+def run(kernel, ops, size, f, n, most=1):
+    seconds(f, 1); repeat = max(1, min(most, math.ceil(0.02 / max(seconds(f, 1), 1e-9))))
+    print("run", kernel, ops, size, *[seconds(f, repeat) for _ in range(n)], flush=True)
 def measure(dev):
-    free, _ = torch.cuda.mem_get_info(dev)
+    free, total = torch.cuda.mem_get_info(dev)
+    print("memory", total, flush=True)
     if free < 3e9: raise Exception("Less than 3 GB of its memory is free. Stop the server that uses it and measure again.")
     n, k, N = int(min(4e9, free * 0.3)) // 4, 8192, 16384
     # Before Ampere, GPUs only emulate BF16, and vLLM uses FP16 there.
@@ -225,10 +230,11 @@ async function busyNow(gpus: Gpu[]): Promise<Map<number, GpuBench['busy']>> {
         {
           // The first reading can still contain an earlier benchmark. A program that keeps the GPU busy is in all of them.
           util: util.length ? Math.min(...util) : null,
-          memUsed: live.at(-1)?.memUsed ?? 0,
+          memUsed: live.at(-1)?.memUsed ?? null,
           programs: apps
             .map(l => l.split(',').map(x => x.trim()))
-            .filter(([uuid]) => uuid && uuid === g.uuid)
+            // A Jetson always lists one program without a name, even if none is running.
+            .filter(([uuid, name]) => uuid && uuid === g.uuid && name !== '[N/A]')
             // In a container, programs outside of it have no name but one like "[Not Found]".
             .map(
               ([, name, used]) =>
@@ -246,7 +252,8 @@ export async function torchBench(gpus: Gpu[], dir: string): Promise<string> {
     given = process.env.WEIGHTATLAS_PYTHON ?? 'python3',
     python = given.includes('/') ? resolve(given) : given,
     // PyTorch numbers the GPUs in the order of this list. The indices of nvidia-smi only mean the same with this device order.
-    only = `CUDA_VISIBLE_DEVICES=${gpus.map(g => g.uuid ?? g.index)}`;
+    // On a Jetson, the UUID has no "GPU-" in front, and CUDA does not find the GPU by it.
+    only = `CUDA_VISIBLE_DEVICES=${gpus.map(g => (g.uuid?.startsWith('GPU-') ? g.uuid : g.index))}`;
   await writeFile(src, TORCH);
   // PyTorch can be on PYTHONPATH. An empty entry in it means the current folder, and Python would run what a model contains.
   return run('env', ['CUDA_DEVICE_ORDER=PCI_BUS_ID', only, python, src], 120000 + 30000 * gpus.length, dir);

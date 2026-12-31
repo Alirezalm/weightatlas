@@ -49,7 +49,39 @@ async function smi(fields: string[]): Promise<{ csv: string; fields: string[] }>
 }
 
 let nvFields = NV_LIVE,
-  hasNvidia = false;
+  hasNvidia = false,
+  jetson: JetsonFiles | null = null;
+
+/** Where the kernel states what nvidia-smi does not know on a Jetson. */
+interface JetsonFiles {
+  load: string;
+  clock: string;
+  temp: string | null;
+}
+async function jetsonFiles(): Promise<{ files: JetsonFiles; maxClock?: number } | null> {
+  const freq = '/sys/class/devfreq',
+    zones = '/sys/class/thermal',
+    // Such as 17000000.gpu, or 17000000.gv11b with the name of the chip on older ones.
+    gpu = (await readdir(freq).catch(() => [])).find(x => /\.(gpu|g[a-z]\d\db)$/.test(x));
+  if (!gpu) return null;
+  let temp: string | null = null;
+  for (const z of await readdir(zones).catch(() => []))
+    if (/^gpu-therm/i.test(await text(`${zones}/${z}/type`))) temp = `${zones}/${z}/temp`;
+  return {
+    files: { load: `${freq}/${gpu}/device/load`, clock: `${freq}/${gpu}/cur_freq`, temp },
+    maxClock: Number(await text(`${freq}/${gpu}/max_freq`)) / 1e6 || undefined,
+  };
+}
+/** Adds what the kernel knows to a reading of nvidia-smi. The load is in tenths of a percent, the others in Hz and 0.001 °C. */
+async function jetsonLive(g: GpuLive, f: JetsonFiles): Promise<GpuLive> {
+  const [util, clock, temp] = await Promise.all(
+    [f.load, f.clock, f.temp].map(async (p, i) => {
+      const v = p && (await text(p));
+      return v ? Number(v) / [10, 1e6, 1000][i] : null;
+    }),
+  );
+  return { ...g, util: g.util ?? util, clock: g.clock ?? clock, temp: g.temp ?? temp };
+}
 
 export async function readMachine(): Promise<Machine> {
   const mac = platform() === 'darwin',
@@ -62,6 +94,12 @@ export async function readMachine(): Promise<Machine> {
   if (nv) {
     const { gpus, driver } = nvidiaGpus(nv.csv, nv.fields);
     hasNvidia = gpus.length > 0;
+    if (base.memory.unified && gpus.length === 1) {
+      const found = await jetsonFiles();
+      gpus[0].memory ??= base.memory.total;
+      gpus[0].maxClock ??= found?.maxClock;
+      jetson = found?.files ?? null;
+    }
     base.gpus.push(...gpus);
     base.topology = gpus.length > 1 ? parseTopology(await tryRun('nvidia-smi', ['topo', '-m'])) : null;
     if (driver) base.software.push(['NVIDIA driver', driver]);
@@ -165,7 +203,7 @@ async function macMachine(notes: string[]): Promise<Machine> {
 }
 
 async function linuxMachine(notes: string[]): Promise<Machine> {
-  const [info, mem, osr, governor, nodes, nets, ibs, maxMem, maxCpu] = await Promise.all([
+  const [info, mem, osr, governor, nodes, nets, ibs, maxMem, maxCpu, chip, model] = await Promise.all([
     text('/proc/cpuinfo'),
     text('/proc/meminfo'),
     text('/etc/os-release'),
@@ -175,6 +213,8 @@ async function linuxMachine(notes: string[]): Promise<Machine> {
     readdir('/sys/class/infiniband').catch(() => []),
     text('/sys/fs/cgroup/memory.max'),
     text('/sys/fs/cgroup/cpu.max'),
+    text('/proc/device-tree/compatible'),
+    text('/proc/device-tree/model'),
   ]);
   const cpu = parseCpuinfo(info),
     total = parseMeminfo(mem).MemTotal ?? totalmem();
@@ -233,9 +273,10 @@ async function linuxMachine(notes: string[]): Promise<Machine> {
     notes,
     gpus: [],
     nics: nics.sort((a, b) => Number(b.up) - Number(a.up)),
-    software: [['Kernel', release()]],
+    software: [...(model ? [['Machine', model.replaceAll('\0', '')] as [string, string]] : []), ['Kernel', release()]],
     shm,
-    memory: { total, unified: false, limit: Number(maxMem) < total ? Number(maxMem) || undefined : undefined },
+    // In the chips of a Jetson, CPU and GPU share the memory.
+    memory: { total, unified: chip.includes('nvidia,tegra'), limit: Number(maxMem) < total ? Number(maxMem) || undefined : undefined },
     cpu: {
       ...cpu,
       clusters: [],
@@ -275,7 +316,7 @@ async function sample(): Promise<Live> {
     net: Live['net'] = {};
   const nv = hasNvidia
     ? run('nvidia-smi', [`--query-gpu=${nvFields.join(',')}`, '--format=csv,noheader,nounits']).then(
-        s => nvidiaLive(s, nvFields),
+        s => Promise.all(nvidiaLive(s, nvFields).map(g => (jetson ? jetsonLive(g, jetson) : g))),
         () => [],
       )
     : Promise.resolve([]);
