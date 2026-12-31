@@ -62,7 +62,7 @@ To support another architecture:
 
 1. Store the config and tensor names of a published model with `test/models/fetch.ts`. The tests of all supported models then include it.
 2. Add the adapter. Take the default values and the rules for the layers from the source code of Hugging Face Transformers, not from memory.
-3. Add the numbers that the authors state to `test/arch.test.ts`, and the name to the limitations in `README.md`.
+3. Add the numbers that the authors state to `test/arch.test.ts`, and the name to the supported architectures in `README.md`.
 
 ## Workflow
 
@@ -70,7 +70,7 @@ To support another architecture:
 2. For a bug, first write a test that fails because of it.
 3. Make the change. Keep unrelated cleanup out of it.
 4. Run `npm run lint`, `npm run build`, `npm test`, and `npm run test:browser`. For UI changes, also open the built app and check the page.
-5. Update `README.md` in the same change if behavior, commands, or limitations changed. Run every command you document.
+5. Update `README.md` in the same change if behavior, commands, or limitations changed, and `docs/methods.md` if a calculation changed. Run every command you document.
 6. Commit and push only when asked. CI runs the same four commands on Linux and macOS, with Node.js 22.18 and 24.
 
 If `PLAN.md` exists in the root folder, it is the local work plan. Read it before starting a task and tick off finished items. It is ignored by Git and must stay that way.

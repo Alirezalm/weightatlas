@@ -18,7 +18,7 @@ import { findFiles, isModelFile, shortestEnds } from './fs-source.ts';
 import { makeServer } from './server.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const HELP = `Weight Atlas: inspect .safetensors checkpoints, estimate inference cost, and compare with a running server.
+const HELP = `Weight Atlas: inspect .safetensors checkpoints, measure this machine, and calculate how fast a model could run on it.
 
 Usage
   weightatlas [folder or file ...]          open the app (default: your Hugging Face cache)
