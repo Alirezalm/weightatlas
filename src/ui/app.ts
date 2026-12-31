@@ -3,14 +3,14 @@ import type { Cost } from '../core/cost.ts';
 import { byName, groupModels, recognisable, tellApart, type FoundFile, type ModelEntry } from '../core/discover.ts';
 import { findFindings, type Finding, type Severity } from '../core/findings.ts';
 import { METRICS, metricById, metricRange, type Metric } from '../core/metrics.ts';
-import { loadModel, matchTensors, type Model, type Tensor } from '../core/model.ts';
+import { cells, loadModel, matchTensors, sizeOf, type Model, type Tensor } from '../core/model.ts';
 import type { DiffStats, Stats } from '../core/scan.ts';
 import { structure, type Structure } from '../core/structure.ts';
 import { cacheGet, cachePut } from './cache.ts';
 import { Cancelled, Pool } from './pool.ts';
 
 export type View = 'atlas' | 'map' | 'depth' | 'findings' | 'table' | 'versus';
-export type Section = 'models' | 'hardware' | 'speed' | 'server';
+export type Section = 'models' | 'hardware' | 'speed';
 export interface Compare {
   model: Model;
   pairs: Map<string, Tensor>;
@@ -18,7 +18,7 @@ export interface Compare {
 }
 
 /** Bump when Stats or DiffStats change shape or meaning. */
-const CACHE = 'v3';
+const CACHE = 'v6';
 
 class App {
   entries: ModelEntry[] = [];
@@ -116,7 +116,7 @@ class App {
       this.metric && this.model
         ? metricRange(
             this.metric,
-            this.model.tensors.map(t => ({ value: this.value(t), weight: t.params })),
+            this.model.tensors.map(t => ({ value: this.value(t), weight: sizeOf(t) })),
           )
         : [0, 1]);
   }
@@ -206,7 +206,7 @@ class App {
       group: 'scan',
       into: this.stats,
       alive: () => gen === this.gen,
-      items: model.tensors.filter(t => t.kind !== 'opaque' && t.params > 0),
+      items: model.tensors.filter(t => t.kind !== 'opaque' && cells(t) > 0),
       job: t => this.pool.run({ type: 'scan', ref: t.ref }, 'scan'),
     });
     if (gen === this.gen) {

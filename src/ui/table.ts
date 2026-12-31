@@ -1,6 +1,6 @@
 /** Every tensor and number as a sortable table. Only visible rows are in the DOM. */
 import { bytes, shape } from '../core/format.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 
@@ -22,7 +22,7 @@ export class TableView {
     return [
       { id: 'name', label: 'Tensor', get: (t: Tensor): string | number => t.name, show: (t: Tensor) => t.name },
       { id: 'dtype', label: 'Type', get: (t: Tensor) => t.dtype, show: (t: Tensor) => t.dtype },
-      { id: 'shape', label: 'Shape', get: (t: Tensor) => t.params, show: (t: Tensor) => shape(t.shape) },
+      { id: 'shape', label: 'Shape', get: cells, show: (t: Tensor) => shape(t.shape) },
       { id: 'bytes', label: 'Size', get: (t: Tensor) => t.bytes, show: (t: Tensor) => bytes(t.bytes) },
       ...app.metrics
         .filter(m => m.id !== 'params' && !(m.cost && typeof app.costs === 'string'))

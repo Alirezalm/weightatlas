@@ -1,12 +1,12 @@
-/** Under the map: change the load or the hardware and see what one step reads, how fast it can be, and why. */
+/** Under the map: change the load and see what one step reads, how fast it can be, and why. */
 import { insights, readParts } from '../core/cost.ts';
 import { bytes, count } from '../core/format.ts';
 import { estimate } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
-import { duration } from './hardware.ts';
+import { duration, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
-import { gpuSelect, hardware, loadNow, precision, put, shapeNow, slider } from './scenario.ts';
+import { bound, gpuCount, hardware, loadNow, onlyMemory, precision, put, shapeNow, slider, st, ttft } from './scenario.ts';
 import { rateText } from './speed.ts';
 
 const controls = h('div', { class: 'whatif-controls' }),
@@ -24,13 +24,22 @@ export function readBar(parts: ReturnType<typeof readParts>, scale: number): HTM
   );
 }
 export const readKeys = (parts: ReturnType<typeof readParts>): HTMLElement => {
-  const total = parts.reduce((a, p) => a + p.bytes, 0);
+  const total = parts.reduce((a, p) => a + p.bytes, 0),
+    { cache } = loadNow();
   return h(
     'div',
     { class: 'keys' },
     parts
       .filter(p => p.bytes >= total * 0.002)
-      .map(p => h('span', {}, h('i', { class: `p-${p.id}` }), `${p.label} `, h('b', { class: 'num' }, bytes(p.bytes)))),
+      .map(p =>
+        h(
+          'span',
+          {},
+          h('i', { class: `p-${p.id}` }),
+          `${p.label}${p.id === 'kv' && cache !== 'stored' ? `, ${cache}-bit` : ''} `,
+          h('b', { class: 'num' }, bytes(p.bytes)),
+        ),
+      ),
   );
 };
 
@@ -38,7 +47,8 @@ let key = '';
 export function renderControls(): void {
   void box.load();
   if (controls.querySelector('input[type=range]:active')) return;
-  const now = JSON.stringify([loadNow(), hardware()?.name, box.machine?.gpus[0]?.name]);
+  const gpus = gpuCount('w-gpus'),
+    now = JSON.stringify([loadNow(), gpus?.textContent, st.gpus]);
   if (now === key) return;
   key = now;
   const act = document.activeElement?.id;
@@ -46,7 +56,7 @@ export function renderControls(): void {
     h('div', { class: 'field' }, h('span', { class: 'muted' }, 'Weight precision'), precision()),
     slider('prompt', 'w-'),
     slider('users', 'w-'),
-    h('label', { class: 'field' }, h('span', { class: 'muted' }, 'GPU'), gpuSelect('w-hw')),
+    gpus ?? '',
   );
   if (act?.startsWith('w-')) document.getElementById(act)?.focus();
 }
@@ -82,33 +92,20 @@ export function renderWhatIf(versus: boolean): void {
             stat(
               e.fits ? `${rateText(e.perUser)} tok/s` : 'Does not fit',
               e.fits
-                ? 'per request, TTFT included, upper bound'
+                ? `per request, TTFT included, ${bound('upper', e)}`
                 : e.room <= 0
                   ? 'weights exceed GPU memory'
-                  : `max. concurrency ${e.maxUsers}`,
+                  : `at most ${e.maxUsers} at the same time`,
             ),
-            e.fits
-              ? stat(
-                  e.prefill === null ? '–' : duration(e.prefill),
-                  e.prefill === null ? 'TTFT: run the benchmark in Hardware' : 'TTFT, lower bound',
-                )
-              : null,
-            e.fits ? stat(count(e.maxUsers), 'max. concurrency') : null,
+            e.fits ? stat(e.prefill === null ? '–' : duration(e.prefill), ttft(e)) : null,
+            e.fits ? stat(count(e.maxUsers), 'max. concurrency, upper bound') : null,
           )
-        : h(
-            'p',
-            { class: 'muted' },
-            box.error
-              ? 'Select a GPU to estimate throughput.'
-              : box.machine
-                ? 'No bandwidth figure for this GPU. Run the benchmark or select another one.'
-                : 'Reading the hardware…',
-          ),
+        : noSpeed(),
       hw
         ? h(
             'ul',
             { class: 'whatif-why' },
-            insights(s, hw.setup, l).map(x => h('li', {}, x)),
+            [e && onlyMemory(e, s, l), ...insights(s, hw.setup, l)].map(x => x && h('li', {}, x)),
           )
         : null,
     ),

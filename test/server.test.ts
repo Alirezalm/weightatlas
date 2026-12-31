@@ -121,6 +121,31 @@ test('finds the models of several folders and files, each of them once', async (
   }
 });
 
+test('a file that is given directly is read with the config.json next to it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wa-')),
+    at = (name: string) => join(dir, name);
+  for (const folder of ['one', 'two', 'none']) await mkdir(at(folder));
+  for (const file of ['one/model.safetensors', 'one/config.json', 'one/model.safetensors.index.json', 'none/c.safetensors'])
+    await writeFile(at(file), file);
+  for (const file of ['two/a.safetensors', 'two/b.safetensors', 'two/config.json']) await writeFile(at(file), file);
+  const find = async (...paths: string[]) => {
+    const files = await findFiles(paths.map(at));
+    assert.equal(new Set(files.map(f => f.path)).size, files.length, 'every file is listed once');
+    return groupModels(files).map(m => [m.name, m.config && files.find(f => f.desc === m.config)?.path, m.index?.name]);
+  };
+  try {
+    assert.deepEqual(await find('one/model.safetensors'), [['model', 'one/config.json', undefined]]);
+    assert.deepEqual(await find('two/a.safetensors', 'two/b.safetensors'), [
+      ['a', 'two/config.json', undefined],
+      ['b', 'two/config.json', undefined],
+    ]);
+    assert.deepEqual(await find('none/c.safetensors'), [['c', undefined, undefined]]);
+    assert.deepEqual(await find('one/model.safetensors', 'one'), [['one', 'one/config.json', 'model.safetensors.index.json']]);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
 test('results of one file are never reused for another', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wa-')),
     path = (name: string) => join(dir, name, 'model.safetensors');

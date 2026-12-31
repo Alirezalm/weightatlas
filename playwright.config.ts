@@ -19,8 +19,8 @@ export default defineConfig({
     command: 'node dist/cli.mjs --no-open --port 0',
     // The link holds a random token, so the tests have to read it. They get it as process.env.APP_LINK.
     wait: { stdout: /running at (?<app_link>\S+)/ },
-    // An empty cache folder, so the tests never depend on the models of this machine.
-    env: { HF_HUB_CACHE: '/nonexistent' },
+    // Empty folders, so the tests never depend on the models and the benchmark of this machine.
+    env: { HF_HUB_CACHE: '/nonexistent', XDG_STATE_HOME: '/nonexistent' },
     reuseExistingServer: false,
   },
 });

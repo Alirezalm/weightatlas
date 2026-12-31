@@ -16,12 +16,11 @@ export interface Spectrum {
   stableRank: number;
   /** Directions needed for 90% of the energy. */
   rank90: number;
-  /** Largest singular value expected from random noise of the same size and variance. */
-  noiseEdge: number;
+  /** Directions that random noise does not reach, see noiseLimit. */
   aboveNoise: number;
 }
 
-/** Reads every value. A sample of the long side would have another noise edge and other ranks than the whole matrix. */
+/** Reads every value. A sample of the long side would have other ranks than the whole matrix. */
 export async function computeSpectrum(a: TensorRef, b: TensorRef | null, block = BLOCK): Promise<Spectrum> {
   const { rows, cols } = a,
     n = Math.min(rows, cols),
@@ -34,33 +33,52 @@ export async function computeSpectrum(a: TensorRef, b: TensorRef | null, block =
   const most = Math.max(1, Math.floor(block / n)),
     size = Math.min(long, tall ? Math.min(step, most) : most),
     side = Math.ceil(n / 4) * 4, // Rows of zeros at the end, because the products are made four rows at a time.
-    vec = new Float32Array(side * size),
-    products = new Float64Array(side * side);
+    vec = new Float32Array(side * size);
   let bad = 0;
-  for (let from = 0; from < long; from += size) {
-    const to = Math.min(long, from + size),
-      [first, last] = tall ? [from, to] : [0, rows];
-    if (to - from < size) vec.fill(0);
-    for (let r0 = first; r0 < last; r0 += step) {
-      const r1 = Math.min(last, r0 + step),
-        [x, y] = await Promise.all([readRows(a, r0, r1), b ? readRows(b, r0, r1) : null]);
-      for (let r = r0; r < r1; r++) {
-        const row = (r - r0) * cols;
-        for (let c = tall ? 0 : from; c < (tall ? cols : to); c++) {
-          const v = y ? x[row + c] - y[row + c] : x[row + c];
-          if (v - v !== 0) bad++;
-          vec[tall ? c * size + r - from : r * size + c - from] = v;
+  const eachPart = async (use: () => void): Promise<void> => {
+    for (let from = 0; from < long; from += size) {
+      const to = Math.min(long, from + size),
+        [first, last] = tall ? [from, to] : [0, rows];
+      if (to - from < size) vec.fill(0);
+      for (let r0 = first; r0 < last; r0 += step) {
+        const r1 = Math.min(last, r0 + step),
+          [x, y] = await Promise.all([readRows(a, r0, r1), b ? readRows(b, r0, r1) : null]);
+        for (let r = r0; r < r1; r++) {
+          const row = (r - r0) * cols;
+          for (let c = tall ? 0 : from; c < (tall ? cols : to); c++) {
+            const v = y ? x[row + c] - y[row + c] : x[row + c];
+            if (v - v !== 0) bad++;
+            vec[tall ? c * size + r - from : r * size + c - from] = v;
+          }
         }
       }
+      use();
     }
-    addProducts(products, vec, side, size);
-  }
-  if (bad) throw new Error(`${plural(bad, 'value')} ${bad > 1 ? 'are' : 'is'} NaN or infinity, so the matrix has no singular values`);
-  const g = new Float64Array(n * n);
-  for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) g[i * n + j] = g[j * n + i] = products[i * side + j];
+  };
 
-  const eig = symmetricEigenvalues(g, n).sort().reverse();
-  const values = Float64Array.from(eig, v => Math.sqrt(Math.max(0, v)));
+  // Noise in large rows or columns would pass as structure. Scaling both to the same size keeps the rank, but makes such
+  // noise even. The sizes depend on each other: these are the ones of the short side, with the long side already scaled.
+  const energies = new Float64Array(n),
+    filled = { long: 0, short: 0 };
+  await eachPart(() => {
+    filled.long += scaleLongSide(vec, size, null);
+    for (let i = 0; i < n; i++) for (let k = i * size; k < (i + 1) * size; k++) energies[i] += vec[k] * vec[k];
+  });
+  if (bad) throw new Error(`${plural(bad, 'value')} ${bad > 1 ? 'are' : 'is'} NaN or infinity, so the matrix has no singular values`);
+  filled.short = energies.filter(e => e > 0).length;
+
+  const products = new Float64Array(side * side),
+    scaled = new Float64Array(side * side);
+  await eachPart(() => {
+    addProducts(products, vec, side, size);
+    scaleLongSide(vec, size, energies);
+    addProducts(scaled, vec, side, size);
+  });
+
+  const values = eigenvalues(products, side, n, () => 1).map(v => Math.sqrt(Math.max(0, v))),
+    lengths = Float64Array.from(energies, (_, i) => Math.sqrt(scaled[i * side + i])),
+    limit = noiseLimit(filled.long, filled.short) / filled.long,
+    aboveNoise = eigenvalues(scaled, side, n, (i, j) => lengths[i] * lengths[j] || 1).filter(v => v > limit).length;
   const energy = values.reduce((s, v) => s + v * v, 0);
   let entropy = 0,
     cum = 0,
@@ -73,15 +91,49 @@ export async function computeSpectrum(a: TensorRef, b: TensorRef | null, block =
       rank90++;
     }
   }
-  const noiseEdge = Math.sqrt(energy / (rows * cols)) * (Math.sqrt(rows) + Math.sqrt(cols));
   return {
     values,
     effectiveRank: energy ? Math.exp(entropy) : 0,
     stableRank: energy ? energy / values[0] ** 2 : 0,
     rank90,
-    noiseEdge,
-    aboveNoise: values.filter(v => v > noiseEdge * 1.02).length,
+    aboveNoise,
   };
+}
+
+/**
+ * The square of the largest singular value stays below this in 99.9% of all matrices of independent noise with a
+ * variance of one: the edge of Marchenko and Pastur, plus how far the law of Tracy and Widom lets it vary.
+ */
+function noiseLimit(rows: number, cols: number): number {
+  const r = Math.sqrt(rows - 0.5),
+    c = Math.sqrt(cols - 0.5);
+  return (r + c) ** 2 + 3.2724 * (r + c) * (1 / r + 1 / c) ** (1 / 3);
+}
+
+/**
+ * Gives every index of the long side the same energy over all vectors. The vectors are first divided by the square root
+ * of their own `energies`, if these are known, so that a large one does not count more. Returns how many are not zero.
+ */
+function scaleLongSide(vec: Float32Array, size: number, energies: Float64Array | null): number {
+  const sums = new Float64Array(size),
+    factor = (i: number) => (energies ? (energies[i] > 0 ? 1 / Math.sqrt(energies[i]) : 0) : 1);
+  for (let i = 0; i * size < vec.length; i++) {
+    const f = factor(i);
+    for (let k = 0, p = i * size; k < size; k++, p++) sums[k] += (vec[p] * f) ** 2;
+  }
+  const scale = sums.map(s => (s > 0 ? 1 / Math.sqrt(s) : 0));
+  for (let i = 0; i * size < vec.length; i++) {
+    const f = factor(i);
+    for (let k = 0, p = i * size; k < size; k++, p++) vec[p] *= f * scale[k];
+  }
+  return sums.reduce((n, s) => n + (s > 0 ? 1 : 0), 0);
+}
+
+/** Eigenvalues of the first `n` rows and columns of `lower`, each value divided by `by`. Descending. */
+function eigenvalues(lower: Float64Array, side: number, n: number, by: (i: number, j: number) => number): Float64Array {
+  const g = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) g[i * n + j] = g[j * n + i] = lower[i * side + j] / by(i, j);
+  return symmetricEigenvalues(g, n).sort().reverse();
 }
 
 /**

@@ -10,6 +10,7 @@ const BYTES: Record<string, [bytes: number, kind: DtypeKind]> = {
   BF16: [2, 'float'],
   F8_E4M3: [1, 'float'],
   F8_E5M2: [1, 'float'],
+  F8_E8M0: [1, 'float'],
   I64: [8, 'int'],
   U64: [8, 'int'],
   I32: [4, 'int'],
@@ -46,6 +47,19 @@ function e4m3(b: number): number {
   return e === 0 ? s * (m / 8) * 2 ** -6 : s * (1 + m / 8) * 2 ** (e - 7);
 }
 
+/** The value of each byte. Powers of two have no sign, so only scales are stored that way. */
+const BYTE_VALUES: Record<string, (b: number) => number> = {
+  F8_E4M3: e4m3,
+  F8_E5M2: b => halfTable()[b << 8],
+  F8_E8M0: b => (b === 255 ? NaN : 2 ** (b - 127)),
+};
+const byteTables = new Map<string, Float32Array>();
+function byteTable(dtype: string): Float32Array {
+  let t = byteTables.get(dtype);
+  if (!t) byteTables.set(dtype, (t = Float32Array.from({ length: 256 }, (_, b) => BYTE_VALUES[dtype](b))));
+  return t;
+}
+
 /**
  * Decode a buffer. Types that fit exactly in float32 decode to Float32Array;
  * wider ones use Float64Array so nothing overflows into a false infinity.
@@ -70,10 +84,13 @@ export function decode(dtype: string, buf: ArrayBuffer): Values {
       return out;
     }
     case 'F8_E4M3':
-      return Float32Array.from(new Uint8Array(buf), e4m3);
-    case 'F8_E5M2': {
-      const t = halfTable();
-      return Float32Array.from(new Uint8Array(buf), b => t[b << 8]);
+    case 'F8_E5M2':
+    case 'F8_E8M0': {
+      const src = new Uint8Array(buf),
+        out = new Float32Array(src.length),
+        t = byteTable(dtype);
+      for (let i = 0; i < src.length; i++) out[i] = t[src[i]];
+      return out;
     }
     case 'I32':
       return Float64Array.from(new Int32Array(buf));

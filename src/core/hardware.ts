@@ -1,10 +1,12 @@
 /** What a machine is made of, and parsers for the tools that describe it. No I/O here. */
+import type { Setup } from './perf.ts';
 
+/** What the vendor states. It is only shown next to a measurement, to tell whether that is plausible. Estimates never use it. */
 export interface Spec {
-  /** Bytes per second. */ bandwidth: number /** Dense FP16/BF16 operations per second; null when the vendor does not state it. */;
+  /** Bytes per second. */
+  bandwidth: number;
+  /** Dense FP16/BF16 operations per second; null when the vendor does not state it. */
   flops: number | null;
-  memory?: number;
-  note?: string;
 }
 export interface Gpu {
   index: number;
@@ -12,6 +14,7 @@ export interface Gpu {
   vendor: 'nvidia' | 'apple' /** Bytes the GPU can use. */;
   memory: number;
   cores?: number;
+  uuid?: string;
   spec: Spec | null;
   maxClock?: number;
   maxMemClock?: number;
@@ -68,55 +71,143 @@ export interface Live {
   net: Record<string, { rx: number; tx: number }>;
   thermal: string | null;
 }
-export interface Bench {
-  gpuBandwidth?: number;
-  gpuFlops?: number;
-  gpuUsable?: number;
-  /** Measured roofline of one GPU: operational intensity in FLOP per byte, and FLOPS reached there. */
+/** What the runs of one kernel reached. The best one is the limit, because something held back every slower one. */
+export interface Measured {
+  best: number;
+  median: number;
+  runs: number;
+}
+export interface GpuBench {
+  index: number;
+  /** Bytes per second. */
+  bandwidth?: Measured;
+  /** FP16 or BF16 operations per second. */
+  flops?: Measured;
+  /** Points along the roofline: operational intensity in FLOP per byte, and FLOPS reached there. */
   sweep?: [intensity: number, flops: number][];
+  /** Bytes that the system recommends to use at most. */
+  usable?: number;
+  /** Just before the start: lowest utilization in percent, bytes in use, and the programs that use them. */
+  busy?: { util: number | null; memUsed: number; programs: string[] };
+  /** Why there is no result. Then none of the numbers above is given. */
+  problem?: string;
+}
+export interface Bench {
+  at: number;
+  /** See `gpuSoftware`. */
+  software: string;
+  gpus: GpuBench[];
   cpuBandwidth?: number;
   disk?: number;
-  at: number;
   notes: string[];
 }
+function median(v: number[]): number {
+  const s = [...v].sort((a, b) => a - b),
+    i = (s.length - 1) / 2;
+  return (s[Math.floor(i)] + s[Math.ceil(i)]) / 2;
+}
+/** What can change the speed of the same GPU: its driver, or the system that contains the driver. */
+export const gpuSoftware = (m: Machine): string => m.software.find(([k]) => k === 'NVIDIA driver')?.join(' ') ?? m.os;
 
-/** Output of the GPU benchmark programs: "name value" lines, and one "sweep intensity flops" line per batch size. */
-export function parseBench(out: string): {
-  bandwidth?: number;
-  flops?: number;
-  usable?: number;
-  disk?: number;
-  sweep?: [number, number][];
-} {
-  const lines = out
-    .split('\n')
-    .map(l => l.trim().split(/\s+/))
-    .filter(p => p.length > 1 && p.slice(1).every(v => Number(v) > 0 && Number.isFinite(Number(v))));
-  const sweep = lines.filter(p => p[0] === 'sweep' && p.length === 3).map(p => [Number(p[1]), Number(p[2])] as [number, number]);
-  return { ...Object.fromEntries(lines.filter(p => p.length === 2).map(([k, v]) => [k, Number(v)])), ...(sweep.length ? { sweep } : {}) };
+/**
+ * Output of the GPU benchmark programs. After "gpu <index>" comes one line "run <kernel> <operations> <bytes> <seconds> ..." for
+ * every round of a kernel, or "skip <reason>".
+ */
+export function parseBench(out: string): { gpus: GpuBench[]; disk?: number } {
+  const gpus: { gpu: GpuBench; kernels: Map<string, { ops: number; bytes: number; seconds: number[] }> }[] = [],
+    positive = (x: number) => x > 0 && Number.isFinite(x);
+  let disk: number | undefined;
+  for (const line of out.split('\n')) {
+    const [key, ...rest] = line.trim().split(/\s+/),
+      now = gpus.at(-1);
+    if (key === 'disk' && positive(Number(rest[0]))) disk = Number(rest[0]);
+    else if (key === 'gpu' && /^\d+$/.test(rest[0])) gpus.push({ gpu: { index: Number(rest[0]) }, kernels: new Map() });
+    else if (!now) continue;
+    else if (key === 'usable' && positive(Number(rest[0]))) now.gpu.usable = Number(rest[0]);
+    else if (key === 'skip') now.gpu.problem = rest.join(' ');
+    else if (key === 'run') {
+      const id = rest.slice(0, 3).join(),
+        [ops, bytes, ...seconds] = rest.slice(1).map(Number);
+      if (!now.kernels.has(id)) now.kernels.set(id, { ops, bytes, seconds: [] });
+      now.kernels.get(id)!.seconds.push(...seconds.filter(positive));
+    }
+  }
+  for (const { gpu, kernels } of gpus) {
+    const done = [...kernels.values()].filter(k => k.seconds.length),
+      measured = (what: 'ops' | 'bytes') =>
+        done
+          .filter(k => k[what] > 0)
+          .map((k): Measured => {
+            const speeds = k.seconds.map(t => k[what] / t);
+            return { best: Math.max(...speeds), median: median(speeds), runs: speeds.length };
+          })
+          .sort((a, b) => b.best - a.best)[0] as Measured | undefined;
+    if (!done.length) gpu.problem ??= 'The benchmark printed no results.';
+    // A few runs before a failure are not enough to call the best one a limit.
+    if (gpu.problem) continue;
+    gpu.bandwidth = measured('bytes');
+    gpu.flops = measured('ops');
+    // Only the kernels of the sweep state both. For each batch size, libraries favor one side of the product.
+    const sweep = new Map<number, number>();
+    for (const k of done)
+      if (k.ops > 0 && k.bytes > 0) sweep.set(k.ops / k.bytes, Math.max(sweep.get(k.ops / k.bytes) ?? 0, k.ops / Math.min(...k.seconds)));
+    if (sweep.size) gpu.sweep = [...sweep].sort((a, b) => a[0] - b[0]);
+  }
+  return { gpus: gpus.map(g => g.gpu), disk };
+}
+
+/** Less than this is read too fast to tell the speed. */
+export const DISK_MIN = 100e6;
+
+/** Sentences on what could not be measured. */
+export const benchProblems = (m: Machine, b: Bench): string[] => [
+  ...b.gpus.flatMap(g => (g.problem ? [m.gpus.length > 1 ? `GPU ${g.index}: ${g.problem}` : g.problem] : [])),
+  ...b.notes,
+];
+
+/** What the GPUs of a machine reach together: the sum of what each of them reached. Null until one has been measured. */
+export function measuredSetup(m: Machine, b: Bench | null, count = Infinity): (Setup & { gpus: Gpu[] }) | null {
+  const all = m.gpus
+    .flatMap(gpu => {
+      const r = b?.gpus.find(x => x.index === gpu.index);
+      return r?.bandwidth ? [{ gpu, bandwidth: r.bandwidth.best, flops: r.flops?.best ?? null, usable: r.usable }] : [];
+    })
+    .sort((x, y) => y.bandwidth - x.bandwidth);
+  if (!all.length) return null;
+  // A limit for some of the GPUs must hold for every choice, so each number is the sum of the highest ones. macOS recommends how
+  // much memory the GPU should use at most. Otherwise all of it counts, because how much an engine takes is up to its settings.
+  const top = (v: number[]) =>
+    v
+      .sort((x, y) => y - x)
+      .slice(0, count)
+      .reduce((x, y) => x + y, 0);
+  return {
+    gpus: all.slice(0, count).map(x => x.gpu),
+    bandwidth: top(all.map(x => x.bandwidth)),
+    flops: all.every(x => x.flops !== null) ? top(all.map(x => x.flops!)) : null,
+    memory: top(all.map(x => x.usable ?? x.gpu.memory)),
+  };
 }
 
 const G = 1e9,
-  T = 1e12,
-  GB = 1e9;
-/** NVIDIA figures are from its product pages. Compute stated "with sparsity" there is halved. Order matters: first match wins. */
-export const GPU_SPECS: { name: string; test: RegExp; spec: Spec }[] = [
-  {
-    name: 'B200',
-    test: /B200/i,
-    spec: { bandwidth: 8000 * G, flops: 2250 * T, memory: 180 * GB, note: 'Compute figure is from a secondary source.' },
-  },
-  { name: 'H200 NVL', test: /H200 NVL/i, spec: { bandwidth: 4800 * G, flops: 835.5 * T, memory: 141 * GB } },
-  { name: 'H200', test: /H200/i, spec: { bandwidth: 4800 * G, flops: 989.5 * T, memory: 141 * GB } },
-  { name: 'H100 NVL', test: /H100 NVL/i, spec: { bandwidth: 3900 * G, flops: 835.5 * T, memory: 94 * GB } },
-  { name: 'H100 SXM', test: /H100(?!.*PCIe)/i, spec: { bandwidth: 3350 * G, flops: 989.5 * T, memory: 80 * GB } },
-  { name: 'A100 80GB SXM', test: /A100-SXM\d?-80/i, spec: { bandwidth: 2039 * G, flops: 312 * T, memory: 80 * GB } },
-  { name: 'A100 80GB PCIe', test: /A100.*80/i, spec: { bandwidth: 1935 * G, flops: 312 * T, memory: 80 * GB } },
-  { name: 'L40S', test: /L40S/i, spec: { bandwidth: 864 * G, flops: 362 * T, memory: 48 * GB } },
-  { name: 'A10', test: /\bA10\b/i, spec: { bandwidth: 600 * G, flops: 125 * T, memory: 24 * GB } },
-  { name: 'L4', test: /\bL4\b/i, spec: { bandwidth: 300 * G, flops: 121 * T, memory: 24 * GB } },
+  T = 1e12;
+/** From NVIDIA's product pages. Compute stated "with sparsity" there is halved. Order matters: first match wins. */
+const NVIDIA_SPECS: [name: RegExp, bandwidth: number, flops: number | null][] = [
+  [/B200/i, 8000, null],
+  [/H200 NVL/i, 4800, 835.5],
+  [/H200/i, 4800, 989.5],
+  [/H100 NVL/i, 3900, 835.5],
+  [/H100(?!.*PCIe)/i, 3350, 989.5],
+  [/A100-SXM\d?-80/i, 2039, 312],
+  [/A100.*80/i, 1935, 312],
+  [/L40S/i, 864, 362],
+  [/\bA10\b/i, 600, 125],
+  [/\bL4\b/i, 300, 121],
 ];
-export const nvidiaSpec = (name: string): Spec | null => GPU_SPECS.find(s => s.test.test(name))?.spec ?? null;
+export function nvidiaSpec(name: string): Spec | null {
+  const hit = NVIDIA_SPECS.find(([test]) => test.test(name));
+  return hit ? { bandwidth: hit[1] * G, flops: hit[2] && hit[2] * T } : null;
+}
 
 /** Unified memory bandwidth in GB/s. Max chips depend on the GPU core count. Apple does not publish FP16 compute. */
 export function appleSpec(name: string, cores: number): Spec | null {
@@ -153,6 +244,7 @@ export const NV_STATIC = [
   'ecc.mode.current',
   'mig.mode.current',
   'compute_mode',
+  'uuid',
 ];
 export const NV_LIVE = [
   'index',
@@ -195,6 +287,7 @@ export function nvidiaGpus(csv: string, fields = NV_STATIC): { gpus: Gpu[]; driv
       return {
         index: n(r.index) ?? i,
         name: r.name ?? 'NVIDIA GPU',
+        uuid: r.uuid,
         vendor: 'nvidia',
         memory: (n(r['memory.total']) ?? 0) * 2 ** 20,
         spec: nvidiaSpec(r.name ?? ''),
@@ -350,6 +443,42 @@ export interface Advice {
   title: string;
   why: string;
 }
+/** Reasons not to trust a benchmark, and the GPUs that it could not measure. */
+export function benchAdvice(m: Machine, b: Bench): Advice[] {
+  const out: Advice[] = [];
+  for (const { index, bandwidth, flops, busy, problem } of b.gpus) {
+    const who = m.gpus.length > 1 ? `GPU ${index}` : 'the GPU',
+      steady = Math.min(...[bandwidth, flops].map(x => (x ? x.median / x.best : 1)));
+    if (problem) {
+      out.push({
+        severity: 'warning',
+        title: `${who.replace('the', 'The')} was not measured`,
+        why: b.gpus.some(g => g.bandwidth) ? `${problem} The limits leave it out.` : problem,
+      });
+      continue;
+    }
+    // On an M5 Pro the median was at 94% or more when nothing else ran, and at 29% when another program used the GPU now and then.
+    if (steady < 0.9)
+      out.push({
+        severity: 'warning',
+        title: `The benchmark of ${who} was disturbed`,
+        why: `Half of its runs reached less than ${Math.ceil(steady * 100)}% of the best one, so another program probably used the GPU. The limits use the best run. Stop other programs and rerun the benchmark to be sure.`,
+      });
+    if ((busy?.util ?? 0) > 30)
+      out.push({
+        severity: 'warning',
+        title: `${who.replace('the', 'The')} was already ${Math.round(busy!.util!)}% busy before the benchmark`,
+        why: `The limits may be too low. Stop other programs that use the GPU${busy!.programs.length ? `, such as ${busy!.programs.join(' and ')},` : ''} and rerun the benchmark.`,
+      });
+  }
+  if (b.software !== gpuSoftware(m) && b.gpus.some(g => g.bandwidth))
+    out.push({
+      severity: 'info',
+      title: 'The benchmark ran with other software',
+      why: `It was measured with ${b.software}. This machine now has ${gpuSoftware(m)}, which can be faster or slower. Rerun the benchmark.`,
+    });
+  return out;
+}
 export function machineAdvice(m: Machine, live: Live | null, bench: Bench | null): Advice[] {
   const out: Advice[] = [],
     add = (severity: Advice['severity'], title: string, why: string) => out.push({ severity, title, why });
@@ -383,13 +512,18 @@ export function machineAdvice(m: Machine, live: Live | null, bench: Bench | null
         `Persistence mode is off on ${who.toLowerCase()}`,
         'The driver unloads when idle, which adds a delay to the first request.',
       );
-    if (bench?.gpuBandwidth && g.spec && bench.gpuBandwidth < g.spec.bandwidth * 0.7)
+    const got = bench?.gpus.find(x => x.index === g.index)?.bandwidth?.best,
+      reached = got && g.spec ? got / g.spec.bandwidth : 1;
+    if (reached < 0.7 || reached > 1.05)
       add(
         'warning',
-        `Measured GPU bandwidth is ${Math.round((bench.gpuBandwidth / g.spec.bandwidth) * 100)}% of the spec sheet`,
-        'Below 70% usually means another process was using the GPU, or clocks were throttled. Stop other processes and rerun the benchmark.',
+        `Measured bandwidth of ${who.replace('The', 'the')} is ${Math.round(reached * 100)}% of the spec sheet`,
+        reached < 1
+          ? 'Below 70% usually means another process was using the GPU, or clocks were throttled. Stop other processes and rerun the benchmark.'
+          : 'More than the spec sheet states should not be possible. Rerun the benchmark. If the number stays, please report it with the name of the GPU.',
       );
   }
+  if (bench) out.push(...benchAdvice(m, bench));
   if (live && live.swapUsed > 1e9 && live.pressure && live.pressure !== 'normal')
     add('warning', 'Memory pressure: the system is swapping', 'Throughput collapses when model weights are paged to swap.');
   else if (live && m.memory.unified && live.swapUsed > 2e9)

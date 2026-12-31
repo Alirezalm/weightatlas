@@ -1,6 +1,6 @@
 /** What a tensor is for, where it sits in the data flow, and how the repeated stack is laid out. */
 import { isWeights } from './metrics.ts';
-import type { Model, Tensor } from './model.ts';
+import { cells, sizeOf, type Model, type Tensor } from './model.ts';
 import type { Stats } from './scan.ts';
 
 export type Component = 'embedding' | 'attention' | 'mlp' | 'norm' | 'other';
@@ -77,14 +77,14 @@ export interface Row {
   role: string;
   component: Component /** Tensors by layer; several when the block repeats a part, such as experts. */;
   cells: Tensor[][];
-  params: number;
+  size: number;
   flat: boolean;
 }
 export interface Stack {
   name: string;
   layers: number;
   rows: Row[];
-  params: number;
+  size: number;
 }
 export interface Structure {
   stacks: Stack[];
@@ -117,15 +117,15 @@ export function structure(m: Model): Structure {
     loose: Tensor[] = [];
   for (const t of m.tensors) {
     if (t.layer < 0) {
-      if (t.params) loose.push(t);
+      if (cells(t)) loose.push(t);
       continue;
     }
     if (!stacks.has(t.stack)) stacks.set(t.stack, new Map());
     const rows = stacks.get(t.stack)!;
-    if (!rows.has(t.role)) rows.set(t.role, { role: t.role, component: componentOf(t), cells: [], params: 0, flat: true });
+    if (!rows.has(t.role)) rows.set(t.role, { role: t.role, component: componentOf(t), cells: [], size: 0, flat: true });
     const row = rows.get(t.role)!;
     (row.cells[t.layer] ??= []).push(t);
-    row.params += t.params;
+    row.size += sizeOf(t);
     if (t.rows > 1 && t.cols > 1) row.flat = false;
   }
   const out: Stack[] = [...stacks]
@@ -133,12 +133,17 @@ export function structure(m: Model): Structure {
       const r = [...rows.values()].sort(
         (a, b) => flowRank(a.role) - flowRank(b.role) || a.role.localeCompare(b.role, 'en', { numeric: true }),
       );
-      return { name, rows: r, layers: Math.max(...r.map(x => x.cells.length)), params: r.reduce((s, x) => s + x.params, 0) };
+      return { name, rows: r, layers: Math.max(...r.map(x => x.cells.length)), size: r.reduce((s, x) => s + x.size, 0) };
     })
-    .sort((a, b) => b.params - a.params);
+    .sort((a, b) => b.size - a.size);
   const input = (t: Tensor) => /embed|wte|wpe|patch|tok_|stem|conv_?(in|1)\b|cls_token|pos_/.test(t.name.toLowerCase());
-  const size = (a: Tensor, b: Tensor) => b.params - a.params;
-  return { stacks: out, before: loose.filter(input).sort(size), after: loose.filter(t => !input(t)).sort(size), hidden: hiddenSize(m) };
+  const largest = (a: Tensor, b: Tensor) => sizeOf(b) - sizeOf(a);
+  return {
+    stacks: out,
+    before: loose.filter(input).sort(largest),
+    after: loose.filter(t => !input(t)).sort(largest),
+    hidden: hiddenSize(m),
+  };
 }
 
 /** Quantiles of |x| over the non-zero values, read from exponent counts and interpolated within each factor of two. */
@@ -158,30 +163,20 @@ export function magnitudeQuantiles(list: Stats[], qs: number[]): number[] | null
   });
 }
 
-/** Parameter-weighted mean of a value for each layer, over weight matrices. */
+/** Mean of a value for each layer over weight matrices, weighted by their size. */
 export function byLayer(m: Model, value: (t: Tensor) => number, log: boolean): number[] {
   const sum: number[] = [],
     weight: number[] = [],
     main = new Map<string, number>();
-  for (const t of m.tensors) if (t.layer >= 0) main.set(t.stack, (main.get(t.stack) ?? 0) + t.params);
+  for (const t of m.tensors) if (t.layer >= 0) main.set(t.stack, (main.get(t.stack) ?? 0) + sizeOf(t));
   const stack = [...main].sort((a, b) => b[1] - a[1])[0]?.[0];
   for (const t of m.tensors) {
     if (t.stack !== stack || t.layer < 0 || !isWeights(t)) continue;
     let v = value(t);
     if (!Number.isFinite(v) || (log && !(v > 0))) continue;
     if (log) v = Math.log(v);
-    sum[t.layer] = (sum[t.layer] ?? 0) + v * t.params;
-    weight[t.layer] = (weight[t.layer] ?? 0) + t.params;
+    sum[t.layer] = (sum[t.layer] ?? 0) + v * cells(t);
+    weight[t.layer] = (weight[t.layer] ?? 0) + cells(t);
   }
   return Array.from({ length: sum.length }, (_, i) => (weight[i] ? sum[i] / weight[i] : NaN));
-}
-
-/** Bytes per token of context for a standard key-value cache at 16 bits. */
-export function cachePerToken(config: Record<string, any> | null): number | null {
-  const c = config?.text_config ?? config,
-    layers = c?.num_hidden_layers ?? c?.n_layer,
-    heads = c?.num_attention_heads ?? c?.n_head,
-    hidden = c?.hidden_size ?? c?.n_embd;
-  if (!layers || !heads || !hidden || c.kv_lora_rank || c.is_decoder === false || /bert|vit|clip|t5/i.test(c.model_type ?? '')) return null;
-  return 2 * layers * (c.num_key_value_heads ?? heads) * (c.head_dim ?? hidden / heads) * 2;
 }

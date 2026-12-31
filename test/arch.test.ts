@@ -1,0 +1,268 @@
+/**
+ * What published models do for every token. The expected numbers are the ones that the authors state, or sums over the
+ * tensor names, never the result of the code.
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { tensorCosts } from '../src/core/cost.ts';
+import { loadedParams, modelShape, type Shape } from '../src/core/perf.ts';
+import { published, SUPPORTED, type Published } from './models/load.ts';
+
+type Change = (p: Published) => void;
+async function shapeOf(name: string, change?: Change): Promise<Shape> {
+  const s = modelShape(await published(name, change));
+  if (typeof s === 'string') throw new Error(`${name}: ${s}`);
+  return s;
+}
+const reason = async (name: string, change?: Change) => modelShape(await published(name, change));
+
+test('every layer looks back as far as the authors state', async () => {
+  for (const [name, sliding, window, full] of [
+    // Gemma 3 has one layer with full attention after every five others, Gemma 2 and gpt-oss after every other one.
+    ['gemma-3-270m', 15, 512, 3],
+    ['gemma-3-1b', 22, 512, 4],
+    ['gemma-3-1b-mlx-6bit', 22, 512, 4],
+    ['gemma-3-4b', 29, 1024, 5],
+    ['gemma-3-4b-mlx-4bit', 29, 1024, 5],
+    ['gemma-2-2b', 13, 4096, 13],
+    ['gpt-oss-20b', 12, 128, 12],
+    ['gpt-oss-20b-mlx', 12, 128, 12],
+    ['mistral-7b-v0.1', 32, 4096, 0],
+    ['mistral-7b-instruct-v0.3', 0, 0, 32],
+    ['mixtral-8x7b', 0, 0, 32],
+    ['llama-3.2-1b', 0, 0, 16],
+    ['llama-7b', 0, 0, 32],
+    // These configs state the size of a window, but do not use it.
+    ['qwen2.5-0.5b', 0, 0, 24],
+    ['qwen2.5-vl-3b', 0, 0, 36],
+    ['qwen3-0.6b', 0, 0, 28],
+    ['qwen3-30b-a3b', 0, 0, 48],
+    ['gpt2', 0, 0, 12],
+  ] as [string, number, number, number][]) {
+    const { windows } = await shapeOf(name),
+      limited = windows.filter(Number.isFinite);
+    assert.deepEqual([limited.length, windows.length - limited.length], [sliding, full], name);
+    assert.ok(
+      limited.every(w => w === window),
+      name,
+    );
+  }
+});
+
+test('layer types that a config leaves out are the ones that Transformers writes into others', async () => {
+  for (const name of ['gemma-3-270m', 'gpt-oss-20b']) {
+    let types: string[] = [];
+    const listed = await shapeOf(name, p => {
+        types = p.config.layer_types;
+      }),
+      derived = await shapeOf(name, p => delete p.config.layer_types);
+    assert.deepEqual(
+      listed.windows.map(w => (Number.isFinite(w) ? 'sliding_attention' : 'full_attention')),
+      types,
+    );
+    assert.deepEqual(derived.windows, listed.windows);
+  }
+  // Qwen can use the window from a certain layer on.
+  const qwen = await shapeOf('qwen2.5-0.5b', p => Object.assign(p.config, { use_sliding_window: true, max_window_layers: 20 }));
+  assert.deepEqual(qwen.windows, [...Array(20).fill(Infinity), ...Array(4).fill(32768)]);
+});
+
+test('the cache holds what the key and value matrices produce', async () => {
+  for (const name of SUPPORTED) {
+    const m = await published(name),
+      s = await shapeOf(name),
+      kv = m.tensors.filter(
+        t => /(^|\.)layers\.\d+\.self_attn\.[kv]_proj\.(q?weight|weight_packed)$/.test(t.name) && !/^vision/.test(t.name),
+      );
+    // GPT-2 has one matrix for queries, keys and values, and bitsandbytes does not keep the shape.
+    const outputs = name === 'gpt2' ? 12 * 2 * 768 : name.includes('bnb-4bit') ? 16 * 2 * 512 : kv.reduce((n, t) => n + t.rows, 0);
+    assert.equal(s.layers * s.kvPerToken, outputs, name);
+  }
+});
+
+test('the active parameters of a mixture of experts are the ones the authors state', async () => {
+  for (const [name, stated, withEmbedding] of [
+    // "46.7B total parameters but only uses 12.9B parameters per token"
+    ['mixtral-8x7b', 12.9, true],
+    // "30.5B in total and 3.3B activated"
+    ['qwen3-30b-a3b', 3.3, true],
+    ['qwen3-30b-a3b-gptq', 3.3, true],
+    ['qwen3-30b-a3b-mlx-4bit', 3.3, true],
+    // "21B parameters with 3.6B active parameters"
+    ['gpt-oss-20b', 3.6, false],
+    ['gpt-oss-20b-mlx', 3.6, false],
+  ] as [string, number, boolean][]) {
+    const s = await shapeOf(name),
+      active = s.dense + s.head + (s.experts * s.moe!.used) / s.moe!.total + (withEmbedding ? s.resident.params : 0);
+    assert.ok(Math.abs(active / 1e9 - stated) < 0.06, `${name}: ${active}`);
+  }
+});
+
+test('a token reads neither vision towers nor embeddings, and copies and masks are not loaded', async () => {
+  for (const [name, read, idle] of [
+    // The sums over `visual.*`, and over the vision tower and its projector. Both models use the embedding as output layer.
+    ['qwen2.5-vl-3b', 3_754_622_976 - 668_684_288, 668_684_288],
+    ['gemma-3-4b', 4_300_079_472 - 419_816_304, 419_816_304],
+    ['gemma-3-4b-mlx-4bit', 4_300_079_472 - 419_816_304, 419_816_304],
+    // GPT-2 also looks up the position. Its files contain masks of 12 × 1024 × 1024, which are not weights.
+    ['gpt2', 137_022_720 - 12 * 1024 ** 2 - 1024 * 768, 1024 * 768],
+    // Separate output layer: the embedding is only looked up.
+    ['mistral-7b-v0.1', 7_241_732_096 - 32000 * 4096, 32000 * 4096],
+    // Old Llama files contain 64 rotary frequencies for each layer.
+    ['llama-7b', 6_738_417_664 - 32 * 64 - 32000 * 4096, 32000 * 4096],
+    // The first file has a copy of the embedding, the second one does not.
+    ['qwen3-0.6b', 596_049_920, 0],
+    ['qwen3-0.6b-gptq-int8', 596_049_920, 0],
+    ['gemma-3-1b-mlx-6bit', 999_885_952, 0],
+  ] as [string, number, number][]) {
+    const s = await shapeOf(name);
+    assert.deepEqual([s.dense + s.head, s.resident.params], [read, idle], name);
+    assert.equal(loadedParams(await published(name), s), read + idle, name);
+  }
+  assert.equal((await published('gpt2')).params, 137_022_720 - 12 * 1024 ** 2);
+  assert.equal((await published('llama-7b')).params, 6_738_417_664 - 32 * 64);
+});
+
+test('the size of the feed-forward layers is the one of their matrices', async () => {
+  for (const name of SUPPORTED) {
+    const { config } = await published(name),
+      s = await shapeOf(name),
+      // GPT-2 has another name for it and leaves it out. Its authors state "3072 dimensional inner states".
+      stated = name === 'gpt2' ? 3072 : (config!.text_config ?? config).intermediate_size;
+    assert.equal(s.intermediate, s.moe ? null : stated, name);
+  }
+  // It has no single size if one layer differs, whatever the config says.
+  const pruned = await shapeOf('llama-3.2-1b', p => {
+    for (const x of ['gate_proj', 'up_proj', 'down_proj']) {
+      const all = `model.layers.{0-15}.mlp.${x}.weight`,
+        text = p.tensors[all];
+      assert.ok(text, all);
+      delete p.tensors[all];
+      p.tensors[`model.layers.{0-14}.mlp.${x}.weight`] = text;
+      p.tensors[`model.layers.15.mlp.${x}.weight`] = text.replace('8192', '4096');
+    }
+  });
+  assert.equal(pruned.intermediate, null);
+});
+
+test('fields that a config leaves out have the default value of the architecture', async () => {
+  // This config states neither the heads nor the size of the vocabulary. The original has them.
+  const a = await shapeOf('gemma-3-4b-mlx-4bit'),
+    b = await shapeOf('gemma-3-4b');
+  for (const s of [a, b]) assert.deepEqual([s.heads, s.kvHeads, s.headDim, s.hidden, s.vocab, s.tied], [8, 4, 256, 2560, 262_208, true]);
+  const llama = await shapeOf('llama-7b');
+  assert.deepEqual([llama.heads, llama.kvHeads, llama.headDim, llama.tied], [32, 32, 128, false]);
+  const gpt2 = await shapeOf('gpt2');
+  assert.deepEqual([gpt2.heads, gpt2.kvHeads, gpt2.headDim, gpt2.tied, gpt2.maxContext], [12, 12, 64, true, 1024]);
+});
+
+test('scales are read with their weights, and notes about the format are not', async () => {
+  const load = { precision: 'stored', cache: 'stored', prompt: 100, output: 10, users: 1 } as const;
+  for (const [name, read, not] of [
+    ['qwen2.5-0.5b-gptq', /self_attn\.o_proj\.(qweight|scales)$/, /\.g_idx$/],
+    ['llama-3.2-1b-bnb-4bit', /self_attn\.o_proj\.weight(\.(absmax|quant_map|nested_absmax))?$/, /\.quant_state\./],
+    ['llama-3.1-8b-nvfp4', /self_attn\.o_proj\.weight_(packed|scale|global_scale)$/, /\.input_global_scale$/],
+    ['qwen2.5-0.5b-awq', /self_attn\.o_proj\.(qweight|scales|qzeros)$/, /^lm_head/],
+  ] as [string, RegExp, RegExp][]) {
+    const m = await published(name),
+      costs = tensorCosts(m, await shapeOf(name), load);
+    for (const t of m.tensors) {
+      if (read.test(t.name)) assert.equal(costs.get(t.name)!.read, t.bytes, `${name}, ${t.name}`);
+      if (not.test(t.name)) assert.equal(costs.get(t.name)!.read, 0, `${name}, ${t.name}`);
+    }
+  }
+  // Zero points are all the same in a symmetric format, so nobody has to read them.
+  const zeros = async (name: string) => {
+    const m = await published(name);
+    return tensorCosts(m, await shapeOf(name), load).get('model.layers.0.mlp.up_proj.qzeros')!.read;
+  };
+  assert.equal(await zeros('qwen2.5-0.5b-gptq'), 0);
+  assert.ok((await zeros('qwen2.5-0.5b-awq')) > 0);
+});
+
+test('a model that does not fit an architecture exactly has no estimate, and the reason is stated', async () => {
+  const LLAMA = 'llama-3.2-1b',
+    rename = (from: string, to: string | null) => (p: Published) => {
+      assert.ok(p.tensors[from], from);
+      if (to) p.tensors[to] = p.tensors[from];
+      delete p.tensors[from];
+    };
+  for (const [name, change, expected] of [
+    ['qwen3-next-80b', null, 'The architecture qwen3_next is not supported.'],
+    ['deepseek-v3', null, 'The architecture deepseek_v3 is not supported.'],
+    [LLAMA, p => (p.config.model_type = 'constructor'), 'The architecture constructor is not supported.'],
+    [LLAMA, p => delete p.config.model_type, 'config.json does not state the model type.'],
+    ['embeddinggemma-300m', null, 'This model reads text in both directions, so it does not generate it token by token.'],
+    ['gpt-oss-20b', p => (p.config.layer_types[3] = 'chunked_attention'), 'Layers of the type chunked_attention are not supported.'],
+    ['gpt-oss-20b', p => (p.config.sliding_window = null), 'config.json lists layers with a sliding window, but does not state its size.'],
+    ['gpt-oss-20b', p => p.config.layer_types.pop(), 'config.json lists the types of 23 layers, but describes 24.'],
+    [LLAMA, p => (p.config.num_hidden_layers = 17), 'config.json describes 17 layers, but the files have 16.'],
+    [
+      LLAMA,
+      p => (p.tensors['model.layers.3.self_attn.extra.weight'] = 'BF16 8 8'),
+      'model.layers.3.self_attn.extra.weight is not part of the architecture llama.',
+    ],
+    [LLAMA, p => (p.tensors['mtp.fc.weight'] = 'BF16 8 8'), 'mtp.fc.weight is not part of the architecture llama.'],
+    [
+      LLAMA,
+      rename('model.layers.{0-15}.mlp.up_proj.weight', 'model.layers.{0-2,4-15}.mlp.up_proj.weight'),
+      'The files have no mlp.up_proj for layer 3.',
+    ],
+    [LLAMA, p => (p.config.tie_word_embeddings = false), 'The files have no lm_head.'],
+    // The same matrix under two names.
+    [LLAMA, p => (p.tensors['embed_tokens.weight'] = 'BF16 128256 2048'), 'The files have 2 of embed_tokens instead of 1.'],
+    [
+      LLAMA,
+      p => (p.config.num_key_value_heads = 4),
+      'model.layers.0.self_attn.k_proj.weight has 1,048,576 weights, but config.json describes 524,288.',
+    ],
+    [LLAMA, p => (p.config.vocab_size = 1000), 'model.embed_tokens.weight has 262,668,288 weights, but config.json describes 2,048,000.'],
+    [
+      'mixtral-8x7b',
+      rename(
+        'model.layers.{0-31}.block_sparse_moe.experts.{0-7}.w2.weight',
+        'model.layers.{0-31}.block_sparse_moe.experts.{0-6}.w2.weight',
+      ),
+      'The files have 7 of block_sparse_moe.experts.*.w2 for layer 0 instead of 8.',
+    ],
+    ['gpt-oss-20b-mlx', p => (p.config.num_local_experts = 64), 'The files have 32 of mlp.experts.down_proj for layer 0 instead of 64.'],
+    ['mixtral-8x7b', p => (p.config.num_experts_per_tok = 9), 'config.json routes each token to 9 of 8 experts.'],
+  ] as [string, Change | null, string][])
+    assert.equal(await reason(name, change ?? undefined), expected);
+  const m = await published(LLAMA);
+  assert.equal(
+    modelShape({ ...m, config: null, entry: { ...m.entry, config: undefined } }),
+    'config.json was not found. Put it next to the weights and open the folder.',
+  );
+  // The file exists, but it cannot be read.
+  assert.equal(modelShape({ ...m, config: null }), 'config.json could not be read.');
+  // Missing files explain what is missing. Nobody knows what else is in them, even if everything else fits.
+  const cut = await published(LLAMA, rename('model.norm.weight', null));
+  assert.equal(modelShape(cut), 'The files have no norm.');
+  assert.equal(modelShape({ ...cut, issues: ['Found 1 of 2 shards'] }), 'Some shards of this model are missing, so its size is unknown.');
+  assert.equal(
+    modelShape({ ...m, issues: ['Missing shard: model-00002-of-00002.safetensors'] }),
+    'Some shards of this model are missing, so its size is unknown.',
+  );
+});
+
+test('only some layers have experts if the config says so', async () => {
+  // Built from the published 30B model: its first layer gets a dense MLP instead.
+  const s = await shapeOf('qwen3-30b-a3b', p => {
+    p.config.mlp_only_layers = [0];
+    for (const [names, text] of Object.entries(p.tensors)) {
+      if (!/\.mlp\./.test(names)) continue;
+      delete p.tensors[names];
+      const [, layers] = /layers\.\{?([\d,-]+)\}?\./.exec(names)!;
+      if (layers === '0') continue;
+      p.tensors[names.replace(/layers\.\{0-/, 'layers.{1-').replace(/layers\.\{0,/, 'layers.{')] = text;
+    }
+    for (const [part, shape] of [
+      ['gate_proj', '6144 2048'],
+      ['up_proj', '6144 2048'],
+      ['down_proj', '2048 6144'],
+    ])
+      p.tensors[`model.layers.0.mlp.${part}.weight`] = `BF16 ${shape}`;
+  });
+  assert.equal(s.experts, (28_991_029_248 / 48) * 47);
+});

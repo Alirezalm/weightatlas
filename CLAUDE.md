@@ -1,6 +1,8 @@
 # Weight Atlas
 
-A local web app and command line tool that inspects downloaded LLM checkpoints (`.safetensors`), calculates the speed limits of inference on the machine it runs on, and compares them with a running vLLM server.
+A local web app and command line tool that inspects downloaded LLM checkpoints (`.safetensors`), measures the machine it runs on, and calculates how fast the model could run there.
+
+Testing or monitoring a running inference server is out of scope. Other tools, such as the benchmark of vLLM and AIPerf, do that.
 
 ## The rule that decides everything: no guessed numbers
 
@@ -9,13 +11,14 @@ People use this tool to make decisions, so a missing number is better than a wro
 | Source | Meaning |
 |---|---|
 | Read | Taken from the checkpoint, its config, or the operating system |
-| Measured | Benchmark or load test on this machine |
+| Measured | Benchmark on this machine |
 | Calculated | Exact arithmetic on numbers that were read or measured |
 | Entered | Typed by the user, such as prompt length or concurrency |
 
 - If a model architecture, layer type, or weight format is not explicitly supported, say so and show no estimate. Never fall back to a default.
 - Call something an upper or lower bound only if it holds in every case. An average or a typical value is not a bound.
 - Label simulated results as simulated, for example int4 SQNR.
+- Speed limits use only what the benchmark measured on this machine. A spec sheet may stand next to a measurement for reference, and nowhere else.
 
 Some existing code does not follow this yet. New code must.
 
@@ -36,24 +39,30 @@ npm run dev                        # live reload, but without the local server
 ```
 
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
-- `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
+- `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware and models passed on the command line need `npm run build && npm start`.
 - `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
-- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/core.test.ts` takes about 4 seconds because of one large matrix. The other files take 2 seconds or less.
+- `test/machine.test.ts` takes about 7 seconds because it waits for slow system commands that describe the machine. `test/bench.test.ts` takes about 9 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 6 seconds because of one large matrix, and `test/arch.test.ts` about 3 seconds because it loads every published model. The other files take 2 seconds or less.
 
 ## Layout
 
 | Folder | Contents | May import |
 |---|---|---|
 | `src/core` | Parsing, statistics, cost model. All numbers come from here. | Nothing from Node.js or the DOM |
-| `src/node` | Command line, local server, hardware readings, benchmark, load test | `src/core`, Node.js |
+| `src/node` | Command line, local server, hardware readings, benchmark | `src/core`, Node.js |
 | `src/ui` | Web app without a framework. Should not calculate model numbers itself. | `src/core`, the DOM |
 | `test` | Tests with the Node.js test runner, and Playwright tests in `test/browser` | |
 
 `npm run lint` enforces these imports, except for the DOM in `src/core`.
 
-How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
+How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `packed.ts` finds out how quantized ones are stored and which scale they need, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
 
-How an estimate flows: `perf.ts` turns the config and tensors into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it.
+How an estimate flows: `arch.ts` has an adapter for each supported `model_type`. It gives every tensor a role and every layer an attention window, and checks the sizes in the config against the tensors. If something does not fit, it returns the reason as a sentence, and the app shows it instead of an estimate. `perf.ts` turns the result into a `Shape`, then `estimate` applies the roofline. `cost.ts` splits the same total over single tensors. The two must always add up, and `test/cost.test.ts` checks it. In `test/bounds.test.ts`, simulated engines try to beat the limits. Extend it when a limit changes.
+
+To support another architecture:
+
+1. Store the config and tensor names of a published model with `test/models/fetch.ts`. The tests of all supported models then include it.
+2. Add the adapter. Take the default values and the rules for the layers from the source code of Hugging Face Transformers, not from memory.
+3. Add the numbers that the authors state to `test/arch.test.ts`, and the name to the limitations in `README.md`.
 
 ## Workflow
 
@@ -69,6 +78,7 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 ## Checking numbers
 
 - Compare a new or changed statistic with an independent calculation, such as numpy on a real checkpoint. A test that repeats the formula from the code proves nothing.
+- For a new weight format, compare the unpacked weights with the original model. The difference must be the rounding error of the format and nothing more.
 - Test estimates with the configs and tensor names of published models. Made-up configs miss fields that real ones leave out.
 - When a result changes, bump `CACHE` in `src/ui/app.ts`. Otherwise browsers keep showing old results.
 
@@ -87,5 +97,4 @@ If `PLAN.md` exists in the root folder, it is the local work plan. Read it befor
 - Model files are addressed by index. Absolute paths never reach the browser.
 - Every `/api` request needs the access token in the `X-Weight-Atlas` header, which other websites cannot send. Actions are POST requests.
 - The token is random for every start and part of the printed link. Never put it on a command line, because other users can read those, or in the path or query of a URL. The link uses `127.0.0.1`, because Chrome tries `::1` first for `localhost`, and there another user could listen.
-- API keys stay in memory. Never write them to disk, `localStorage`, or logs.
-- The app contacts no server except the inference server the user enters.
+- The app contacts no other server.

@@ -1,8 +1,8 @@
-/** The load and hardware that every estimate uses, shared by the Roofline page and the inference lenses. */
+/** The load and the hardware that every estimate uses, shared by all pages that show one. */
 import { tensorCosts, type Cost } from '../core/cost.ts';
-import { GPU_SPECS } from '../core/hardware.ts';
+import { measuredSetup } from '../core/hardware.ts';
 import type { Model } from '../core/model.ts';
-import { modelShape, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
+import { cacheBits, modelShape, type Estimate, type Load, type Precision, type Shape } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { gpuNames } from './hardware.ts';
@@ -18,27 +18,23 @@ const SLIDERS = {
 } as const;
 interface Scenario {
   model: string;
-  hw: string;
-  count: number;
-  bandwidth: number;
-  flops: number;
-  memory: number;
+  /** Bits, or "stored". */
   precision: string;
+  cache: string;
   prompt: number;
   output: number;
   users: number;
+  /** GPUs that serve the model, or 0 for all that were measured. */
+  gpus: number;
 }
 export const st: Scenario = {
   model: '',
-  hw: 'here',
-  count: 1,
-  bandwidth: 1000,
-  flops: 100,
-  memory: 24,
   precision: 'stored',
+  cache: 'stored',
   prompt: 1024,
   output: 256,
   users: 1,
+  gpus: 0,
   ...JSON.parse(localStorage.getItem('speed') ?? '{}'),
 };
 export const put = (p: Partial<Scenario>): void => {
@@ -47,42 +43,18 @@ export const put = (p: Partial<Scenario>): void => {
   app.changed();
 };
 
+const bits = (x: string) => (x === 'stored' ? x : Number(x)) as Precision;
 export const loadNow = (): Load => ({
-  precision: (st.precision === 'stored' ? 'stored' : Number(st.precision)) as Precision,
+  precision: bits(st.precision),
+  cache: bits(st.cache),
   prompt: st.prompt,
   output: st.output,
   users: st.users,
 });
-export function hardware(): { setup: Setup; name: string; source: string } | null {
-  if (st.hw === 'here') {
-    const s = box.setup(),
-      g = box.machine?.gpus;
-    return s && { setup: s, name: gpuNames(g!.filter(x => x.name === g![0].name)), source: s.source };
-  }
-  if (st.hw === 'custom')
-    return {
-      setup: {
-        bandwidth: st.bandwidth * 1e9 * st.count,
-        flops: st.flops > 0 ? st.flops * 1e12 * st.count : null,
-        memory: st.memory * 1e9 * st.count,
-        usable: 0.9,
-      },
-      name: 'Custom GPU',
-      source: 'entered by you',
-    };
-  const g = GPU_SPECS.find(x => x.name === st.hw);
-  return g
-    ? {
-        setup: {
-          bandwidth: g.spec.bandwidth * st.count,
-          flops: g.spec.flops && g.spec.flops * st.count,
-          memory: g.spec.memory! * st.count,
-          usable: 0.9,
-        },
-        name: `${st.count > 1 ? `${st.count} × ` : ''}${g.name}`,
-        source: 'from the spec sheet',
-      }
-    : null;
+/** The GPUs that serve the model, once the benchmark has measured them. */
+export function hardware() {
+  const setup = box.machine && measuredSetup(box.machine, box.bench, st.gpus || undefined);
+  return setup && { setup, name: gpuNames(setup.gpus) };
 }
 
 const known = new WeakMap<Model, Shape | string>();
@@ -123,7 +95,7 @@ export function select(id: string, value: string, opts: [string, string][], set:
 }
 export const precision = (): HTMLElement =>
   seg(
-    'Precision',
+    'Weight precision',
     st.precision,
     [
       ['stored', 'As stored'],
@@ -133,20 +105,44 @@ export const precision = (): HTMLElement =>
     ],
     v => put({ precision: v }),
   );
-export function gpuSelect(id: string): HTMLSelectElement {
-  const here = box.machine?.gpus[0]?.name;
-  return select(
-    id,
-    st.hw,
-    [
-      ['here', here ? `This machine (${here})` : 'This machine'],
-      ...GPU_SPECS.map(g => [g.name, g.name] as [string, string]),
-      ['custom', 'Custom…'],
-    ],
-    v => {
-      put({ hw: v });
-      if (v === 'custom') app.set({ section: 'speed' });
-    },
+/** Follows the checkpoint until the user chooses, like the default setting of vLLM. */
+export function cachePrecision(s: Shape): HTMLElement {
+  const all = [...new Set([16, 8, 4, s.kvBits])].sort((a, b) => b - a);
+  return seg(
+    'KV cache precision',
+    String(cacheBits(s, loadNow().cache)),
+    all.map((x, i) => [String(x), i < all.length - 1 ? String(x) : `${x}-bit`]),
+    v => put({ cache: Number(v) === s.kvBits ? 'stored' : v }),
+  );
+}
+/** "upper bound", and what it takes for granted. */
+export const bound = (kind: 'upper' | 'lower', e: Estimate): string => `${kind} bound${e.for16Bit ? ' for 16-bit arithmetic' : ''}`;
+export const ttft = (e: Estimate): string => `TTFT, ${e.prefill === null ? 'unknown' : bound('lower', e)}`;
+/** Why the limits leave out compute. Null when they do not. */
+export function onlyMemory(e: Estimate, s: Shape, l: Load): string | null {
+  if (e.prefill !== null) return null;
+  const why = !hardware()?.setup.flops
+    ? 'The benchmark could not measure compute.'
+    : s.quantizedMath && l.precision === 'stored'
+      ? 'Engines compute this checkpoint with fewer than 16 bits, and the benchmark measures only 16.'
+      : 'With this KV cache, engines can compute with fewer than 16 bits, and the benchmark measures only 16.';
+  return `The limits count only memory traffic. ${why}`;
+}
+/** Null when there is nothing to choose. */
+export function gpuCount(id = 'gpus'): HTMLElement | null {
+  const all = (box.machine && measuredSetup(box.machine, box.bench)?.gpus.length) ?? 0;
+  if (all < 2) return null;
+  const numbers = Array.from({ length: all }, (_, i) => String(i + 1));
+  return h(
+    'label',
+    { class: 'field' },
+    h('span', {}, 'GPUs'),
+    select(
+      id,
+      String(Math.min(st.gpus || all, all)),
+      numbers.map(n => [n, Number(n) < all ? n : all < box.machine!.gpus.length ? `${n}, all that were measured` : `${n}, all`]),
+      v => put({ gpus: Number(v) < all ? Number(v) : 0 }),
+    ),
   );
 }
 export function slider(id: keyof typeof SLIDERS, prefix = ''): HTMLElement {

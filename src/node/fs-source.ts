@@ -35,7 +35,10 @@ export function shortestEnds(paths: string[]): string[] {
   });
 }
 
-/** Find model files under these folders, or these files themselves. A file that is reached twice is listed once. */
+/**
+ * Find model files under these folders, or these files themselves with the config next to them. A file that is reached
+ * twice is listed once.
+ */
 export async function findFiles(paths: string[]): Promise<FoundFile[]> {
   const roots = await Promise.all(
     [...new Set(paths.map(p => resolve(p)))].map(async path => {
@@ -53,8 +56,11 @@ export async function findFiles(paths: string[]): Promise<FoundFile[]> {
     ...roots
       .filter(r => r.isFile)
       .map(async r => {
-        const desc = await describeFile(r.path);
-        return desc ? [{ path: `${nameOf(r.folder)}/${basename(r.path)}`, folder: hash(r.folder), desc, chosen: true }] : [];
+        // The config decides how the weights are read. The index would only name shards that were not given.
+        const files = await Promise.all([r.path, join(r.folder, 'config.json')].map(describeFile));
+        return files.flatMap(desc =>
+          desc ? [{ path: `${nameOf(r.folder)}/${desc.name}`, folder: hash(r.folder), desc, chosen: true }] : [],
+        );
       }),
   ]);
   const seen = new Set<string>();

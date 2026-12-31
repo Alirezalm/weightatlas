@@ -1,7 +1,7 @@
 /** Automatic checks: turns statistics into a short ranked list of things worth a look. */
 import { bytes, num, pct, plural } from './format.ts';
-import { isWeights } from './metrics.ts';
-import type { Model, Tensor } from './model.ts';
+import { isDecoded, isWeights } from './metrics.ts';
+import { cells, type Model, type Tensor } from './model.ts';
 import type { Stats } from './scan.ts';
 
 export type Severity = 'critical' | 'warning' | 'info';
@@ -31,7 +31,10 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     const s = stats.get(t.name);
     return s ? [{ t, s }] : [];
   });
-  const weights = pairs.filter(p => isWeights(p.t));
+  const weights = pairs.filter(p => isWeights(p.t)),
+    // Without its scale, a weight is just as broken.
+    decoded = pairs.filter(p => isDecoded(p.t)),
+    opaque = model.tensors.filter(t => t.kind === 'opaque');
   const add = (id: string, severity: Severity, title: (n: number) => string, why: string, items: FindingItem[]) => {
     if (items.length) out.push({ id, severity, title: title(items.length), why, items });
   };
@@ -53,6 +56,20 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     [...unread].map(([tensor, detail]) => ({ tensor, detail })),
   );
   add(
+    'unchecked',
+    'info',
+    n => `${plural(n, 'tensor')} not checked, ${pct(opaque.reduce((n, t) => n + t.bytes, 0) / model.bytes)} of the model`,
+    'Their values are unknown, because their format cannot be decoded yet. The other findings do not cover them.',
+    opaque.map(t => ({ tensor: t.name, detail: `${t.dtype}, ${bytes(t.bytes)}` })),
+  );
+  add(
+    'index',
+    'info',
+    () => 'The index is out of date',
+    'It names files that do not exist, but their tensors are in other files. vLLM still looks for these files and stops with an error. Without the index, it loads the files that are there.',
+    model.outdated.map(detail => ({ detail })),
+  );
+  add(
     'padding',
     'info',
     () => 'Unused bytes in the file',
@@ -69,6 +86,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
       s => s.nan + s.inf > 0,
       s =>
         [s.nan && `${s.nan.toLocaleString('en-US')} NaN`, s.inf && `${s.inf.toLocaleString('en-US')} infinite`].filter(Boolean).join(', '),
+      decoded,
     ),
   );
 
@@ -78,8 +96,9 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     n => `${plural(n, 'tensor')} entirely zero`,
     'Expected for freshly initialized biases and LoRA B matrices. In a trained checkpoint it often means a failed save or an unused module.',
     pick(
-      (s, t) => s.zeros === s.count && s.count > 0 && t.params > 1,
+      (s, t) => s.zeros === s.count && s.count > 0 && cells(t) > 1,
       (_, t) => t.shape.join(' × '),
+      decoded,
     ),
   );
 
@@ -89,7 +108,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     n => `${plural(n, 'tensor')} constant`,
     'Every value is the same, so this tensor probably never trained.',
     pick(
-      (s, t) => s.min === s.max && s.min !== 0 && s.nan + s.inf === 0 && t.params > 1,
+      (s, t) => s.min === s.max && s.min !== 0 && s.nan + s.inf === 0 && cells(t) > 1,
       s => `all values ${num(s.min)}`,
     ),
   );
@@ -149,7 +168,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
 
   const dup = new Map<string, Tensor[]>();
   for (const { t, s } of pairs) {
-    if (!s.hash || t.params < 1024 || s.min === s.max) continue;
+    if (!s.hash || !t.params || t.params < 1024 || s.min === s.max) continue;
     const k = `${t.dtype}|${t.shape}|${s.hash}`;
     dup.set(k, [...(dup.get(k) ?? []), t]);
   }
@@ -169,7 +188,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
       })),
   );
 
-  const wide = weights.filter(({ s, t }) => s.fitsBf16 && t.params >= 1024 && s.min !== s.max);
+  const wide = weights.filter(({ s, t }) => s.fitsBf16 && cells(t) >= 1024 && s.min !== s.max);
   if (wide.length) {
     const saved = wide.reduce((a, { t }) => a + t.bytes / 2, 0);
     add(
@@ -187,7 +206,7 @@ export function findFindings(model: Model, stats: Map<string, Stats>, unread: Ma
     n => `Subnormal values in ${plural(n, 'tensor')}`,
     'Denormals are flushed to zero on some hardware and slow on others.',
     pick(
-      (s, t) => s.subnormal / s.count > 1e-4 && t.params > 1024,
+      (s, t) => s.subnormal / s.count > 1e-4 && cells(t) > 1024,
       s => pct(s.subnormal / s.count),
     ),
   );

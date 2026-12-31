@@ -1,17 +1,18 @@
 /** The right-hand panel: model summary, or everything known about the selected tensor. */
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
-import type { Tensor } from '../core/model.ts';
-import { loadedParams } from '../core/perf.ts';
+import { cells, type Scale, type Tensor } from '../core/model.ts';
+import { cacheBits, cacheBytes, loadedParams, type Shape } from '../core/perf.ts';
 import { byChange } from '../core/report.ts';
 import { identical } from '../core/scan.ts';
 import { MAX_SIDE, type Spectrum } from '../core/spectrum.ts';
-import { cachePerToken, COMPONENTS, componentOf } from '../core/structure.ts';
+import { COMPONENTS, componentOf } from '../core/structure.ts';
 import { app } from './app.ts';
 import { componentColor, css, DTYPES, dtypeColor, dtypeLabel } from './color.ts';
 import { exponents, histogram, lineChart, spectrumChart, standing } from './charts.ts';
 import { h, icon, rows } from './dom.ts';
 import { seg } from './rail.ts';
+import { loadNow, shapeNow } from './scenario.ts';
 
 const section = (title: string, ...body: (Node | string | null | false)[]) => h('section', {}, h('h3', {}, title), ...body);
 const note = (s: string) => h('p', { class: 'muted' }, s);
@@ -81,9 +82,10 @@ function modelPanel(): Node[] {
       h(
         'div',
         { class: 'figures' },
-        h('div', {}, h('b', {}, count(m.params)), h('span', {}, 'parameters')),
+        h('div', {}, h('b', {}, m.params === null ? '–' : count(m.params)), h('span', {}, 'parameters')),
         h('div', {}, h('b', {}, bytes(m.bytes)), h('span', {}, 'on disk')),
       ),
+      m.params === null ? note('Some weights are packed in a way that is not supported, so their number is unknown.') : null,
     ),
   ];
 
@@ -146,23 +148,26 @@ function modelPanel(): Node[] {
     types = new Map<string, number>();
   for (const t of m.tensors) {
     const k = componentOf(t);
-    parts.set(k, (parts.get(k) ?? 0) + t.params);
+    parts.set(k, (parts.get(k) ?? 0) + (t.params ?? 0));
     types.set(dtypeLabel(t.dtype), (types.get(dtypeLabel(t.dtype)) ?? 0) + t.bytes);
   }
-  out.push(
-    section(
-      'Parameters by component',
-      shares(
-        COMPONENTS.filter(x => parts.get(x.id)).map(x => ({
-          label: x.label,
-          color: componentColor(x.id),
-          value: parts.get(x.id)!,
-          text: count(parts.get(x.id)!),
-        })),
+  if (m.params !== null)
+    out.push(
+      section(
+        'Parameters by component',
+        shares(
+          COMPONENTS.filter(x => parts.get(x.id)).map(x => ({
+            label: x.label,
+            color: componentColor(x.id),
+            value: parts.get(x.id)!,
+            text: count(parts.get(x.id)!),
+          })),
+        ),
       ),
-    ),
-  );
-  out.push(memory(loadedParams(m), m.params, cachePerToken(m.config), conf?.max_position_embeddings));
+    );
+  const s = shapeNow(m),
+    loaded = loadedParams(m, s);
+  if (loaded !== null) out.push(memory(loaded, m.params!, s));
   const order = DTYPES.filter(d => types.has(d.label));
   out.push(
     section(
@@ -194,13 +199,15 @@ function modelPanel(): Node[] {
   return out;
 }
 
-/** Weights plus key-value cache for a chosen precision and context length. */
-function memory(params: number, stored: number, perToken: number | null, limit: unknown): HTMLElement {
-  const max = typeof limit === 'number' ? Math.max(10, Math.min(20, Math.ceil(Math.log2(limit)))) : 17;
+/** Weights plus key-value cache for a chosen precision and context length. Without a shape, only the weights are known. */
+function memory(params: number, stored: number, s: Shape | string): HTMLElement {
+  const limit = typeof s === 'string' ? Infinity : s.maxContext,
+    max = Math.max(7, Math.min(20, Math.ceil(Math.log2(limit)))),
+    short = typeof s === 'string' ? [] : s.windows.filter(Number.isFinite);
   const result = h('div', { class: 'memory' });
   const slider = h('input', {
     type: 'range',
-    min: '10',
+    min: '7',
     max: String(max),
     step: '1',
     value: Math.min(plan.context, max),
@@ -212,18 +219,13 @@ function memory(params: number, stored: number, perToken: number | null, limit: 
   });
   const ctx = h('span', { class: 'num' });
   const draw = () => {
-    const tokens = Math.min(2 ** Number(slider.value), typeof limit === 'number' ? limit : Infinity),
+    const tokens = Math.min(2 ** Number(slider.value), limit),
       w = (params * Number(plan.bits)) / 8,
-      kv = perToken ? perToken * tokens : 0;
+      kv = typeof s === 'string' ? 0 : cacheBytes(s, tokens, loadNow().cache);
     ctx.textContent = `${tokens.toLocaleString('en-US')} tokens`;
     result.replaceChildren(
-      h(
-        'div',
-        { class: 'mem-total' },
-        h('b', {}, bytes(w + kv)),
-        h('span', { class: 'muted' }, perToken ? 'weights + KV cache' : 'weights'),
-      ),
-      ...(perToken
+      h('div', { class: 'mem-total' }, h('b', {}, bytes(w + kv)), h('span', { class: 'muted' }, kv ? 'weights + KV cache' : 'weights')),
+      ...(kv
         ? [
             h(
               'div',
@@ -264,12 +266,14 @@ function memory(params: number, stored: number, perToken: number | null, limit: 
   return section(
     'Inference memory',
     bits,
-    perToken ? h('label', { class: 'slider' }, h('span', {}, 'Context length', ctx), slider) : null,
+    typeof s === 'string' ? null : h('label', { class: 'slider' }, h('span', {}, 'Context length', ctx), slider),
     result,
     note(
-      perToken
-        ? 'One sequence, FP16 KV cache at every layer. Excludes quantization scales, activations and runtime overhead.'
-        : 'Weights only. Excludes quantization scales, activations and runtime overhead.',
+      `${
+        typeof s === 'string'
+          ? `No estimate of the KV cache. ${s}`
+          : `One sequence, ${cacheBits(s, loadNow().cache)}-bit KV cache.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}`
+      } Excludes quantization scales, activations and runtime overhead.`,
     ),
     params < stored ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,
   );
@@ -327,7 +331,6 @@ function tensorPanel(t: Tensor): Node[] {
         h('span', {}, shape(t.shape)),
         h('span', {}, bytes(t.bytes)),
       ),
-      t.ref.quant?.guessed ? note('Bit width was inferred from tensor shapes because config.json does not state it.') : null,
       app.open || t.kind === 'opaque' ? null : h('button', { class: 'primary', onclick: () => app.set({ open: t }) }, 'Look inside'),
     ),
   ];
@@ -383,7 +386,7 @@ function tensorPanel(t: Tensor): Node[] {
     );
 
   if (t.kind === 'opaque') {
-    out.push(section('Values', note(`Decoding ${t.dtype} is not supported yet; only the size is shown.`)));
+    out.push(section('Values', note(`${t.undecoded} Only the size is shown.`)));
     return out;
   }
   if (!s) {
@@ -447,7 +450,8 @@ function tensorPanel(t: Tensor): Node[] {
 
   const peers = t.layer < 0 ? [] : app.model!.tensors.filter(x => x.role === t.role && x.stack === t.stack && !/\*/.test(x.role));
   const m = app.metric;
-  if (m && peers.length > 2)
+  // Lenses for weights have no value for scales and other data.
+  if (m && peers.length > 2 && peers.some(p => !Number.isNaN(app.value(p))))
     out.push(
       section(
         `${m.label} by layer`,
@@ -472,11 +476,20 @@ function tensorPanel(t: Tensor): Node[] {
       rows([
         ['File', t.shard],
         ['Matrix view', `${t.rows.toLocaleString('en-US')} × ${t.cols.toLocaleString('en-US')}`],
+        ...(t.ref.scale ? [['Scale', scaleText(t, t.ref.scale)] as [string, string]] : []),
       ]),
     ),
   );
   return out;
 }
+
+/** The weights are the stored numbers times this. */
+const scaleText = (t: Tensor, { rows, cols }: Scale): string =>
+  rows >= t.rows && cols >= t.cols
+    ? 'one for the whole matrix'
+    : rows === 1 && cols >= t.cols
+      ? 'one for each row'
+      : `one for ${rows} × ${cols} weights`;
 
 function spectrumSection(t: Tensor): HTMLElement {
   const other = app.compare?.pairs.get(t.name),
@@ -494,9 +507,12 @@ function spectrumSection(t: Tensor): HTMLElement {
         rows([
           ['Effective rank', num(s.effectiveRank)],
           ['Rank for 90% energy', `${s.rank90} of ${s.values.length}`],
-          ['Above noise edge', String(s.aboveNoise)],
+          ['Above noise', `${s.aboveNoise} of ${s.values.length}`],
           ['Largest singular value', num(s.values[0])],
         ]),
+        note(
+          'Above noise: random noise has no such direction in more than 99% of all cases. Weak directions next to strong ones can be missing.',
+        ),
       );
     return h(
       'button',
@@ -523,7 +539,7 @@ function spectrumSection(t: Tensor): HTMLElement {
       other ? 'A low-rank delta is the signature of a merged LoRA adapter.' : 'Singular value spectrum and effective rank of the matrix.',
     ),
     // The number of multiplications, which takes 10 seconds or more.
-    (t.params * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
+    cells(t) * Math.min(t.rows, t.cols) > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
     h('div', { class: 'buttons' }, block('W', null), other && changed !== 0 ? block('ΔW', other) : null),
   );
 }

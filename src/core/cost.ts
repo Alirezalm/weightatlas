@@ -1,8 +1,23 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
-import { bytes, count, plural } from './format.ts';
-import type { Model, Tensor } from './model.ts';
-import { attendedPerStep, cacheBytes, estimate, roleOf, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
-import { componentOf } from './structure.ts';
+import { bytes, count, plural, times } from './format.ts';
+import type { Model } from './model.ts';
+import {
+  attendedPerStep,
+  cacheBits,
+  cacheBytes,
+  cachedTokens,
+  computeLimit,
+  estimate,
+  fewestExperts,
+  kept,
+  kvBytes,
+  multiplies,
+  weightBytes,
+  work,
+  type Load,
+  type Setup,
+  type Shape,
+} from './perf.ts';
 
 export type Part = 'attention' | 'mlp' | 'experts' | 'head' | 'other';
 export const PARTS: { id: Part | 'kv'; label: string }[] = [
@@ -10,7 +25,7 @@ export const PARTS: { id: Part | 'kv'; label: string }[] = [
   { id: 'mlp', label: 'MLP' },
   { id: 'experts', label: 'MoE experts' },
   { id: 'head', label: 'lm_head' },
-  { id: 'other', label: 'norms and other' },
+  { id: 'other', label: 'norms' },
   { id: 'kv', label: 'KV cache' },
 ];
 /** Bytes and operations of one tensor in one decode step for all users. */
@@ -22,53 +37,37 @@ export interface Cost {
   cache: number;
 }
 
-/** Tensors that fill the cache of each layer: keys and values, or the one matrix that makes both. */
-function cacheOwners(m: Model): Map<number, Tensor[]> {
-  const size = new Map<string, number>(),
-    out = new Map<number, Tensor[]>();
-  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + t.params);
-  // Vision or audio towers have attention too, but keep no cache.
-  const main = [...size].sort((a, b) => b[1] - a[1])[0]?.[0],
-    all = m.tensors.filter(t => t.layer >= 0 && t.stack === main && t.rows > 1 && componentOf(t) === 'attention');
-  for (const t of all) out.set(t.layer, [...(out.get(t.layer) ?? []), t]);
-  // The first pattern that matches in a layer wins; without any, the whole attention shares the cache.
-  const KV = [/(^|[._])(k_proj|v_proj|key|value|wk|wv|to_k|to_v)\.weight$/, /(qkv|c_attn|query_key_value|qkv_proj)\.weight$/];
-  for (const [layer, list] of out) out.set(layer, KV.map(x => list.filter(t => x.test(t.role))).find(x => x.length) ?? list);
-  return out;
-}
-
-/** The sums over all tensors equal what `estimate` counts for the whole model. */
+/**
+ * The sums over all tensors equal what `estimate` counts for the whole model. A step reads only some of the experts, and which
+ * ones is unknown, so each of them gets an equal share.
+ */
 export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
   const out = new Map<string, Cost>(),
-    owners = cacheOwners(m),
-    hasHead = m.tensors.some(t => roleOf(t, !!s.moe) === 'head');
+    // The cache of a layer belongs to its key and value matrices, or to the one matrix that makes both.
+    owners = new Map<number, number>();
+  for (const t of m.tensors) if (s.roles.get(t.name) === 'cache') owners.set(t.layer, (owners.get(t.layer) ?? 0) + 1);
   for (const t of m.tensors) {
-    let r = roleOf(t, !!s.moe);
-    // Tied models read the embedding as their output layer, or a stored copy of it.
-    if (r === 'embed') {
-      if (!s.tied || hasHead) {
-        out.set(t.name, { part: 'other', read: 0, readCache: 0, ops: 0, cache: 0 });
-        continue;
-      }
-      r = 'head';
+    const role = s.roles.get(t.name)!;
+    if (role === 'idle' || role === 'unused') {
+      out.set(t.name, { part: 'other', read: 0, readCache: 0, ops: 0, cache: 0 });
+      continue;
     }
-    const c = componentOf(t),
-      share = r === 'experts' ? touched(s, l.users) : 1,
-      active = r === 'experts' ? s.moe!.used / s.moe!.total : 1;
+    const params = t.params!, // There is no shape without it.
+      share = role === 'experts' ? fewestExperts(s) : 1;
     const cost: Cost = {
-      part: r === 'experts' ? 'experts' : r === 'head' ? 'head' : c === 'attention' ? 'attention' : c === 'mlp' ? 'mlp' : 'other',
-      read: (l.precision === 'stored' ? t.bytes : (t.params * l.precision) / 8) * share,
+      part: role === 'cache' ? 'attention' : role === 'norm' ? 'other' : role,
+      read: (l.precision === 'stored' ? t.bytes : (params * l.precision) / 8) * share,
       readCache: 0,
-      ops: 2 * t.params * active * l.users,
+      ops: multiplies(t, role) ? 2 * params * share * l.users : 0,
       cache: 0,
     };
-    const own = owners.get(t.layer),
-      w = s.windows[t.layer];
-    if (own?.includes(t) && w) {
-      const attended = (l.users * attendedPerStep(w, l)) / own.length;
-      cost.readCache = attended * s.kvPerLayerToken;
+    if (role === 'cache') {
+      const window = s.windows[t.layer],
+        part = l.users / owners.get(t.layer)!,
+        attended = attendedPerStep(window, l) * part;
+      cost.readCache = attended * kvBytes(s, l.cache);
       cost.read += cost.readCache;
-      cost.cache = (l.users * Math.min(w, l.prompt + l.output) * s.kvPerLayerToken) / own.length;
+      cost.cache = kept(window, cachedTokens(l)) * part * kvBytes(s, l.cache);
       cost.ops += attended * 4 * s.heads * s.headDim;
     }
     out.set(t.name, cost);
@@ -110,13 +109,16 @@ export function insights(s: Shape, hw: Setup, l: Load): string[] {
   const e = estimate(s, hw, l),
     out: string[] = [],
     kv = e.cachePerStep,
+    how = e.for16Bit ? ' with 16-bit arithmetic' : '',
     at = (users: number) => estimate(s, hw, { ...l, users });
   if (s.moe)
     out.push(
-      `MoE routes each token to ${s.moe.used} of ${s.moe.total} experts, so a single request reads ${bytes(at(1).bytesPerStep)} per token from ${bytes(e.weights)} of weights.${l.users > 1 ? ` At concurrency ${l.users}, ${touched(s, l.users) > 0.99 ? 'nearly all' : share(touched(s, l.users))} of the experts are active in each step.` : ''}`,
+      l.users > 1
+        ? `MoE routes each token to ${s.moe.used} of ${s.moe.total} experts. A step reads ${bytes(e.weightsPerPass)} of weights if all requests need the same ones, as shown here, and up to ${bytes(e.mostPerPass)} if not.`
+        : `MoE routes each token to ${s.moe.used} of ${s.moe.total} experts, so a step for one request reads only ${bytes(e.weightsPerPass)} of ${bytes(e.weights)} of weights.`,
     );
   if (e.limit === 'compute')
-    out.push(`Decode is compute-bound here: memory traffic takes ${share(e.stepMemory / e.stepCompute!)} of the compute time.`);
+    out.push(`Decode${how} is compute-bound here: memory traffic takes ${share(e.stepMemory / e.stepCompute!)} of the compute time.`);
   const cross = firstUsers(users => at(users).cachePerStep > at(users).bytesPerStep / 2);
   if (kv > e.bytesPerStep / 2)
     out.push(
@@ -132,31 +134,44 @@ export function insights(s: Shape, hw: Setup, l: Load): string[] {
     );
   if (e.limit !== 'compute' && e.stepCompute !== null) {
     const busy = firstUsers(users => at(users).limit === 'compute');
-    if (busy && busy <= e.maxUsers) out.push(`Decode becomes compute-bound from concurrency ${busy}.`);
+    if (busy && busy <= e.maxUsers) out.push(`Decode becomes compute-bound from concurrency ${busy}${how}.`);
   }
   return out.slice(0, 3);
 }
 
-export const cachePerToken = (s: Shape): number => s.layers * s.kvPerLayerToken;
 export const attentionKind = (s: Shape): string =>
   s.kvHeads === 1 && s.heads > 1 ? 'Multi-query' : s.kvHeads < s.heads ? 'Grouped-query' : 'Multi-head';
 
-const times = (r: number) => `${Number(r.toPrecision(r < 10 ? 2 : 3))}×`;
+/** Without a limit for compute, a throughput bound counts less than others do, so a ratio of the two means nothing. */
+const comparable = (hw: Setup, l: Load) => (a: Shape, b: Shape) => !computeLimit(a, hw, l) === !computeLimit(b, hw, l);
+
 /** What sets two designs apart, in sentences. `a` and `b` are the names to use. */
 export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup | null, l: Load): string[] {
   const out: string[] = [],
-    ka = cachePerToken(a),
-    kb = cachePerToken(b);
+    tokens = l.prompt + l.output,
+    length = `${tokens.toLocaleString('en-US')} tokens`,
+    cache = (s: Shape) => cacheBytes(s, cachedTokens(l), l.cache),
+    ka = cache(a),
+    kb = cache(b);
   if (Math.max(ka / kb, kb / ka) >= 1.1) {
     const [few, many, name, other] = ka < kb ? [a, b, na, nb] : [b, a, nb, na],
-      why: string[] = [];
+      why: string[] = [],
+      /** Tokens that a layer keeps, on average. */
+      perLayer = (s: Shape) => cache(s) / kvBytes(s, l.cache) / s.layers,
+      windows = few.windows.filter(w => w < tokens);
     if (few.kvHeads < many.kvHeads) why.push(`${plural(few.kvHeads, 'KV head')} instead of ${many.kvHeads}`);
     if (few.headDim < many.headDim) why.push(`head dim ${few.headDim} instead of ${many.headDim}`);
     if (few.layers < many.layers) why.push(`${few.layers} layers instead of ${many.layers}`);
+    const [fewBits, manyBits] = [few, many].map(s => cacheBits(s, l.cache));
+    if (fewBits < manyBits) why.push(`${fewBits} bits instead of ${manyBits}`);
+    if (perLayer(few) < perLayer(many))
+      why.push(`a window of ${windows[0].toLocaleString('en-US')} tokens in ${plural(windows.length, 'layer')}`);
+    const last = why.pop();
     out.push(
-      `${name} needs ${times(Math.max(ka, kb) / Math.min(ka, kb))} less KV cache per token than ${other}: ${why.join(', ').replace(/, ([^,]*)$/, ' and $1')}. The same memory holds that many more tokens.`,
+      `${name} needs ${times(Math.max(ka, kb) / Math.min(ka, kb))} less KV cache than ${other} for ${length}: ${why.length ? `${why.join(', ')} and ` : ''}${last}. The same memory holds that many more requests of this length.`,
     );
-  } else out.push(`Both need about the same KV cache per token, ${bytes(ka)}.`);
+  } else if (ka === kb) out.push(`Both need the same KV cache for ${length}, ${bytes(ka)}.`);
+  else out.push(`Both need about the same KV cache for ${length}, ${bytes(ka)} and ${bytes(kb)}.`);
   for (const [s, n, o, on] of [
     [a, na, b, nb],
     [b, nb, a, na],
@@ -178,9 +193,11 @@ export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup |
     out.push(
       none.length
         ? `${none.join(' and ')} ${none.length > 1 ? 'do' : 'does'} not fit in GPU memory at concurrency ${l.users} and this sequence length.`
-        : Math.max(r, 1 / r) < 1.05
-          ? `At concurrency ${l.users}, both have about the same throughput bound.`
-          : `At concurrency ${l.users}, the throughput bound of ${r > 1 ? na : nb} is ${times(Math.max(r, 1 / r))} that of ${r > 1 ? nb : na}.`,
+        : !comparable(hw, l)(a, b)
+          ? `The throughput bounds cannot be compared. Engines compute ${computeLimit(a, hw, l) ? nb : na} with fewer than 16 bits, and the benchmark measures only 16.`
+          : Math.max(r, 1 / r) < 1.05
+            ? `At concurrency ${l.users}, both have about the same throughput bound.`
+            : `At concurrency ${l.users}, the throughput bound of ${r > 1 ? na : nb} is ${times(Math.max(r, 1 / r))} that of ${r > 1 ? nb : na}.`,
     );
   }
   return out;
@@ -192,32 +209,37 @@ export interface Fact {
   get: (s: Shape) => number | null;
   format: (v: number) => string;
   note?: string;
+  /** Whether a ratio of the two numbers means anything. It does when this is missing. */
+  comparable?: (a: Shape, b: Shape) => boolean;
 }
 export function costFacts(hw: Setup | null, l: Load): Fact[] {
-  const e = (f: (x: ReturnType<typeof estimate>) => number | null) => (s: Shape) => (hw ? f(estimate(s, hw, l)) : null),
-    any = { bandwidth: 1, flops: 1, memory: 1, usable: 1 };
+  const tokens = l.prompt + l.output,
+    cache = (s: Shape) => cacheBytes(s, cachedTokens(l), l.cache);
   return [
     { label: 'Weight memory', get: s => weightBytes(s, l.precision), format: bytes },
-    { label: 'KV cache per token', get: cachePerToken, format: bytes },
-    {
-      label: 'KV cache per request',
-      get: s => cacheBytes(s, l.prompt + l.output),
-      format: bytes,
-      note: `${count(l.prompt + l.output)} tokens`,
-    },
-    { label: 'Memory traffic per decode step', get: s => estimate(s, any, l).bytesPerStep, format: bytes, note: `concurrency ${l.users}` },
+    // With a sliding window, further tokens need less than the first ones.
+    { label: 'KV cache per token', get: s => cache(s) / cachedTokens(l), format: bytes, note: `average over ${count(tokens)} tokens` },
+    { label: 'KV cache per request', get: cache, format: bytes, note: `${count(tokens)} tokens` },
+    { label: 'Memory traffic per decode step', get: s => work(s, l).bytesPerStep, format: bytes, note: `concurrency ${l.users}` },
     {
       label: 'FLOPs per decode step',
-      get: s => estimate(s, any, l).stepCompute,
+      get: s => work(s, l).opsPerStep,
       format: v => `${count(Math.round(v))} FLOP`,
       note: `concurrency ${l.users}`,
     },
-    { label: 'Max. concurrency', get: e(x => x.maxUsers), format: count },
-    {
-      label: 'Throughput per request, upper bound',
-      get: e(x => (x.fits ? x.perUser : null)),
-      format: v => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} tok/s`,
-      note: 'TTFT included',
-    },
+    ...(hw ? speedFacts(hw, l) : []),
   ];
 }
+const speedFacts = (hw: Setup, l: Load): Fact[] => [
+  { label: 'Max. concurrency, upper bound', get: s => estimate(s, hw, l).maxUsers, format: count },
+  {
+    label: 'Throughput per request, upper bound',
+    get: s => {
+      const e = estimate(s, hw, l);
+      return e.fits ? e.perUser : null;
+    },
+    format: v => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} tok/s`,
+    note: 'TTFT included',
+    comparable: comparable(hw, l),
+  },
+];

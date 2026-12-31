@@ -7,7 +7,7 @@ import { isWeights } from '../core/metrics.ts';
 import { NO_ACCESS } from '../core/source.ts';
 import { app, type Section, type View } from './app.ts';
 import { AtlasView, shortRole } from './atlas.ts';
-import { auth } from './auth.ts';
+import { auth, newLink } from './auth.ts';
 import { face, token } from './color.ts';
 import { DepthView } from './depth.ts';
 import { download, h, icon, svg, tooltip } from './dom.ts';
@@ -17,14 +17,13 @@ import { HardwareView } from './hardware.ts';
 import { MapView } from './map.ts';
 import { renderPanel } from './panel.ts';
 import { markLegend, rail, renderLegend, renderRail } from './rail.ts';
-import { ServerView } from './server.ts';
 import { SpeedView } from './speed.ts';
 import { TableView } from './table.ts';
 import { TensorView } from './tensor.ts';
 import { updateCosts } from './scenario.ts';
 import { VersusView } from './versus.ts';
 import { renderWhatIf, whatIf } from './whatif.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 
 const root = document.getElementById('app')!;
 const logo = () =>
@@ -112,7 +111,7 @@ const home = h(
     h(
       'p',
       { class: 'lead' },
-      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and throughput for your GPU, checked against a live vLLM server. Runs locally.',
+      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and throughput for your GPU. Runs locally.',
     ),
     h(
       'div',
@@ -371,7 +370,7 @@ function renderWorkspace(): void {
     tensorView = null;
   }
   if (app.open && !tensorView) {
-    if (app.open.kind === 'opaque' || !app.open.params) app.open = null;
+    if (app.open.kind === 'opaque' || !cells(app.open)) app.open = null;
     else tensorView = new TensorView(app.open);
   }
   const current = tensorView ?? views[app.view];
@@ -447,12 +446,11 @@ function exportAs(kind: string): void {
 }
 
 // ---- sections ----
-const pages = { hardware: new HardwareView(), speed: new SpeedView(), server: new ServerView() };
+const pages = { hardware: new HardwareView(), speed: new SpeedView() };
 const SECTIONS: [Section, string][] = [
   ['models', 'Models'],
   ['hardware', 'Hardware'],
   ['speed', 'Roofline'],
-  ['server', 'Serving'],
 ];
 const nav = h(
   'nav',
@@ -491,7 +489,7 @@ document.addEventListener('keydown', e => {
 // ---- address bar: keeps model, comparison, view and tensor across reloads ----
 let restoring = true;
 function writeHash(): void {
-  if (restoring) return;
+  if (restoring || newLink()) return;
   const q = new URLSearchParams();
   if (app.section !== 'models') q.set('p', app.section);
   if (app.model) {

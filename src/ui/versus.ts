@@ -1,21 +1,17 @@
 /** Two models side by side: what differs in the design, and what each difference costs. */
 import { attentionKind, contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
-import { bytes, count, plural } from '../core/format.ts';
-import type { Model, Tensor } from '../core/model.ts';
-import type { Shape } from '../core/perf.ts';
+import { bytes, count, moreOrLess, plural } from '../core/format.ts';
+import { sizeOf, type Model, type Tensor } from '../core/model.ts';
+import { estimate, type Shape } from '../core/perf.ts';
 import { componentOf, flowRank } from '../core/structure.ts';
 import { app } from './app.ts';
 import { shortRole } from './atlas.ts';
 import { componentColor } from './color.ts';
 import { h, svg, tooltip } from './dom.ts';
-import { block } from './hardware.ts';
-import { hardware, loadNow, shapeNow } from './scenario.ts';
+import { block, noSpeed } from './hardware.ts';
+import { box } from './machine.ts';
+import { bound, hardware, loadNow, shapeNow } from './scenario.ts';
 import { readBar, readKeys } from './whatif.ts';
-
-const ratio = (r: number) => {
-  const k = Math.max(r, 1 / r);
-  return `${Number(k.toPrecision(k < 10 ? 2 : 3))}× ${r > 1 ? 'more' : 'less'}`;
-};
 
 export class VersusView {
   readonly el = h('div', { class: 'stage scroll' });
@@ -33,7 +29,7 @@ export class VersusView {
         !!app.compare,
         b?.entry.id,
         b?.fingerprint,
-        hw,
+        hw ?? [box.machine?.gpus.length, box.bench, box.benching, box.error],
         l,
         document.documentElement.dataset.theme,
       ]);
@@ -81,7 +77,8 @@ export class VersusView {
       const pa = readParts(tensorCosts(a, sa, l)),
         pb = readParts(tensorCosts(b, sb, l)),
         sum = (p: typeof pa) => p.reduce((x, y) => x + y.bytes, 0),
-        max = Math.max(sum(pa), sum(pb));
+        max = Math.max(sum(pa), sum(pb)),
+        limits = hw ? [sa, sb].map(s => estimate(s, hw.setup, l)) : [];
       const line = (n: string, p: typeof pa) =>
         h(
           'div',
@@ -99,7 +96,8 @@ export class VersusView {
         ),
         block(
           'Inference cost',
-          hw ? `Throughput is the roofline upper bound on ${hw.name}.` : 'Select a GPU below to estimate throughput.',
+          hw ? `Throughput is the roofline ${bound('upper', limits.find(e => e.for16Bit) ?? limits[0])} on ${hw.name}.` : '',
+          hw ? null : noSpeed(),
           this.facts(costFacts(hw?.setup ?? null, l), sa, sb, na, nb),
         ),
       );
@@ -165,7 +163,7 @@ export class VersusView {
               h('th', {}, f.label, f.note ? h('small', { class: 'muted' }, f.note) : null),
               cell(x),
               cell(y),
-              h('td', {}, x && y ? (Math.abs(x / y - 1) < 0.02 ? 'the same' : ratio(x / y)) : '–'),
+              h('td', {}, x && y && f.comparable?.(a, b) !== false ? moreOrLess(x, y) : '–'),
             );
           }),
         ),
@@ -187,7 +185,7 @@ export class VersusView {
       return w.length ? `sliding window, ${n(w[0])} tokens in ${w.length} of ${x.layers} layers` : 'full';
     };
     const rows: [string, (m: Model, x: Shape | string) => string][] = [
-      ['Parameters', m => count(m.params)],
+      ['Parameters', m => (m.params === null ? 'unknown' : count(m.params))],
       ['Dtype', m => `mostly ${types(m)}, ${bytes(m.bytes)}`],
       ['Layers', (m, x) => (typeof x === 'string' ? n(conf(m).num_hidden_layers ?? conf(m).n_layer) : n(x.layers))],
       ['Hidden size', (m, x) => (typeof x === 'string' ? n(conf(m).hidden_size ?? conf(m).n_embd) : n(x.hidden))],
@@ -196,11 +194,11 @@ export class VersusView {
       ['Attention window', (_, x) => s(x, window)],
       [
         'Feed-forward',
-        (m, x) =>
+        (_, x) =>
           s(x, y =>
             y.moe
               ? `MoE, ${y.moe.total} experts, top-${y.moe.used}`
-              : `dense, intermediate size ${n(conf(m).intermediate_size ?? 4 * y.hidden)}`,
+              : `dense${y.intermediate === null ? '' : `, intermediate size ${n(y.intermediate)}`}`,
           ),
       ],
       ['Vocabulary size', (m, x) => (typeof x === 'string' ? n(conf(m).vocab_size) : n(x.vocab))],
@@ -239,13 +237,14 @@ interface Matrix {
 function blockOf(m: Model): Matrix[] {
   const s = app.model === m ? app.structure.stacks[0]?.name : undefined,
     size = new Map<string, number>();
-  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + t.params);
+  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + sizeOf(t));
   const stack = s ?? [...size].sort((a, b) => b[1] - a[1])[0]?.[0],
     mine = m.tensors.filter(t => t.layer >= 0 && t.stack === stack),
     layer = Math.floor((Math.max(-1, ...mine.map(t => t.layer)) + 1) / 2),
     out = new Map<string, Matrix>();
   for (const t of mine) {
-    if (t.layer !== layer || t.shape.length < 2) continue;
+    // Scales have no weights, and without their number the shape of packed weights is unknown.
+    if (t.layer !== layer || t.shape.length < 2 || !t.params) continue;
     const [rows, cols] = t.shape.slice(-2),
       have = out.get(t.role),
       copies = t.params / (rows * cols);

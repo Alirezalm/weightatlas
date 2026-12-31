@@ -215,7 +215,6 @@ export function lineChart(
     log?: boolean;
     format: (v: number) => string;
     xLabel: (x: number) => string;
-    rule?: { y: number; label: string };
     dots?: boolean;
     label: string;
   },
@@ -225,7 +224,6 @@ export function lineChart(
   if (ok.length < 2) return h('p', { class: 'muted' }, 'Not enough values to draw.');
   const f = (v: number) => (o.log ? Math.log10(v) : v),
     ys = ok.map(p => f(p.y));
-  if (o.rule && o.rule.y > 0) ys.push(f(o.rule.y));
   let lo = Math.min(...ys),
     hi = Math.max(...ys);
   const range = hi - lo < 1e-12 ? o.format(ok[0].y) : `${o.format(o.log ? 10 ** lo : lo)} to ${o.format(o.log ? 10 ** hi : hi)}`;
@@ -266,9 +264,6 @@ export function lineChart(
     },
     svg('rect', { x: 0, y: 0, width: W, height: H, class: 'hit' }),
     svg('line', { x1: 0, x2: W, y1: H, y2: H, class: 'axis' }),
-    o.rule && o.rule.y > 0
-      ? [svg('line', { x1: 0, x2: W, y1: Y(o.rule.y), y2: Y(o.rule.y), class: 'rule' }), text(W, Y(o.rule.y) - 4, o.rule.label, 'end')]
-      : [],
     svg('path', { d: ok.map((p, i) => `${i ? 'L' : 'M'}${X(p.x).toFixed(1)} ${Y(p.y).toFixed(1)}`).join(''), class: 'line' }),
     ...ok.filter(p => p.mark).map(p => svg('circle', { cx: X(p.x), cy: Y(p.y), r: 4.5, class: 'dot' })),
     cursor,
@@ -289,7 +284,6 @@ export function spectrumChart(s: Spectrum): Element {
     log: true,
     format: num,
     xLabel: x => `#${x}`,
-    rule: { y: s.noiseEdge, label: 'Marchenko–Pastur edge' },
     label: 'Singular values, largest first',
   });
 }

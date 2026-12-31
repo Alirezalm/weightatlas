@@ -1,111 +1,100 @@
 /**
- * Upper limits for LLM inference speed. A decode step must read every active weight and the whole
- * key-value cache from memory once, and do a known amount of arithmetic. Whichever takes longer sets
- * the best possible time. Real engines are always slower than this.
+ * Limits for the speed of LLM inference that no engine can beat. A decode step must read every active weight and the whole
+ * key-value cache from memory once, and do a known amount of arithmetic. Whichever takes longer sets the best possible
+ * time. What this takes for granted: the matrices are much larger than the caches of the GPU, each pass over the model
+ * yields at most one token for a request (no speculative decoding), prompts are not in the cache already, and engines
+ * calculate with 16 bits.
  */
+import { architecture, type Architecture, type Role } from './arch.ts';
 import type { Model, Tensor } from './model.ts';
-import { componentOf } from './structure.ts';
+import { quantizedMath, splitName } from './packed.ts';
 
-export interface Shape {
+export interface Shape extends Architecture {
   name: string;
-  layers: number;
-  hidden: number;
-  heads: number;
-  headDim: number;
-  vocab: number;
-  maxContext: number | null;
-  /** Bytes of key-value cache for one token in one layer at 16 bits. */
-  kvPerLayerToken: number;
-  kvHeads: number;
-  /** Attention window of each layer; Infinity for full attention. */
-  windows: number[];
+  /** Numbers in the key-value cache for one token in one layer, and the bits for each if the engine follows the checkpoint. */
+  kvPerToken: number;
+  kvBits: number;
+  /** Values between the matrices of a feed-forward layer. Null if the layers differ or have experts. */
+  intermediate: number | null;
   /** Parameters outside experts that every token uses, without the output layer. */
   dense: number;
   head: number;
   experts: number;
-  moe: { total: number; used: number } | null;
+  /** The part of them that multiplies. Norms and biases are not in it. */
+  matrices: { dense: number; head: number; experts: number };
+  /** The checkpoint also quantizes what the matrices are multiplied with, so engines calculate with fewer than 16 bits. */
+  quantizedMath: boolean;
   /** Bytes per parameter as stored, for each part. */
   stored: { dense: number; head: number; experts: number };
-  /** Embedding parameters and bytes held in memory but not read in full. */
+  /** Parameters and bytes held in memory but not read in full, such as an embedding table. */
   resident: { params: number; bytes: number };
-  tied: boolean;
 }
 
-export type Role = 'dense' | 'head' | 'experts' | 'embed';
-/** How a tensor takes part in a decode step. The parts of a tied model still have to be merged, see modelShape. */
-export function roleOf(t: Tensor, moe: boolean): Role {
-  if (t.layer < 0 && /lm_head|^output\./.test(t.name)) return 'head';
-  if (t.layer < 0 && componentOf(t) === 'embedding') return 'embed';
-  return moe && /expert/.test(t.name) && !/shared/.test(t.name) ? 'experts' : 'dense';
+/** Whether tokens are multiplied with this tensor as a matrix. The time for everything else is small, but not known. */
+export const multiplies = (t: Tensor, role: Role): boolean => role !== 'norm' && t.shape.length > 1 && splitName(t.name)[1] !== 'bias';
+
+/** Bits for each number in the key-value cache that the checkpoint asks for, or the type it names when that is unknown here. */
+function cacheScheme(m: Model): number | string {
+  const q = m.config?.quantization_config,
+    named = q?.kv_cache_quant_algo ?? q?.quantization?.kv_cache_quant_algo,
+    bits = q?.kv_cache_scheme?.num_bits ?? (named ? { FP8: 8, INT8: 8, NVFP4: 4 }[named as string] : 16);
+  return Number.isInteger(bits) && bits > 0 ? bits : String(bits ?? named);
 }
 
-/** Null, with a reason, when the config does not describe a decoder this model fits. */
+/** A sentence with the reason when there can be no estimate for this model. */
 export function modelShape(m: Model): Shape | string {
-  const c = m.config?.text_config ?? m.config;
-  if (!c) return 'There is no config.json next to the weights.';
-  const layers = c.num_hidden_layers ?? c.n_layer,
-    heads = c.num_attention_heads ?? c.n_head,
-    hidden = c.hidden_size ?? c.n_embd;
-  if (!layers || !heads || !hidden) return 'config.json does not define the number of layers, attention heads and hidden size.';
-  if (/bert|vit|clip|t5|whisper/i.test(c.model_type ?? '')) return 'This is not a decoder-only language model.';
-  if (c.kv_lora_rank) return 'Multi-head latent attention (MLA) is not supported yet.';
-  if (m.issues.some(x => /^(Missing shard|Found \d+ of)/.test(x))) return 'Some shards of this model are missing, so its size is unknown.';
-  const headDim = c.head_dim ?? hidden / heads,
-    kvHeads = c.num_key_value_heads ?? heads;
-  const E = c.num_local_experts ?? c.num_experts ?? c.n_routed_experts,
-    k = c.num_experts_per_tok ?? c.experts_per_token;
-  const sum = { dense: [0, 0], head: [0, 0], experts: [0, 0], embed: [0, 0] };
+  const a = architecture(m),
+    kvBits = cacheScheme(m);
+  if (typeof a === 'string') return a;
+  if (typeof kvBits === 'string') return `The config asks for a KV cache of type ${kvBits}, which is not supported.`;
+  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], unused: [0, 0, 0] },
+    widths = new Set<number>();
   for (const t of m.tensors) {
-    const part = roleOf(t, !!(E && k));
-    sum[part][0] += t.params;
-    sum[part][1] += t.bytes;
-  }
-  // Tied models reuse the embedding as the output layer, so it is read on every step. A stored copy is not loaded twice.
-  const tied: boolean = c.tie_word_embeddings ?? m.config?.tie_word_embeddings ?? sum.head[0] === 0;
-  if (tied) {
-    if (!sum.head[0]) sum.head = sum.embed;
-    sum.embed = [0, 0];
+    const role = a.roles.get(t.name)!,
+      part = sum[role in sum ? (role as keyof typeof sum) : 'dense'];
+    part[0] += t.params!; // There is no architecture without it.
+    part[1] += t.bytes;
+    if (!multiplies(t, role)) continue;
+    part[2] += t.params!;
+    if (role === 'mlp' && t.params) widths.add(t.params / a.hidden);
   }
   const per = ([p, b]: number[]) => (p ? b / p : 0);
-  const slide = typeof c.sliding_window === 'number' && c.use_sliding_window !== false ? (c.sliding_window as number) : Infinity;
   return {
+    ...a,
     name: m.name,
-    layers,
-    hidden,
-    heads,
-    headDim,
-    vocab: c.vocab_size ?? 32000,
-    maxContext: c.max_position_embeddings ?? null,
-    kvPerLayerToken: 2 * kvHeads * headDim * 2,
-    kvHeads,
-    tied,
-    windows: Array.from({ length: layers }, (_, i) =>
-      Array.isArray(c.layer_types) ? (/sliding/.test(c.layer_types[i]) ? slide : Infinity) : slide,
-    ),
+    kvPerToken: 2 * a.kvHeads * a.headDim,
+    kvBits,
+    intermediate: !a.moe && widths.size === 1 ? [...widths][0] : null,
     dense: sum.dense[0],
     head: sum.head[0],
     experts: sum.experts[0],
-    moe: E && k && sum.experts[0] ? { total: E, used: k } : null,
+    matrices: { dense: sum.dense[2], head: sum.head[2], experts: sum.experts[2] },
+    quantizedMath: quantizedMath(m),
     stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) },
-    resident: { params: sum.embed[0], bytes: sum.embed[1] },
+    resident: { params: sum.idle[0], bytes: sum.idle[1] },
   };
 }
 
-/** Parameters an engine keeps in memory. An output layer stored as a copy of a tied embedding is loaded once. */
-export function loadedParams(m: Model): number {
-  const s = modelShape(m);
-  return typeof s === 'string' ? m.params : s.dense + s.head + s.experts + s.resident.params;
-}
+/**
+ * Parameters an engine keeps in memory. An output layer stored as a copy of a tied embedding is loaded once. Null when
+ * the packing of some weights is unknown.
+ */
+export const loadedParams = (m: Model, s: Shape | string): number | null =>
+  typeof s === 'string' ? m.params : s.dense + s.head + s.experts + s.resident.params;
 
+/** Bits for each number, or as the checkpoint has it. */
 export type Precision = 'stored' | 16 | 8 | 4;
 export interface Setup {
-  /** Bytes per second and operations per second for all GPUs together. */ bandwidth: number;
+  /** Bytes per second and operations per second for all GPUs together. The operations are measured with 16-bit numbers. */
+  bandwidth: number;
   flops: number | null;
-  memory: number /** Share of memory the engine may use. */;
-  usable: number;
+  /** Bytes that weights and cache can use at most. */
+  memory: number;
 }
 export interface Load {
+  /** Of the weights, and of the key-value cache. */
   precision: Precision;
+  cache: Precision;
   prompt: number;
   output: number;
   users: number;
@@ -120,8 +109,16 @@ export function weightBytes(s: Shape, p: Precision): number {
     (p === 'stored' ? s.resident.bytes : (s.resident.params * p) / 8)
   );
 }
-/** Cache for one sequence that is `tokens` long. */
-export const cacheBytes = (s: Shape, tokens: number): number => s.windows.reduce((a, w) => a + Math.min(w, tokens), 0) * s.kvPerLayerToken;
+export const cacheBits = (s: Shape, p: Precision): number => (p === 'stored' ? s.kvBits : p);
+/** Bytes of cache for one token in one layer. */
+export const kvBytes = (s: Shape, p: Precision): number => (s.kvPerToken * cacheBits(s, p)) / 8;
+/** Tokens in the cache of a layer after `tokens` tokens. The next token only needs those that share a window with it. */
+export const kept = (window: number, tokens: number): number => Math.min(window - 1, tokens);
+/** Cache for one sequence after `tokens` tokens. */
+export const cacheBytes = (s: Shape, tokens: number, p: Precision): number =>
+  s.windows.reduce((a, w) => a + kept(w, tokens), 0) * kvBytes(s, p);
+/** Tokens in the cache at the end of a request. The last token of the reply is never processed. */
+export const cachedTokens = (l: Load): number => l.prompt + l.output - 1;
 
 /** How many tokens the first `n` tokens attend to together. Each one sees itself and what is still in the window. */
 const attendedBy = (n: number, window: number): number =>
@@ -135,21 +132,59 @@ export function attendedPerStep(window: number, l: Load): number {
   return (attendedBy(l.prompt + steps, window) - attendedBy(l.prompt, window)) / steps;
 }
 
-/** Expected share of experts that at least one of `n` tokens needs, if routing were even. */
-export const touched = (s: Shape, n: number) => (s.moe ? 1 - (1 - s.moe.used / s.moe.total) ** n : 0);
-const activePerToken = (s: Shape) => s.dense + (s.moe ? (s.experts * s.moe.used) / s.moe.total : s.experts);
-/** Bytes of weights that one pass over `tokens` tokens reads. The embedding table is only looked up. */
-const readBytes = (s: Shape, p: Precision, tokens: number) =>
-  s.dense * bytesPer(s, 'dense', p) + s.head * bytesPer(s, 'head', p) + s.experts * bytesPer(s, 'experts', p) * touched(s, tokens);
+/** The part of the experts that a pass needs at least, because all requests can be routed to the same ones. */
+export const fewestExperts = (s: Shape): number => (s.moe ? s.moe.used / s.moe.total : 1);
+/** The part that a pass needs at most, when no two tokens share an expert. */
+export const mostExperts = (s: Shape, tokens: number): number => Math.min(1, fewestExperts(s) * tokens);
+/** Bytes of weights in one pass over the model. The embedding table is only looked up. */
+const passBytes = (s: Shape, p: Precision, experts: number) =>
+  s.dense * bytesPer(s, 'dense', p) + s.head * bytesPer(s, 'head', p) + s.experts * bytesPer(s, 'experts', p) * experts;
 
-export interface Estimate {
+/** What a model needs under a load. This is the same on every machine. */
+export interface Work {
+  /** Bytes in memory: all weights, and the cache of one request at its full length. */
   weights: number;
   cachePerUser: number;
-  room: number /** Sequences whose full length fits in memory. */;
+  /** Bytes of weights that any pass reads. For an MoE model this is the least, and `mostPerPass` the most for one decode step. */
+  weightsPerPass: number;
+  mostPerPass: number;
+  /** One decode step for all requests: bytes read, the part of them that is cache, and operations. */
+  bytesPerStep: number;
+  cachePerStep: number;
+  opsPerStep: number;
+  /** Operations for one prompt. */
+  prefillOps: number;
+}
+
+export function work(s: Shape, l: Load): Work {
+  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
+    opsPerAttended = 4 * s.heads * s.headDim,
+    opsPerToken = 2 * (s.matrices.dense + s.matrices.experts * fewestExperts(s)),
+    attended = allLayers(w => attendedPerStep(w, l)),
+    cachePerStep = l.users * attended * kvBytes(s, l.cache),
+    weightsPerPass = passBytes(s, l.precision, fewestExperts(s));
+  return {
+    weights: weightBytes(s, l.precision),
+    cachePerUser: cacheBytes(s, cachedTokens(l), l.cache),
+    weightsPerPass,
+    mostPerPass: passBytes(s, l.precision, mostExperts(s, l.users)),
+    bytesPerStep: weightsPerPass + cachePerStep,
+    cachePerStep,
+    opsPerStep: l.users * (opsPerToken + 2 * s.matrices.head + attended * opsPerAttended),
+    // Only the last token of the prompt needs the output layer.
+    prefillOps: l.prompt * opsPerToken + 2 * s.matrices.head + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
+  };
+}
+
+export interface Estimate extends Work {
+  /** Bytes left for the cache. */
+  room: number;
+  /** Requests whose full length fits in memory at most. */
   maxUsers: number;
   fits: boolean;
-  /** Seconds. Null when compute speed is unknown. */
+  /** Seconds. Null when the speed of the arithmetic is unknown. */
   prefill: number | null;
+  /** Seconds for one decode step of all requests together. */
   step: number;
   stepMemory: number;
   stepCompute: number | null;
@@ -158,58 +193,52 @@ export interface Estimate {
   /** Output tokens per second, with the time for the prompts included. */
   perUser: number;
   total: number;
-  limit: 'memory bandwidth' | 'compute';
-  bytesPerStep: number;
-  /** The part of `bytesPerStep` that is cache. */
-  cachePerStep: number;
-  opsPerStep: number;
-  /** Processing one prompt: the operations, and the weights they are done with, which are read once. */
-  prefillOps: number;
-  prefillBytes: number;
+  /** What a decode step waits for, and what all requests together wait for, with their prompts. */
+  limit: Limit;
+  limitTogether: Limit;
+  /** Weights or cache have fewer than 16 bits. Some engines then also calculate with fewer, and can beat a limit for 16 bits. */
+  for16Bit: boolean;
 }
+type Limit = 'memory bandwidth' | 'compute';
+
+/** The benchmark multiplies 16-bit numbers. That is no limit for a checkpoint that engines run with fewer bits. */
+export const computeLimit = (s: Shape, hw: Setup, l: Load): number | null =>
+  s.quantizedMath && l.precision === 'stored' ? null : hw.flops;
 
 export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
-  const weights = weightBytes(s, l.precision),
-    length = l.prompt + l.output,
-    cachePerUser = cacheBytes(s, length),
-    room = hw.memory * hw.usable - weights;
-  const maxUsers = Math.max(0, Math.floor(room / cachePerUser));
-  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
-    opsPerAttended = 4 * s.heads * s.headDim;
-  const attended = allLayers(w => attendedPerStep(w, l)),
-    cachePerStep = l.users * attended * s.kvPerLayerToken,
-    bytesPerStep = readBytes(s, l.precision, l.users) + cachePerStep,
-    opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attended * opsPerAttended);
-  const stepMemory = bytesPerStep / hw.bandwidth,
-    stepCompute = hw.flops ? opsPerStep / hw.flops : null;
-  const step = Math.max(stepMemory, stepCompute ?? 0);
-  // Only the last token of the prompt needs the output layer.
-  const prefillOps = 2 * (l.prompt * activePerToken(s) + s.head) + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
-    prefillBytes = readBytes(s, l.precision, l.prompt);
-  const prefillMemory = prefillBytes / hw.bandwidth,
-    prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillMemory) : null;
-  // The pass over a prompt also yields the first token. While one request is served, every user's prompt has to be
-  // processed once, and the further tokens of all of them take one step each.
-  const latency = l.users * (prefill ?? prefillMemory) + (l.output - 1) * step;
+  const w = work(s, l),
+    flops = computeLimit(s, hw, l),
+    room = hw.memory - w.weights,
+    maxUsers = Math.max(0, Math.floor(room / w.cachePerUser)),
+    seconds = (bytes: number, ops: number) => Math.max(bytes / hw.bandwidth, flops ? ops / flops : 0),
+    limit = (bytes: number, ops: number): Limit => (flops && ops / flops > bytes / hw.bandwidth ? 'compute' : 'memory bandwidth');
+  const cache = w.cachePerStep / l.users,
+    ops = w.opsPerStep / l.users,
+    steps = l.output - 1, // The pass over the prompt also yields the first token.
+    // Every request needs all of its passes one after another, even if it is the only one.
+    alone = seconds(w.weightsPerPass, w.prefillOps) + steps * seconds(w.weightsPerPass + cache, ops),
+    // An engine can put the prompt of one request and the replies of others into the same pass. Memory and compute then
+    // work at the same time on different requests, so only the totals count. While one request passes through, the weights
+    // are read once for each of its tokens, and on average every user has one request processed.
+    all = [l.output * w.weightsPerPass + l.users * steps * cache, l.users * (w.prefillOps + steps * ops)] as const,
+    latency = Math.max(alone, seconds(...all)),
+    stepMemory = w.bytesPerStep / hw.bandwidth,
+    stepCompute = flops && w.opsPerStep / flops;
   return {
-    weights,
-    cachePerUser,
+    ...w,
     room,
     maxUsers,
     fits: maxUsers >= l.users,
-    prefill,
-    step,
+    prefill: flops && seconds(w.weightsPerPass, w.prefillOps),
+    step: Math.max(stepMemory, stepCompute ?? 0),
     stepMemory,
     stepCompute,
     latency,
     perUser: l.output / latency,
     total: (l.users * l.output) / latency,
-    limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth',
-    bytesPerStep,
-    cachePerStep,
-    opsPerStep,
-    prefillOps,
-    prefillBytes,
+    limit: limit(w.bytesPerStep, w.opsPerStep),
+    limitTogether: limit(...all),
+    for16Bit: !!flops && ((l.precision !== 'stored' && l.precision < 16) || cacheBits(s, l.cache) < 16),
   };
 }
 /** FLOPS that the roofline allows at an operational intensity in FLOP per byte. */

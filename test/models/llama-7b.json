@@ -1,0 +1,39 @@
+{
+  "source": "https://huggingface.co/huggyllama/llama-7b/tree/4782ad278652c7c71b72204d462d6d01eaaf7549",
+  "config": {
+    "architectures": ["LlamaForCausalLM"],
+    "bos_token_id": 1,
+    "eos_token_id": 2,
+    "hidden_act": "silu",
+    "hidden_size": 4096,
+    "initializer_range": 0.02,
+    "intermediate_size": 11008,
+    "max_position_embeddings": 2048,
+    "max_sequence_length": 2048,
+    "model_type": "llama",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 32,
+    "pad_token_id": 0,
+    "rms_norm_eps": 0.000001,
+    "tie_word_embeddings": false,
+    "torch_dtype": "float16",
+    "transformers_version": "4.28.0.dev0",
+    "use_cache": true,
+    "vocab_size": 32000
+  },
+  "tensors": {
+    "model.embed_tokens.weight": "F16 32000 4096",
+    "model.layers.{0-31}.input_layernorm.weight": "F16 4096",
+    "model.layers.{0-31}.mlp.down_proj.weight": "F16 4096 11008",
+    "model.layers.{0-31}.mlp.gate_proj.weight": "F16 11008 4096",
+    "model.layers.{0-31}.mlp.up_proj.weight": "F16 11008 4096",
+    "model.layers.{0-31}.post_attention_layernorm.weight": "F16 4096",
+    "model.layers.{0-31}.self_attn.k_proj.weight": "F16 4096 4096",
+    "model.layers.{0-31}.self_attn.o_proj.weight": "F16 4096 4096",
+    "model.layers.{0-31}.self_attn.q_proj.weight": "F16 4096 4096",
+    "model.layers.{0-31}.self_attn.rotary_emb.inv_freq": "F32 64",
+    "model.layers.{0-31}.self_attn.v_proj.weight": "F16 4096 4096",
+    "lm_head.weight": "F16 32000 4096",
+    "model.norm.weight": "F16 4096"
+  }
+}

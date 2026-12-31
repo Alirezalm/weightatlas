@@ -4,7 +4,7 @@
  * everywhere therefore shows as a line through the whole picture.
  */
 import { shape } from '../core/format.ts';
-import type { Tensor } from '../core/model.ts';
+import { sizeOf, type Tensor } from '../core/model.ts';
 import { transposed, type Component, type Row } from '../core/structure.ts';
 import { app } from './app.ts';
 import { Camera } from './camera.ts';
@@ -58,7 +58,7 @@ const HEAD = 30,
 
 export const shortRole = (r: string): string =>
   r
-    .replace(/\.weight$/, '')
+    .replace(/\.(weight|qweight|weight_packed)$/, '')
     .replace(/^attention\.output\./, 'attn.output.')
     .replace(/^(self_attn|self_attention|attention\.self|attention|attn|mlp|feed_forward)\./, '');
 
@@ -174,7 +174,7 @@ export class AtlasView {
       thin = (r: Row) => (r.flat ? 13 : 0);
     const gaps =
       s.stacks.length * 26 - 26 + s.stacks.reduce((a, x) => a + x.rows.reduce((g, _, i) => g + (i ? gapBefore(x.rows, i) : 0), 0), 0);
-    const weight = (r: Row) => (r.flat ? 0 : Math.sqrt(r.params / r.cells.filter(Boolean).length));
+    const weight = (r: Row) => (r.flat ? 0 : Math.sqrt(r.size / r.cells.filter(Boolean).length));
     const flex = rows.reduce((a, r) => a + weight(r), 0),
       room = bottom - y0 - gaps - rows.reduce((a, r) => a + thin(r), 0);
     const share = Math.max(0, room) / (flex || 1);
@@ -214,7 +214,7 @@ export class AtlasView {
     const column = (list: Tensor[], x: number) => {
       const shown = list.slice(0, SIDE_MAX),
         cap = 15,
-        wide = (t: Tensor) => (t.rows > 1 && t.cols > 1 ? Math.sqrt(t.params) : 0);
+        wide = (t: Tensor) => (t.rows > 1 && t.cols > 1 ? Math.sqrt(sizeOf(t)) : 0);
       const total = shown.reduce((a, t) => a + wide(t), 0),
         free = bottom - y0 - shown.length * (cap + 5) - shown.filter(t => !wide(t)).length * 13;
       let at = y0;
@@ -491,13 +491,13 @@ export class AtlasView {
       rows = s.rows.filter(r => !r.flat && r.cells.some(c => c?.some(t => app.stats.get(t.name)?.rms))),
       save = app.metricId;
     app.metricId = 'rms';
-    const total = rows.reduce((a, r) => a + Math.sqrt(r.params), 0);
+    const total = rows.reduce((a, r) => a + Math.sqrt(r.size), 0);
     let y = 0;
     g.fillStyle = token('--tile-empty');
     g.fillRect(0, 0, w, ht);
     for (const r of rows) {
       const range = textureRange(r.cells.flat()),
-        rh = (Math.sqrt(r.params) / total) * ht;
+        rh = (Math.sqrt(r.size) / total) * ht;
       if (range)
         r.cells.forEach((l, i) => {
           const p = l && picture(l[0], range, transposed(l[0], app.structure.hidden));

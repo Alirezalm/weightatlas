@@ -21,14 +21,14 @@ import {
   type Nic,
 } from '../core/hardware.ts';
 
-export const run = (cmd: string, args: string[], timeout = 8000): Promise<string> =>
+export const run = (cmd: string, args: string[], timeout = 8000, cwd?: string): Promise<string> =>
   new Promise((ok, no) => {
-    execFile(cmd, args, { timeout, maxBuffer: 1 << 24, env: { ...process.env, LC_ALL: 'C' } }, (e, out, err) =>
+    execFile(cmd, args, { timeout, cwd, maxBuffer: 1 << 24, env: { ...process.env, LC_ALL: 'C' } }, (e, out, err) =>
       e ? no(Object.assign(new Error(String(err || out || e.message).trim()), { code: e.code })) : ok(out),
     );
   });
-const tryRun = (cmd: string, args: string[], timeout?: number) => run(cmd, args, timeout).catch(() => '');
-const text = (p: string) =>
+export const tryRun = (cmd: string, args: string[], timeout?: number) => run(cmd, args, timeout).catch(() => '');
+export const text = (p: string) =>
   readFile(p, 'utf8').then(
     s => s.trim(),
     () => '',
@@ -68,8 +68,7 @@ export async function readMachine(): Promise<Machine> {
     const cuda = /CUDA (?:UMD )?Version\s*:\s*([\d.]+)/.exec(await tryRun('nvidia-smi', []))?.[1];
     if (cuda) base.software.push(['CUDA supported', cuda]);
     nvFields = (await smi(NV_LIVE).catch(() => ({ fields: NV_LIVE }))).fields;
-    for (const g of gpus)
-      if (!g.spec) notes.push(`No specification on file for ${g.name}. Run the benchmark, or enter its bandwidth in the speed estimate.`);
+    for (const g of gpus) if (!g.spec) notes.push(`No spec sheet on file for ${g.name}, so there is no reference for the benchmark.`);
   } else if (!mac && !base.gpus.length) notes.push('No NVIDIA GPU was found (nvidia-smi is not available).');
   // Loads all of PyTorch first, so it is filled in later.
   void tryRun('vllm', ['--version'], 30000).then(s => {

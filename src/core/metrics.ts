@@ -20,7 +20,9 @@ export interface Metric {
   format(x: number): string;
 }
 
-export const isWeights = (t: Tensor): boolean => t.kind === 'float' || t.kind === 'quant';
+/** Whether we know the numbers as they are used. Scales and masks have them too, but they are not weights. */
+export const isDecoded = (t: Tensor): boolean => t.kind === 'float' || t.kind === 'quant';
+export const isWeights = (t: Tensor): boolean => isDecoded(t) && t.params !== 0;
 const w = (f: (s: Stats) => number) => (t: Tensor, s?: Stats) => (s && isWeights(t) ? f(s) : NaN);
 const d = (f: (d: DiffStats) => number) => (_: Tensor, __?: Stats, x?: DiffStats) => (x ? f(x) : NaN);
 
@@ -78,11 +80,11 @@ export const METRICS: Metric[] = [
   },
   {
     id: 'kurtosis',
-    label: 'Excess kurtosis',
+    label: 'Kurtosis',
     log: true,
     format: x => num(x),
-    get: w(s => Math.max(0, s.kurtosis)),
-    help: 'Fourth standardized moment minus 3; zero for a Gaussian. High values mean a few weights carry much of the energy.',
+    get: w(s => s.kurtosis),
+    help: 'Fourth standardized moment: 3 for a Gaussian, 1.8 for a uniform distribution. High values mean a few weights carry much of the energy.',
   },
   {
     id: 'q4',
@@ -109,7 +111,7 @@ export const METRICS: Metric[] = [
     help: 'Largest input-column RMS over the median column RMS. High values flag outlier feature dimensions.',
   },
   { id: 'sparsity', label: 'Sparsity', format: pct, get: w(s => s.zeros / s.count), help: 'Fraction of elements that are exactly zero.' },
-  { id: 'params', label: 'Parameters', log: true, format: count, get: t => t.params, help: 'Number of elements in the tensor.' },
+  { id: 'params', label: 'Parameters', log: true, format: count, get: t => t.params ?? NaN, help: 'Number of weights in the tensor.' },
   {
     id: 'read',
     label: 'Memory traffic',
@@ -135,7 +137,7 @@ export const METRICS: Metric[] = [
     log: true,
     format: bytes,
     get: (_, __, ___, c) => c?.cache || NaN,
-    help: 'KV cache allocated for the whole batch at full sequence length. Sliding-window layers hold less.',
+    help: 'KV cache for the whole batch at full sequence length. Layers with a sliding window hold less.',
   },
 ];
 

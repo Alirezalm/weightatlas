@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import {
   appleSpec,
   machineAdvice,
-  parseBench,
   nvidiaGpus,
   nvidiaLive,
   nvidiaSpec,
@@ -15,18 +14,8 @@ import {
   parseVmStat,
   type Machine,
 } from '../src/core/hardware.ts';
-import { attainable, cacheBytes, estimate, loadedParams, modelShape, weightBytes, type Precision, type Shape } from '../src/core/perf.ts';
-import {
-  bestWithin,
-  diagnose,
-  histoMean,
-  modelBase,
-  parsePrometheus,
-  rate,
-  readServer,
-  summarise,
-  type RequestResult,
-} from '../src/core/serving.ts';
+import { attainable, cacheBytes, estimate, modelShape, weightBytes, type Load, type Shape } from '../src/core/perf.ts';
+import { published, SUPPORTED } from './models/load.ts';
 
 test('reads nvidia-smi, including values a card does not report', () => {
   const { gpus, driver } = nvidiaGpus(
@@ -68,6 +57,21 @@ test('matches GPU names to the right specification', () => {
   assert.equal(appleSpec('Apple M4 Max', 32)!.bandwidth, 410e9);
   assert.equal(appleSpec('Apple M4 Max', 40)!.bandwidth, 546e9);
   assert.equal(appleSpec('Intel', 0), null);
+});
+
+test('a measurement is compared with the spec sheet, in both directions', () => {
+  const spec = { bandwidth: 300e9, flops: null },
+    m = { gpus: [{ index: 0, spec }], cpu: { numa: [] }, memory: {}, software: [], os: 'Linux' } as unknown as Machine,
+    titles = (best: number) =>
+      machineAdvice(m, null, {
+        at: 0,
+        software: 'Linux',
+        gpus: [{ index: 0, bandwidth: { best, median: best, runs: 1 } }],
+        notes: [],
+      }).map(a => a.title);
+  assert.deepEqual(titles(180e9), ['Measured bandwidth of the GPU is 60% of the spec sheet']);
+  assert.deepEqual(titles(270e9), []);
+  assert.deepEqual(titles(330e9), ['Measured bandwidth of the GPU is 110% of the spec sheet']);
 });
 
 test('reads topology, /proc and macOS tools', () => {
@@ -114,50 +118,67 @@ const shape: Shape = {
   heads: 2,
   headDim: 4,
   vocab: 100,
-  maxContext: null,
-  kvPerLayerToken: 10,
+  maxContext: 4096,
+  kvPerToken: 5,
+  kvBits: 16,
+  intermediate: null,
   kvHeads: 2,
   tied: false,
   windows: [Infinity, 100],
   dense: 1000,
   head: 100,
   experts: 0,
+  matrices: { dense: 1000, head: 100, experts: 0 },
+  quantizedMath: false,
   moe: null,
   stored: { dense: 2, head: 2, experts: 0 },
   resident: { params: 50, bytes: 100 },
+  roles: new Map(),
 };
+const MOE: Shape = {
+  ...shape,
+  experts: 8000,
+  matrices: { dense: 1000, head: 100, experts: 8000 },
+  moe: { total: 8, used: 1 },
+  stored: { dense: 2, head: 2, experts: 2 },
+};
+const load = (more: Partial<Load> = {}): Load => ({ precision: 'stored', cache: 'stored', prompt: 100, output: 100, users: 1, ...more });
+
 test('speed limits follow from bytes and operations', () => {
   assert.equal(weightBytes(shape, 'stored'), 2300);
   assert.equal(weightBytes(shape, 4), 575);
-  assert.equal(cacheBytes(shape, 300), (300 + 100) * 10); // the second layer keeps only its window
-  const hw = { bandwidth: 1000, flops: null, memory: 20000, usable: 0.9 },
-    e = estimate(shape, hw, { precision: 'stored', prompt: 100, output: 100, users: 1 });
+  // The next token sees itself and 99 earlier ones in the second layer. Each token needs 5 numbers of 2 bytes in a layer.
+  assert.equal(cacheBytes(shape, 300, 'stored'), (300 + 99) * 10);
+  assert.deepEqual([cacheBytes(shape, 300, 8), cacheBytes(shape, 300, 4)], [(300 + 99) * 5, (300 + 99) * 2.5]);
+  assert.equal(cacheBytes({ ...shape, kvBits: 8 }, 300, 'stored'), (300 + 99) * 5);
+  const hw = { bandwidth: 1000, flops: null, memory: 18000 },
+    e = estimate(shape, hw, load());
   assert.equal(e.bytesPerStep, 2200 + (150 + 100) * 10); // the embedding table is not read
   assert.equal(e.step, 4.7);
   assert.equal(e.prefill, null);
   assert.equal(e.limit, 'memory bandwidth');
-  assert.equal(e.maxUsers, Math.floor((18000 - 2300) / 3000));
-  assert.equal(estimate(shape, { ...hw, flops: 1 }, { precision: 'stored', prompt: 100, output: 100, users: 1 }).limit, 'compute');
-  const moe = { ...shape, experts: 8000, moe: { total: 8, used: 1 }, stored: { dense: 2, head: 2, experts: 2 } };
-  const one = estimate(moe, hw, { precision: 'stored', prompt: 100, output: 100, users: 1 }).bytesPerStep,
-    many = estimate(moe, hw, { precision: 'stored', prompt: 100, output: 100, users: 64 }).bytesPerStep;
-  assert.equal(one, 4700 + 2000); // one of eight experts
-  assert.ok(many - 64 * 2500 - 2200 > 15900); // nearly all of them
+  // The last of the 200 tokens is never processed, so 199 are in the cache.
+  assert.equal(e.cachePerUser, (199 + 99) * 10);
+  assert.equal(e.maxUsers, Math.floor((18000 - 2300) / 2980));
+  assert.equal(estimate(shape, { ...hw, flops: 1 }, load()).limit, 'compute');
 });
 
-test('a prompt reads the weights its tokens need, and never the embedding table', () => {
-  const read = (s: Shape, precision: Precision, prompt: number) =>
-    estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6, usable: 1 }, { precision, prompt, output: 1, users: 1 }).prefillBytes;
+test('a pass reads all weights but the embedding table, and at least the experts of one token', () => {
+  const read = (s: Shape, more: Partial<Load>) => {
+    const e = estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6 }, load(more));
+    return [e.weightsPerPass, e.mostPerPass];
+  };
   // 1000 parameters in the layers and 100 in the output layer. The 50 of the embedding table are looked up, not read.
-  assert.equal(read(shape, 'stored', 10), 2200);
-  assert.equal(read(shape, 16, 10), 2200);
-  assert.equal(read(shape, 4, 10), 550);
-  // Every prompt needs all of these 1100. Only the experts depend on its length: 1/8 for one token, 1 - (7/8)² for two.
-  const moe: Shape = { ...shape, experts: 8000, moe: { total: 8, used: 1 }, stored: { dense: 2, head: 2, experts: 2 } };
-  assert.equal(read(moe, 'stored', 1), 2200 + 2000);
-  assert.equal(read(moe, 'stored', 2), 2200 + 3750);
-  assert.equal(read(moe, 4, 1), 550 + 500);
-  assert.ok(Math.abs(read(moe, 'stored', 1000) - 18200) < 1e-9);
+  assert.deepEqual(read(shape, {}), [2200, 2200]);
+  assert.deepEqual(read(shape, { precision: 4 }), [550, 550]);
+  // One of eight experts, 2000 bytes, is enough if all requests are routed to it. Three requests can need three.
+  assert.deepEqual(read(MOE, {}), [2200 + 2000, 2200 + 2000]);
+  assert.deepEqual(read(MOE, { users: 3 }), [2200 + 2000, 2200 + 6000]);
+  assert.deepEqual(read(MOE, { users: 64 }), [2200 + 2000, 2200 + 16000]);
+  assert.deepEqual(read(MOE, { users: 64, precision: 4 }), [550 + 500, 550 + 4000]);
+  // The work of a token is known exactly: one expert, whichever it is.
+  const ops = (s: Shape) => estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6 }, load()).opsPerStep;
+  assert.equal(ops(MOE) - ops(shape), 2 * 1000);
 });
 
 test('attention and cache equal the sum over every single token', () => {
@@ -180,7 +201,7 @@ test('attention and cache equal the sum over every single token', () => {
     [300, 1],
   ])
     for (const users of [1, 5]) {
-      const e = estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6, usable: 1 }, { precision: 'stored', prompt, output, users }),
+      const e = estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6 }, load({ prompt, output, users })),
         // The pass over the prompt yields the first token. With one output token, the numbers describe the step after it.
         steps = Math.max(1, output - 1),
         used = lookBack(prompt + 1, prompt + steps) / steps,
@@ -189,12 +210,14 @@ test('attention and cache equal the sum over every single token', () => {
       near(e.cachePerStep, users * used * 10, `${name}, cache`);
       near(e.bytesPerStep, 2200 + users * used * 10, `${name}, bytes per step`);
       near(e.opsPerStep, users * (2 * 1100 + used * 4 * 8), `${name}, operations per step`);
+      // The cache keeps what the token after the last processed one would attend to, without that token itself.
+      near(e.cachePerUser, (lookBack(prompt + output, prompt + output) - windows.length) * 10, `${name}, memory for the cache`);
     }
 });
 
 test('a request takes one pass over its prompt and one step for each further token', () => {
   const at = (users: number, flops: number | null) =>
-    estimate(shape, { bandwidth: 1000, flops, memory: 1e6, usable: 1 }, { precision: 'stored', prompt: 100, output: 101, users });
+    estimate(shape, { bandwidth: 1000, flops, memory: 1e6 }, load({ output: 101, users }));
   // By hand. Prompt: 100 tokens × 2 × 1000, plus 2 layers × 5050 attended tokens × 4 × 8, plus 2 × 100 for the output
   // layer, which only the last token needs. That is 523,400 operations, 5.234 s at 1e5 per second.
   // Step: 2200 bytes of weights and (150.5 + 100) × 10 bytes of cache per user, 1000 per second.
@@ -203,114 +226,92 @@ test('a request takes one pass over its prompt and one step for each further tok
   assert.ok(Math.abs(one.step - 4.705) < 1e-9);
   assert.ok(Math.abs(one.latency - (5.234 + 100 * 4.705)) < 1e-9, `${one.latency}`);
   assert.ok(Math.abs(one.perUser - 101 / one.latency) < 1e-9);
-  // Two users wait for both prompts and share every step.
+  // While a request makes its 101 passes over 2200 bytes of weights, both users read the cache 100 times. The engine can put
+  // the prompts into the same passes, and memory needs longer than compute, so the prompts cost no extra time.
   const two = at(2, 1e5);
-  assert.ok(Math.abs(two.latency - (2 * 5.234 + 100 * 7.21)) < 1e-9, `${two.latency}`);
+  assert.ok(Math.abs(two.latency - (101 * 2.2 + 2 * 100 * 2.505)) < 1e-9, `${two.latency}`);
   assert.ok(Math.abs(two.total - (2 * 101) / two.latency) < 1e-9);
+  // With little compute the operations decide: 523,400 for the prompt and 100 times 2 × 1100 + 250.5 × 4 × 8.
+  assert.ok(Math.abs(at(2, 1e3).latency - (2 * (523_400 + 100 * 10_216)) / 1e3) < 1e-9);
   // Without a compute speed, the prompt still has to read the weights once.
   assert.equal(at(1, null).prefill, null);
   assert.ok(Math.abs(at(1, null).latency - (2.2 + 100 * 4.705)) < 1e-9);
 });
 
-test('roofline: ceilings, workload intensity and benchmark output agree', () => {
-  const hw = { bandwidth: 100, flops: 1000, memory: 1e6, usable: 1 },
-    l = { precision: 'stored', prompt: 100, output: 100, users: 4 } as const,
-    e = estimate(shape, hw, l);
+test('compute measured with 16 bits is no limit for checkpoints that are computed with fewer', async () => {
+  const hw = { bandwidth: 1e12, flops: 1e14, memory: 1e11 },
+    limited = async (name: string, more: Partial<Load> = {}) => {
+      const e = estimate(modelShape(await published(name)) as Shape, hw, load(more));
+      assert.equal(e.prefill === null, e.stepCompute === null);
+      return e.stepCompute !== null;
+    };
+  // These quantize the activations too, as their config says.
+  for (const name of ['qwen3-0.6b-fp8', 'llama-3.2-1b-w8a8', 'llama-3.1-8b-nvfp4', 'tinyllama-bnb-8bit'])
+    assert.equal(await limited(name), false, name);
+  // In all other formats only the weights are packed, and engines unpack them to 16 bits.
+  const others = SUPPORTED.filter(x => !/fp8|w8a8|nvfp4|bnb-8bit/.test(x));
+  assert.ok(others.length > 20);
+  for (const name of others) assert.equal(await limited(name), true, name);
+  // The user asks what the weights would need with 16 bits.
+  assert.equal(await limited('qwen3-0.6b-fp8', { precision: 16 }), true);
+  // Without this config nobody knows whether engines unpack int8 weights or calculate with them.
+  const unclear = modelShape(await published('llama-3.2-1b-w8a8', p => delete p.config.quantization_config)) as Shape;
+  assert.equal(estimate(unclear, hw, load({})).stepCompute, null);
+});
+
+test('a checkpoint can ask for a KV cache with 8 bits', async () => {
+  const half = await published('llama-3.2-1b-w8a8', p => {
+      p.config.quantization_config.kv_cache_scheme = { num_bits: 8, type: 'float', strategy: 'tensor', dynamic: false, symmetric: true };
+    }),
+    full = modelShape(await published('llama-3.2-1b-w8a8')) as Shape;
+  assert.equal(full.kvBits, 16);
+  assert.equal(cacheBytes(modelShape(half) as Shape, 100, 'stored'), cacheBytes(full, 100, 'stored') / 2);
+  // Older files of ModelOpt have only a name for it.
+  const named = async (algorithm: unknown) => {
+    const s = modelShape(await published('llama-3.2-1b-w8a8', p => (p.config.quantization_config.kv_cache_quant_algo = algorithm)));
+    return typeof s === 'string' ? s : s.kvBits;
+  };
+  assert.deepEqual([await named(null), await named('FP8'), await named('NVFP4')], [16, 8, 4]);
+  assert.equal(await named('FP3'), 'The config asks for a KV cache of type FP3, which is not supported.');
+  const broken = await published('llama-3.2-1b-w8a8', p => (p.config.quantization_config.kv_cache_scheme = { num_bits: 'eight' }));
+  assert.equal(modelShape(broken), 'The config asks for a KV cache of type eight, which is not supported.');
+});
+
+test('with fewer than 16 bits, the limits say that they are for 16-bit arithmetic', async () => {
+  const s = modelShape(await published('qwen3-0.6b')) as Shape,
+    fp8 = modelShape(await published('qwen3-0.6b-fp8')) as Shape,
+    hw = { bandwidth: 1e12, flops: 1e14, memory: 1e11 },
+    only = (x: Shape, more: Partial<Load>, flops: number | null = 1e14) => estimate(x, { ...hw, flops }, load(more)).for16Bit;
+  assert.equal(only(s, {}), false);
+  assert.equal(only(s, { precision: 16, cache: 16 }), false);
+  // Engines unpack GPTQ to 16 bits, but calculate with FP8 weights or an FP8 cache directly. Nobody knows which one the user means.
+  assert.equal(only(s, { precision: 8 }), true);
+  assert.equal(only(s, { cache: 8 }), true);
+  assert.equal(only({ ...s, kvBits: 8 }, {}), true);
+  // Without a limit for compute, only the memory counts, and that holds for any arithmetic.
+  assert.equal(only(s, { precision: 8 }, null), false);
+  assert.equal(only(fp8, {}), false);
+  assert.equal(only(fp8, { precision: 4 }), true);
+});
+
+test('what limits several requests together can differ from what limits a decode step', () => {
+  const at = (more: Partial<Load>) => estimate(shape, { bandwidth: 1000, flops: 2e4, memory: 1e6 }, load({ users: 8, ...more }));
+  // By hand, for 8 requests of 100 + 100 tokens. A step reads 2200 + 8 × 2500 bytes, 22.2 s, and does 8 × (2200 + 250 × 32)
+  // operations, 4.08 s. All steps and prompts together read 100 × 2200 + 8 × 99 × 2500 bytes, 2200 s, and do
+  // 8 × (523,400 + 99 × 10,200) operations, 613 s.
+  assert.deepEqual([at({}).limit, at({}).limitTogether], ['memory bandwidth', 'memory bandwidth']);
+  // With long prompts and short replies, compute decides although each decode step waits for memory.
+  const long = at({ prompt: 1000, output: 2 });
+  assert.deepEqual([long.limit, long.limitTogether], ['memory bandwidth', 'compute']);
+});
+
+test('roofline: the ceilings and the intensity of a workload agree with the times', () => {
+  const hw = { bandwidth: 100, flops: 1000, memory: 1e6 },
+    e = estimate(shape, hw, load({ users: 4 }));
   assert.equal(attainable(hw, 2), 200);
   assert.equal(attainable(hw, 10), 1000);
   assert.equal(attainable(hw, 50), 1000);
   // Work divided by the attainable speed is the step time, whichever ceiling applies.
   assert.ok(Math.abs(e.opsPerStep / attainable(hw, e.opsPerStep / e.bytesPerStep) - e.step) < 1e-9);
-  assert.ok(Math.abs(e.prefillOps / attainable(hw, e.prefillOps / e.prefillBytes) - e.prefill!) < 1e-9);
-  assert.deepEqual(parseBench('usable 5\nnoise here now\nsweep 1.0 2e11\nsweep 2 4e11\nsweep 3 nan\nbandwidth 2.9e11\nflops 0\n'), {
-    usable: 5,
-    bandwidth: 2.9e11,
-    sweep: [
-      [1, 2e11],
-      [2, 4e11],
-    ],
-  });
-  assert.equal(parseBench('bandwidth 1').sweep, undefined);
-});
-
-test('model shape: tied copies are counted once, unsuitable models say why', () => {
-  const t = (name: string, params: number, layer = -1) => ({ name, params, bytes: params * 2, layer, role: name });
-  const m = (config: any, issues: string[] = []) =>
-    ({
-      name: 'm',
-      issues,
-      config,
-      tensors: [t('model.embed_tokens.weight', 100), t('lm_head.weight', 100), t('mlp.up_proj.weight', 1000, 0)],
-    }) as any;
-  const c = { num_hidden_layers: 1, num_attention_heads: 2, hidden_size: 8 };
-  assert.equal(weightBytes(modelShape(m({ ...c, tie_word_embeddings: true })) as Shape, 'stored'), 2200);
-  assert.equal(weightBytes(modelShape(m({ ...c, tie_word_embeddings: false })) as Shape, 'stored'), 2400);
-  assert.equal(loadedParams(m({ ...c, tie_word_embeddings: true })), 1100);
-  assert.equal(loadedParams(m({ ...c, tie_word_embeddings: false })), 1200);
-  assert.equal(loadedParams({ ...m(null), params: 1200 }), 1200);
-  for (const bad of [m(null), m({ ...c, model_type: 'bert' }), m({ ...c, kv_lora_rank: 1 }), m(c, ['Missing shard: a'])])
-    assert.equal(typeof modelShape(bad), 'string');
-});
-
-const METRICS = `# HELP x
-vllm:num_requests_running{engine="0",model_name="Qwen/Qwen3-8B"} 3.0
-vllm:num_requests_running{engine="1",model_name="Qwen/Qwen3-8B"} 2.0
-vllm:num_requests_waiting{engine="0",model_name="Qwen/Qwen3-8B"} 1.0
-vllm:kv_cache_usage_perc{engine="0"} 0.5
-vllm:generation_tokens_total{engine="0"} 1000.0
-vllm:iteration_tokens_total_sum{engine="0"} 7.0
-vllm:time_to_first_token_seconds_bucket{engine="0",le="0.1"} 0.0
-vllm:time_to_first_token_seconds_bucket{engine="0",le="0.2"} 10.0
-vllm:time_to_first_token_seconds_bucket{engine="0",le="+Inf"} 10.0
-vllm:time_to_first_token_seconds_count{engine="0"} 10.0
-vllm:time_to_first_token_seconds_sum{engine="0"} 1.5
-vllm:cache_config_info{block_size="16",gpu_memory_utilization="0.9"} 1.0`;
-test('reads vLLM metrics', () => {
-  const s = readServer(parsePrometheus(METRICS), 0);
-  assert.deepEqual(
-    [s.engine, s.model, s.running, s.waiting, s.kvUsage, s.generated, s.config.block_size],
-    ['vLLM', 'Qwen/Qwen3-8B', 5, 1, 0.5, 1000, '16'],
-  );
-  assert.equal(histoMean(s.ttft, null), 0.15);
-  assert.equal(histoMean({ sum: 3.5, count: 14 }, s.ttft), 0.5); // only what is new
-  assert.equal(histoMean(s.ttft, s.ttft), null);
-  assert.equal(rate(10, 20, 1), null); // server restarted
-  assert.equal(modelBase('/x/models--mlx-community--Qwen3-0.6B-4bit/snapshots/73e3'), 'qwen3-0.6b-4bit');
-  assert.equal(modelBase('Qwen/Qwen3-8B'), modelBase('/data/Qwen3-8B/'));
-});
-
-test('load test summary and diagnosis', () => {
-  const r = (start: number, output = 11): RequestResult => ({
-    ok: true,
-    start,
-    first: start + 0.5,
-    end: start + 1.5,
-    prompt: 100,
-    output,
-    gaps: Array(10).fill(0.1),
-  });
-  const a = summarise(1, [r(0)], []),
-    b = summarise(4, [r(0), r(0), r(0), { ...r(0), ok: false, error: 'HTTP 500' }], []);
-  assert.ok(Math.abs(a.total - 11 / 1.5) < 1e-9);
-  assert.ok(Math.abs(a.perToken - 0.1) < 1e-9);
-  assert.equal(b.failed, 1);
-  assert.equal(bestWithin([a, b], { ttft: 1, perToken: 0.2 }), a);
-  assert.equal(bestWithin([a], { ttft: 0.1, perToken: 0.2 }), null);
-  const est = (step: number) => () => ({ step, limit: 'memory bandwidth' }) as any;
-  assert.match(
-    diagnose([a, b], est(0.08), null, null, null)
-      .map(x => x.title)
-      .join('|'),
-    /1 request failed.*80% of the memory bandwidth bound/,
-  );
-  assert.match(diagnose([a], est(0.2), null, null, null)[0].title, /exceeds the roofline/);
-  const at = (users: number, ms: number) => ({ ...a, users, itl: { p50: ms, p95: ms } }),
-    limits: Record<number, number> = { 1: 0.0015, 4: 0.003, 16: 0.0053 };
-  assert.match(
-    diagnose([at(1, 0.003), at(4, 0.0044), at(16, 0.0068)], u => ({ step: limits[u], limit: 'memory bandwidth' }) as any, null, null, null)
-      .map(x => x.title)
-      .join('|'),
-    /Fixed overhead of about 1\.[45] ms/,
-  );
-  assert.match(diagnose([a], est(0.01), null, null, null)[0].title, /only 10%/);
+  assert.ok(Math.abs(e.prefillOps / attainable(hw, e.prefillOps / e.weightsPerPass) - e.prefill!) < 1e-9);
 });

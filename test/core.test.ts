@@ -3,49 +3,30 @@ import { test } from 'node:test';
 import { demoModels, encodeSafetensors } from '../src/core/demo.ts';
 import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
-import { pct } from '../src/core/format.ts';
+import { moreOrLess, pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
-import { loadModel, matchTensors, matrixShape, parseName, type Model } from '../src/core/model.ts';
+import { metricById, metricPosition } from '../src/core/metrics.ts';
+import { loadModel, matchTensors, matrixShape, parseName } from '../src/core/model.ts';
 import { readRows } from '../src/core/reader.ts';
 import { parseHeader } from '../src/core/safetensors.ts';
 import { diffMarginals, HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
-import type { SourceDesc } from '../src/core/source.ts';
 import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
+import { blob, open, openFiles, raw } from './files.ts';
 
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
-const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({
-  kind: 'file',
-  id: name,
-  name,
-  size: data.length,
-  mtime: 0,
-  file: new Blob([data as BlobPart]),
-});
-
-/** Build a safetensors file from raw parts of any dtype. */
-function raw(parts: Record<string, { dtype: string; shape: number[]; data: ArrayBufferView }>): Uint8Array {
-  const header: any = {};
-  let at = 0;
-  for (const [n, p] of Object.entries(parts)) header[n] = { dtype: p.dtype, shape: p.shape, data_offsets: [at, (at += p.data.byteLength)] };
-  const head = new TextEncoder().encode(JSON.stringify(header)),
-    out = new Uint8Array(8 + head.length + at);
-  new DataView(out.buffer).setBigUint64(0, BigInt(head.length), true);
-  out.set(head, 8);
-  let q = 8 + head.length;
-  for (const p of Object.values(parts)) {
-    out.set(new Uint8Array(p.data.buffer, p.data.byteOffset, p.data.byteLength), q);
-    q += p.data.byteLength;
-  }
-  return out;
-}
-const open = (data: Uint8Array, config?: object): Promise<Model> =>
-  loadModel(
-    groupModels([
-      { path: 'm/model.safetensors', desc: blob(data) },
-      ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
-    ])[0],
-  );
+/** Random numbers with a mean of zero and a standard deviation of one. */
+const gaussian = (seed: number) => {
+  const rand = seeded(seed);
+  return () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+};
+/** The nearest BF16 number, as its bits. */
+const bf16 = (x: number): number => {
+  const [bits] = new Uint32Array(Float32Array.of(x).buffer),
+    half = 0x8000 + (bits & 0xffff),
+    up = half > 0x10000 || (half === 0x10000 && (bits >>> 16) & 1);
+  return (bits >>> 16) + (up ? 1 : 0);
+};
 /** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
 const seeded = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -61,6 +42,7 @@ test('decodes every small float format', () => {
   assert.deepEqual([...decode('BF16', u16(0x3f80, 0xc000, 0x7f80))], [1, -2, Infinity]);
   assert.deepEqual([...decode('F8_E4M3', Uint8Array.of(0x38, 0x7e, 0x7f, 0x01).buffer)], [1, 448, NaN, 2 ** -9]);
   assert.deepEqual([...decode('F8_E5M2', Uint8Array.of(0x3c, 0x7c, 0x01).buffer)], [1, Infinity, 2 ** -16]);
+  assert.deepEqual([...decode('F8_E8M0', Uint8Array.of(127, 128, 117, 0, 254, 255).buffer)], [1, 2, 2 ** -10, 2 ** -127, 2 ** 127, NaN]);
   assert.deepEqual([...decode('I64', BigInt64Array.of(-5n, 9n).buffer)], [-5, 9]);
 });
 
@@ -98,6 +80,52 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
       ['runs / step_10', 1],
     ],
   );
+});
+
+test('a config that cannot be read says why, and only broken JSON is called invalid', async () => {
+  const weights = blob(raw({ a: { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) } })),
+    issues = async (text: string, size = text.length) => {
+      const config = { ...blob(new TextEncoder().encode(text), 'config.json'), size };
+      return (await loadModel(groupModels([weights, config].map(desc => ({ path: `m/${desc.name}`, desc })))[0])).issues;
+    };
+  assert.deepEqual(await issues('{}'), []);
+  assert.deepEqual(await issues('{'), ['config.json is not valid JSON']);
+  // It was replaced by a shorter one after the folder was listed.
+  assert.deepEqual(await issues('{}', 5), ['config.json: wanted 5 bytes at 0, got 2 (file truncated or changed)']);
+});
+
+test('the kurtosis tells flat distributions from a Gaussian', async () => {
+  const n = 4096,
+    kurtosis = async (value: (i: number) => number) => {
+      const m = await open(
+          raw({ 'a.weight': { dtype: 'F32', shape: [64, 64], data: Float32Array.from({ length: n }, (_, i) => value(i)) } }),
+        ),
+        t = m.tensors[0];
+      return metricById('kurtosis')!.get(t, (await scanTensor(t.ref)).stats, undefined);
+    };
+  assert.equal(await kurtosis(i => (i % 2 ? 1 : -1)), 1);
+  // Evenly spread, as PyTorch initializes linear layers: 1.8 for many values, and this for n of them.
+  const flat = await kurtosis(i => (i - (n - 1) / 2) / n);
+  near(flat, (3 * (3 * n * n - 7)) / (5 * (n * n - 1)), 1e-6);
+  // Such layers stand apart on the color scale, too.
+  const at = (x: number) => metricPosition(metricById('kurtosis')!, [1, 100], x);
+  assert.ok(at(1) < at(flat) && at(flat) < at(3) && at(3) < at(30), 'in order');
+});
+
+test('an index is out of date, but nothing is missing, if every tensor is in another file', async () => {
+  const x = { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) },
+    problems = async (weight_map: Record<string, string>) => {
+      const m = await openFiles({ 'model.safetensors': raw({ a: x, b: x }), 'model.safetensors.index.json': { weight_map } });
+      return [m.issues, m.outdated, findFindings(m, new Map()).map(f => [f.id, f.severity])];
+    },
+    [first, second] = ['model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors'];
+  assert.deepEqual(await problems({ a: 'model.safetensors', b: 'model.safetensors' }), [[], [], []]);
+  // As in mlx-community/gemma-3-4b-it-4bit, which has the index of the original model.
+  assert.deepEqual(await problems({ a: first, b: second }), [[], [first, second], [['index', 'info']]]);
+  assert.deepEqual((await problems({ a: first, c: second }))[0], [`Missing shard: ${second}`]);
+  assert.deepEqual((await problems({ a: 'model.safetensors', c: 'model.safetensors' }))[0], [
+    '1 tensor(s) listed in the index are absent from their shard, e.g. c',
+  ]);
 });
 
 test('models with the same folder name get names that differ', () => {
@@ -143,6 +171,22 @@ test('a second folder with a known name gets a number when its parents are unkno
   assert.equal(new Set(list.map(m => m.id)).size, 3);
 });
 
+test('compares two numbers without calling a small difference none', () => {
+  for (const [x, y, text] of [
+    [300, 300, 'the same'],
+    [102, 100, '2% more'],
+    [98, 100, '2% less'],
+    [100.4, 100, '0.4% more'],
+    [1e6 + 1, 1e6, '<0.01% more'],
+    [150, 100, '50% more'],
+    [100, 150, '33.3% less'],
+    [200, 100, '2× as much'],
+    [100, 200, '2× less'],
+    [100, 1234, '12.3× less'],
+  ] as [number, number, string][])
+    assert.equal(moreOrLess(x, y), text, `${x} and ${y}`);
+});
+
 test('parses names and shapes', () => {
   assert.deepEqual(parseName('model.layers.12.mlp.experts.3.w1.weight'), {
     layer: 12,
@@ -164,7 +208,7 @@ test('statistics match a direct calculation', async () => {
   const mom = (k: number) => v.reduce((a, b) => a + (b - mean) ** k, 0) / n;
   near(s.mean, mean);
   near(s.std, Math.sqrt(mom(2)));
-  near(s.kurtosis, mom(4) / mom(2) ** 2 - 3);
+  near(s.kurtosis, mom(4) / mom(2) ** 2);
   assert.equal(s.min, Math.min(...v));
   assert.equal(s.max, Math.max(...v));
   assert.equal(s.zeros, v.filter(x => x === 0).length);
@@ -345,6 +389,60 @@ test('eigenvalues and spectrum', async () => {
   }
 });
 
+test('small matrices of pure noise have no direction above noise', async () => {
+  const normal = gaussian(1),
+    found: number[] = [];
+  for (let i = 0; i < 400; i++) {
+    const m = await f32([24, 16], Array.from({ length: 24 * 16 }, normal));
+    found.push((await computeSpectrum(m.tensors[0].ref, null)).aboveNoise);
+  }
+  assert.equal(found.filter(n => n > 0).length, 0);
+});
+
+test('rounding errors are noise, also when rows and columns differ in size, and an update stands out from them', async () => {
+  const [rows, cols] = [160, 96],
+    normal = gaussian(2),
+    list = (n: number, f: () => number) => Array.from({ length: n }, f),
+    /** Rows and columns of trained weights differ like this, and some are far larger than all others. */
+    size = [rows, cols].map(n => list(n, () => 0.1 * Math.exp(normal() / 2)));
+  size[1][5] *= 30;
+  const weights = (r: number, c: number) => size[0][r] * size[1][c] * normal(),
+    // Three directions, about twice as strong as the largest one in the errors.
+    update = list(3, () => 4e-4).map(k => ({ k, u: list(rows, normal), v: list(cols, normal) }));
+  const above = async (wide: boolean, updated: boolean, block?: number) => {
+    const [n, m] = wide ? [cols, rows] : [rows, cols],
+      original = new Float32Array(n * m),
+      saved = new Uint16Array(n * m);
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < m; j++) {
+        const [r, c] = wide ? [j, i] : [i, j],
+          w = (original[i * m + j] = weights(r, c));
+        saved[i * m + j] = bf16(w + (updated ? update.reduce((sum, x) => sum + x.k * size[0][r] * size[1][c] * x.u[r] * x.v[c], 0) : 0));
+      }
+    const a = await open(raw({ x: { dtype: 'F32', shape: [n, m], data: original } })),
+      b = await open(raw({ x: { dtype: 'BF16', shape: [n, m], data: saved } }));
+    return (await computeSpectrum(a.tensors[0].ref, b.tensors[0].ref, block)).aboveNoise;
+  };
+  for (const wide of [false, true]) {
+    assert.equal(await above(wide, false), 0, 'rounded only');
+    assert.equal(await above(wide, true), 3, 'updated and rounded');
+    // The same if the matrix does not fit into memory at once.
+    assert.equal(await above(wide, true, cols * 50), 3, 'in parts');
+  }
+});
+
+test('rows and columns without a change do not count as noise', async () => {
+  // Two directions in 40 of 200 rows and in 30 of 64 columns, and nothing anywhere else.
+  const normal = gaussian(3),
+    x = new Float32Array(200 * 64),
+    [u, v] = [40, 30].map(n => [0, 1].map(() => Array.from({ length: n }, normal)));
+  for (let r = 0; r < 40; r++) for (let c = 0; c < 30; c++) x[r * 5 * 64 + c * 2] = u[0][r] * v[0][c] + u[1][r] * v[1][c] + 0.01 * normal();
+  const ref = (await open(raw({ x: { dtype: 'F32', shape: [200, 64], data: x } }))).tensors[0].ref;
+  assert.equal((await computeSpectrum(ref, null)).aboveNoise, 2);
+  const none = (await open(raw({ x: { dtype: 'F32', shape: [200, 64], data: new Float32Array(200 * 64) } }))).tensors[0].ref;
+  assert.equal((await computeSpectrum(none, null)).aboveNoise, 0);
+});
+
 test('pure noise has no direction above the noise edge, however long the matrix is', async () => {
   const rows = 1024,
     cols = 12288,
@@ -353,8 +451,7 @@ test('pure noise has no direction above the noise edge, however long the matrix 
     s = await computeSpectrum((await open(encodeSafetensors([{ name: 'x', shape: [rows, cols], data: x }]))).tensors[0].ref, null);
   assert.equal(s.aboveNoise, 0);
   // Uniform values in [-1, 1] have a standard deviation of 1/√3. Theory puts the largest singular value at σ(√rows + √cols).
-  near(s.noiseEdge, (32 + Math.sqrt(12288)) / Math.sqrt(3), 1e-3);
-  near(s.values[0], s.noiseEdge, 0.01);
+  near(s.values[0], (32 + Math.sqrt(12288)) / Math.sqrt(3), 0.01);
   // Every value counts: the squares of the singular values add up to the squares of the matrix.
   near(
     s.values.reduce((a, v) => a + v * v, 0),
@@ -416,7 +513,7 @@ test('demo: planted problems are found, and the merged adapter shows as rank 4',
 });
 
 test('structure follows the data flow and keeps the residual stream vertical', async () => {
-  const { structure, componentOf, flowRank, transposed, magnitudeQuantiles, cachePerToken } = await import('../src/core/structure.ts');
+  const { structure, componentOf, flowRank, transposed, magnitudeQuantiles } = await import('../src/core/structure.ts');
   const order = (r: string[]) => [...r].sort((a, b) => flowRank(a) - flowRank(b));
   const llama = [
     'input_layernorm.weight',
@@ -474,9 +571,4 @@ test('structure follows the data flow and keeps the residual stream vertical', a
   const q = magnitudeQuantiles([{ exponents, absMax: 3.5 } as any], [0.5, 1])!;
   assert.equal(q[0], 2);
   assert.equal(q[1], 3.5);
-  assert.equal(
-    cachePerToken({ num_hidden_layers: 28, num_attention_heads: 16, num_key_value_heads: 8, head_dim: 128, hidden_size: 1024 }),
-    2 * 28 * 8 * 128 * 2,
-  );
-  assert.equal(cachePerToken({ model_type: 'bert', num_hidden_layers: 6, num_attention_heads: 12, hidden_size: 384 }), null);
 });

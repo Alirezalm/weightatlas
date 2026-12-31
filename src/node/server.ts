@@ -7,10 +7,9 @@ import { extname, join, normalize, sep } from 'node:path';
 import type { FoundFile } from '../core/discover.ts';
 import type { Bench, Machine } from '../core/hardware.ts';
 import { NO_ACCESS, TOKEN_HEADER, type SourceDesc } from '../core/source.ts';
-import { runBench } from './bench.ts';
+import { loadBench, renewBench } from './bench.ts';
 import { describeFile } from './fs-source.ts';
 import { readLive, readMachine } from './machine.ts';
-import { LoadTest, readMetrics } from './serving.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -22,15 +21,6 @@ const MIME: Record<string, string> = {
   '.txt': 'text/plain',
 };
 const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
-
-async function body(req: IncomingMessage): Promise<any> {
-  let s = '';
-  for await (const c of req) {
-    s += c;
-    if (s.length > 1e5) throw new Error('Request too large');
-  }
-  return s ? JSON.parse(s) : {};
-}
 
 /** Everything below /api needs the token. The app itself does not, because it has to tell how to get access. */
 export function makeServer(webRoot: string, files: FoundFile[], token: string): Server {
@@ -59,39 +49,29 @@ export function makeServer(webRoot: string, files: FoundFile[], token: string): 
   let machine: Promise<Machine> | null = null,
     bench: Promise<Bench> | null = null,
     measured: Bench | null = null;
-  const load = new LoadTest(),
-    getMachine = () => (machine ??= readMachine());
+  const getMachine = () => (machine ??= readMachine());
   // The largest model file stands in for "the disk that models load from".
   const biggest = () =>
     files
       .map(f => f.desc)
       .filter(d => d.kind === 'fs')
       .sort((a, b) => b.size - a.size)[0]?.path ?? null;
-  const actions: Record<string, (b: any) => Promise<unknown>> = {
-    machine: async () => ({ machine: await getMachine(), bench: measured }),
+  const actions: Record<string, () => Promise<unknown>> = {
+    machine: async () => {
+      const m = await getMachine();
+      return { machine: m, bench: (measured ??= await loadBench(m)) };
+    },
     live: async () => {
       await getMachine();
       return readLive();
     },
     bench: async () => {
-      if (load.state.running) throw new Error('Wait for the load test to finish');
       bench ??= getMachine()
-        .then(m => runBench(m, biggest()))
+        .then(m => renewBench(m, biggest(), measured))
         .finally(() => {
           bench = null;
         });
       return (measured = await bench);
-    },
-    metrics: b => readMetrics(String(b.url), b.key ? String(b.key) : undefined),
-    'load/start': async b => {
-      if (bench) throw new Error('Wait for the benchmark to finish');
-      load.start(b);
-      return load.state;
-    },
-    'load/state': async () => load.state,
-    'load/stop': async () => {
-      load.cancel();
-      return load.state;
     },
   };
   return createServer(async (req, res) => {
@@ -115,7 +95,7 @@ export function makeServer(webRoot: string, files: FoundFile[], token: string): 
       act = req.method === 'POST' && Object.hasOwn(actions, name) ? actions[name] : undefined;
     if (act) {
       try {
-        const r = JSON.stringify(await act(await body(req)));
+        const r = JSON.stringify(await act());
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(r);
       } catch (e) {
         res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message }));
