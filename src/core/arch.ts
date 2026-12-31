@@ -22,6 +22,8 @@ export type Role =
   | 'head'
   /** In memory, but not read as a whole: embeddings are looked up, and a vision tower only works on images. */
   | 'idle'
+  /** Layers for speculative decoding. Engines load them only if somebody turns that on. */
+  | 'draft'
   /** Not needed: masks, notes about the format, or a second copy of a matrix. */
   | 'unused';
 
@@ -57,6 +59,8 @@ interface Adapter {
   fixed?: boolean;
   /** Number of experts. */
   experts?: (c: Config) => number;
+  /** Layers for speculative decoding. If a file has them, they follow the last layer of the model, which does not need them. */
+  drafts?: (c: Config) => number;
   /** The modules of a layer. There are several sets if files can store the same weights under different names. */
   layer: (layer: number, c: Config) => Modules[];
   /** Name of the list of layers, of the embedding, and what else is outside of the layers. */
@@ -73,11 +77,23 @@ const all = (prefix: string, names: string[], role: Role): Modules => Object.fro
   QK_NORMS = all('self_attn.', ['q_norm', 'k_norm'], 'norm'),
   ATTENTION = { ...all('self_attn.', ['q_proj', 'o_proj'], 'attention'), ...all('self_attn.', ['k_proj', 'v_proj'], 'cache') },
   GATED = ['gate_proj', 'up_proj', 'down_proj'],
-  LLAMA = { ...NORMS, ...ATTENTION, ...all('mlp.', GATED, 'mlp') },
+  MLP = all('mlp.', GATED, 'mlp'),
+  LLAMA = { ...NORMS, ...ATTENTION, ...MLP },
   QWEN3 = { ...LLAMA, ...QK_NORMS };
 /** The same layer with experts. They are stored one by one, or stacked into one tensor in MLX files. */
 const experts = (rest: Modules, router: string, ...stored: [prefix: string, names: string[]][]): Modules[] =>
   stored.map(([prefix, names]) => ({ ...rest, [router]: 'mlp', ...all(prefix, names, 'experts') }));
+
+/** DeepSeek V3 and the models that follow it: the first layers are dense, and in the others, one expert works on every token. */
+const deepseekLayer = (attention: Modules, dense: boolean): Modules[] =>
+  dense
+    ? [{ ...NORMS, ...attention, ...MLP }]
+    : experts(
+        { ...NORMS, ...attention, ...all('mlp.shared_experts.', GATED, 'mlp'), 'mlp.gate.e_score_correction_bias': 'mlp' },
+        'mlp.gate',
+        ['mlp.experts.*.', GATED],
+        ['mlp.switch_mlp.', GATED],
+      );
 
 const defaults = (
   hidden_size: number,
@@ -101,6 +117,8 @@ const LIKE_LLAMA = { stack: 'layers', embedding: 'embed_tokens', outside: { norm
   qwenWindow = (c: Config) => (c.use_sliding_window ? c.sliding_window : null),
   QWEN_WINDOW = { use_sliding_window: false, sliding_window: 4096, max_window_layers: 28 },
   fromLayer = (layer: number, c: Config) => layer >= c.max_window_layers,
+  /** The field has another name in newer configs. Transformers assumes one layer if both are missing. */
+  drafts = (c: Config): number => c.num_nextn_predict_layers ?? c.num_mtp_layers ?? 1,
   everyLayer = () => true;
 
 const GEMMA3: Adapter = {
@@ -109,6 +127,38 @@ const GEMMA3: Adapter = {
     window: statedWindow,
     slides: (layer, c) => (layer + 1) % c.sliding_window_pattern !== 0,
     layer: () => [{ ...QWEN3, ...MLP_NORMS }],
+  },
+  MUSE_SPARK: Adapter = {
+    ...LIKE_LLAMA,
+    defaults: defaults(8192, 62, 128, 16, 64, 1_048_576, {
+      ...{ sliding_window: 2048, num_local_experts: 256, num_experts_per_tok: 8, mlp_layer_types: null },
+    }),
+    language: config => config.text_config ?? config,
+    window: statedWindow,
+    slides: (layer, c) => (c.num_hidden_layers - 1 - layer) % 4 !== 0,
+    experts: c => c.num_local_experts,
+    layer: (layer, c) => {
+      const rest: Modules = { input_layernorm: 'norm', ...MLP_NORMS },
+        gates = all('', ['post_attention_residual_gate.gate', 'post_feedforward_residual_gate.gate'], 'norm'),
+        routed: Modules = {
+          ...rest,
+          ...all('mlp.', ['pre_expert_proj', 'gate', 'gate.e_score_correction_bias', 'post_expert_proj'], 'mlp'),
+          ...all('mlp.', ['pre_expert_norm', 'experts.post_expert_norm'], 'norm'),
+        },
+        attention: Modules = { ...ATTENTION, 'self_attn.gate_proj': 'attention' };
+      if (c.mlp_layer_types?.[layer] === 'dense') return [{ ...rest, ...gates, ...attention, ...MLP }];
+      return [
+        { ...routed, ...gates, ...attention, ...all('mlp.experts.', ['gate_up_proj', 'down_proj'], 'experts') },
+        // MLX files have the four matrices of the attention in one, and two factors instead of each gate.
+        {
+          ...routed,
+          ...all('', ['add_attn_alpha', 'add_attn_beta', 'add_ffn_alpha', 'add_ffn_beta'], 'norm'),
+          ...{ 'self_attn.qkvg_proj': 'cache', 'self_attn.o_proj': 'attention' },
+          ...all('mlp.experts.', GATED, 'experts'),
+        },
+      ];
+    },
+    idle: /^model\.(vision_tower|vision_adapter|vision_projection|audio_tower)\./,
   },
   GPT2_FIELDS: Record<string, string> = {
     n_embd: 'hidden_size',
@@ -206,6 +256,29 @@ const ADAPTERS: Record<string, Adapter> = {
         ['mlp.experts.', GATED],
       ),
   },
+  minimax_m2: {
+    ...LIKE_LLAMA,
+    defaults: defaults(3072, 62, 48, 8, 128, 196_608, { num_local_experts: 256, num_experts_per_tok: 8 }),
+    experts: c => c.num_local_experts,
+    layer: () =>
+      experts(
+        { ...NORMS, ...ATTENTION, ...QK_NORMS, 'block_sparse_moe.e_score_correction_bias': 'mlp' },
+        'block_sparse_moe.gate',
+        ['block_sparse_moe.experts.*.', ['w1', 'w2', 'w3']],
+        ['block_sparse_moe.switch_mlp.', GATED],
+      ),
+  },
+  glm4_moe: {
+    ...LIKE_LLAMA,
+    defaults: defaults(4096, 46, 96, 8, null, 131_072, {
+      ...{ n_routed_experts: 128, num_experts_per_tok: 8, first_k_dense_replace: 1, use_qk_norm: false },
+    }),
+    experts: c => c.n_routed_experts,
+    drafts,
+    layer: (layer, c) => deepseekLayer({ ...ATTENTION, ...(c.use_qk_norm ? QK_NORMS : {}) }, layer < c.first_k_dense_replace),
+  },
+  muse_spark: MUSE_SPARK,
+  muse_spark_text: MUSE_SPARK,
   gpt2: {
     defaults: defaults(768, 12, 12, null, null, 1024, { tie_word_embeddings: true }),
     language: config => Object.fromEntries(Object.entries(config).map(([k, v]) => [GPT2_FIELDS[k] ?? k, v])),
@@ -266,7 +339,8 @@ function fit(m: Model): Architecture | string {
     headDim: number = c.head_dim ?? hidden / heads,
     // Files with several models state this for all of them, or only for the language model.
     tied: boolean = language.tie_word_embeddings || (m.config.tie_word_embeddings ?? a.defaults.tie_word_embeddings),
-    moe = a.experts ? { total: a.experts(c), used: c.num_experts_per_tok as number } : null;
+    moe = a.experts ? { total: a.experts(c), used: c.num_experts_per_tok as number } : null,
+    drafts = a.drafts?.(c) ?? 0;
   if (c.use_bidirectional_attention) return 'This model reads text in both directions, so it does not generate it token by token.';
   if (moe && !(moe.used >= 1 && moe.used <= moe.total)) return `config.json routes each token to ${moe.used} of ${moe.total} experts.`;
 
@@ -275,10 +349,11 @@ function fit(m: Model): Architecture | string {
     outside: Found = new Map(),
     inside: Found[] = [];
   for (const t of m.tensors) {
+    const inLayer = t.layer >= 0 && t.stack.replace(ROOT, '') === a.stack;
     if (t.unused) roles.set(t.name, 'unused');
+    else if (inLayer && t.layer >= layers && t.layer < layers + drafts) roles.set(t.name, 'draft');
     else if (a.idle?.test(t.name)) roles.set(t.name, 'idle');
     else {
-      const inLayer = t.layer >= 0 && t.stack.replace(ROOT, '') === a.stack;
       if (inLayer) inside[t.layer] ??= new Map();
       const found = inLayer ? inside[t.layer] : outside,
         [module, part] = splitName(inLayer ? t.role : t.name.replace(ROOT, ''));
@@ -299,6 +374,8 @@ function fit(m: Model): Architecture | string {
       ['self_attn.q_proj', heads * headDim * hidden],
       ['self_attn.k_proj', kvHeads * headDim * hidden],
       ['self_attn.v_proj', kvHeads * headDim * hidden],
+      ['self_attn.gate_proj', heads * headDim * hidden],
+      ['self_attn.qkvg_proj', 2 * (heads + kvHeads) * headDim * hidden],
       ['attn.c_attn', (heads + 2 * kvHeads) * headDim * hidden],
     ]);
   /** Gives the tensors their roles, or says what does not fit. */

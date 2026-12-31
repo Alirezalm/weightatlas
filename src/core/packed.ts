@@ -52,14 +52,17 @@ const SCALES = [
   ],
   /** These are all the same in a symmetric format, so they are only needed in others. */
   ZEROS = ['qzeros', 'weight_zero_point'],
-  /** An engine can work without these: shapes, an order that can be applied while loading, and scales of activations. */
+  /** An engine can work without these: shapes, an order that can be applied while loading, and scales of activations and cache. */
   NOTES = [
     ...['g_idx', 'weight_g_idx', 'weight_shape', 'input_scale', 'input_zero_point', 'input_global_scale', 'output_scale'],
     ...['output_zero_point', 'weight_format', 'weight.quant_state.bitsandbytes__nf4', 'weight.quant_state.bitsandbytes__fp4'],
-  ];
+    ...['k_scale', 'v_scale'],
+  ],
+  /** Experts in one tensor have names without ".weight", so what belongs to them follows after an underscore. */
+  JOINED = ['blocks', 'scales', 'weight_scale', 'weight_scale_2', 'input_scale', '(?<!score_correction_)bias'];
 
 const PART = new RegExp(
-  `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(blocks|scales|bias))?$`,
+  `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(${JOINED.join('|')}))?$`,
 );
 /** Separates the module from the part of it: "mlp.up_proj" and "weight_scale". */
 export function splitName(name: string): [module: string, part: string] {
@@ -122,6 +125,14 @@ function compressed(w: RawTensor, base: string, find: Find, config: Config): Pac
   const [bits] = fitting,
     shape = [w.shape[0], (w.shape[1] * word) / bits];
   return { params: prod(shape), shape, bits };
+}
+
+/** NVFP4 files of NVIDIA: two weights in a byte, a scale of 8 bits for every 16 weights, and another one for all of them. */
+function nvfp4(w: RawTensor, name: string, find: Find): Packing {
+  const [rows, cols] = [w.shape.slice(0, -1), w.shape.at(-1)!],
+    scale = find(name);
+  if (scale?.dtype !== 'F8_E4M3' || String(scale.shape) !== String([...rows, cols / 8]) || !find(`${name}_2`)) return UNKNOWN;
+  return { params: 2 * prod(w.shape), shape: [...rows, 2 * cols], bits: 4 };
 }
 
 /** MLX packs along the inputs. The shapes show only the bits times the group size, so the config has to state them. */
@@ -207,14 +218,14 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
   }
   for (const t of tensors) {
     const [, base, kind] = /^(.*)([._](?:weight|qweight|weight_packed|blocks))$/.exec(t.name) ?? [t.name, t.name, ''];
-    const known = (p: Packing, scales = SCALES.map(x => `.${x}`)) => {
+    const known = (p: Packing, scales = SCALES.map(x => `.${x}`), notes = NOTES.map(x => `.${x}`)) => {
       out.set(t.name, p);
       // In an unknown format nobody can say what is needed, but these are not weights in any of them.
       const unknown = p.params === null;
       for (const x of [...scales, ...(p.parts ?? []).map(n => n.slice(base.length))])
         if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
       for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even && !unknown ? UNUSED : NOT_WEIGHTS);
-      for (const x of NOTES) if (has(x)) out.set(`${base}.${x}`, unknown ? NOT_WEIGHTS : UNUSED);
+      for (const x of notes) if (byName.has(base + x)) out.set(base + x, unknown ? NOT_WEIGHTS : UNUSED);
     };
     const has = (name: string) => byName.has(`${base}.${name}`);
     if (kind === '.qweight') known(gptqOrAwq(t, base, find, config));
@@ -222,6 +233,9 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     // MXFP4 in gpt-oss: blocks of 32 weights in 16 bytes, with one scale for each block.
     else if (kind === '_blocks' && t.shape.at(-1) === 16 && String(find(`${base}_scales`)?.shape) === String(t.shape.slice(0, -1)))
       known({ params: 2 * prod(t.shape), shape: [...t.shape.slice(0, -2), 32 * t.shape.at(-2)!], bits: 4 }, ['_scales']);
+    else if (kind === '.weight' && t.dtype === 'U8' && has('weight_scale')) known(nvfp4(t, `${base}.weight_scale`, find));
+    else if (!kind && t.dtype === 'U8' && byName.has(`${base}_weight_scale`))
+      known(nvfp4(t, `${base}_weight_scale`, find), ['_weight_scale', '_weight_scale_2'], ['_input_scale']);
     // bitsandbytes flattens the weight. The type of the storage can differ, but two weights always share one byte.
     else if (kind === '.weight' && (has('weight.quant_state.bitsandbytes__nf4') || has('weight.quant_state.bitsandbytes__fp4')))
       known({ params: 2 * (t.end - t.start), bits: 4 });

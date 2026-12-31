@@ -13,7 +13,7 @@ import { published } from './models/load.ts';
  */
 function simulate(m: Model, s: Shape, hw: { bandwidth: number; flops: number }, l: Load, prompts: number | 'balanced'): number {
   const used = (name: string) => (s.roles.get(name) === 'experts' ? s.moe!.used / s.moe!.total : 1),
-    read = m.tensors.filter(t => !['idle', 'unused'].includes(s.roles.get(t.name)!)),
+    read = m.tensors.filter(t => !['idle', 'draft', 'unused'].includes(s.roles.get(t.name)!)),
     matrices = read.filter(t => t.shape.length > 1 && s.roles.get(t.name) !== 'head'),
     weights = read.reduce((sum, t) => sum + t.bytes * used(t.name), 0),
     opsPerToken = matrices.reduce((sum, t) => sum + 2 * t.params! * used(t.name), 0),
@@ -57,7 +57,8 @@ function simulate(m: Model, s: Shape, hw: { bandwidth: number; flops: number }, 
 
 test('no schedule beats the limit for several users', async () => {
   const best: string[] = [];
-  for (const name of ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b'])
+  const names = ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b', 'glm-4.5-air'];
+  for (const name of names)
     for (const flops of [1e13, 1e14, 1e15])
       for (const [prompt, output] of [
         [512, 64],
@@ -74,5 +75,5 @@ test('no schedule beats the limit for several users', async () => {
           if (Math.max(...reached) > 0.95) best.push(name);
         }
   // A limit that no schedule comes near would hold too, but nobody could use it.
-  for (const name of ['qwen3-0.6b', 'gemma-3-1b', 'qwen3-30b-a3b']) assert.ok(best.filter(x => x === name).length >= 5, `${best}`);
+  for (const name of names) assert.ok(best.filter(x => x === name).length >= 5, `${best}`);
 });

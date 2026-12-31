@@ -144,6 +144,7 @@ const shape: Shape = {
   moe: null,
   stored: { dense: 2, head: 2, experts: 0 },
   resident: { params: 50, bytes: 100 },
+  spare: { copy: 0, draft: 0 },
   roles: new Map(),
 };
 const MOE: Shape = {
@@ -256,11 +257,11 @@ test('compute measured with 16 bits is no limit for checkpoints that are compute
       assert.equal(e.prefill === null, e.stepCompute === null);
       return e.stepCompute !== null;
     };
-  // These quantize the activations too, as their config says.
-  for (const name of ['qwen3-0.6b-fp8', 'llama-3.2-1b-w8a8', 'llama-3.1-8b-nvfp4', 'tinyllama-bnb-8bit'])
-    assert.equal(await limited(name), false, name);
+  // These quantize the activations too, as their config says. The authors of MiniMax M2 publish it only in FP8.
+  const fewer = /fp8|w8a8|nvfp4|bnb-8bit|minimax-m2$/;
+  for (const name of SUPPORTED.filter(x => fewer.test(x))) assert.equal(await limited(name), false, name);
   // In all other formats only the weights are packed, and engines unpack them to 16 bits.
-  const others = SUPPORTED.filter(x => !/fp8|w8a8|nvfp4|bnb-8bit/.test(x));
+  const others = SUPPORTED.filter(x => !fewer.test(x));
   assert.ok(others.length > 20);
   for (const name of others) assert.equal(await limited(name), true, name);
   // The user asks what the weights would need with 16 bits.

@@ -11,7 +11,7 @@ const diagram = async (name: string, layer = 0): Promise<LayerDiagram> => {
   },
   /** Everything in a branch from top to bottom, with steps side by side in one line. */
   lines = (b: Branch) =>
-    [[b.before], ...b.rows, ...(b.after ? [[b.after]] : [])].map(row =>
+    [[b.before], ...b.rows, ...b.after.map(x => [x])].map(row =>
       row.map(s => [s.module ?? s.label, ...(s.size ? [s.size.join('→')] : [])].join(' ')).join(' | '),
     );
 
@@ -48,10 +48,10 @@ test('Qwen3 0.6B has two norms per layer, and norms for queries and keys', async
 test('Gemma has a second norm at the end of each part, and layers with two kinds of windows', async () => {
   const d = await diagram('gemma-3-1b');
   assert.deepEqual(
-    d.branches.map(b => [b.before.module, b.after!.module]),
+    d.branches.map(b => [b.before.module, b.after.map(x => x.module)]),
     [
-      ['input_layernorm', 'post_attention_layernorm'],
-      ['pre_feedforward_layernorm', 'post_feedforward_layernorm'],
+      ['input_layernorm', ['post_attention_layernorm']],
+      ['pre_feedforward_layernorm', ['post_feedforward_layernorm']],
     ],
   );
   assert.ok(d.branches[0].facts.includes('sees the last 512 tokens'));
@@ -97,19 +97,89 @@ test('experts are drawn once, however they are stored', async () => {
   assert.deepEqual(lines(oss).slice(1, 4), ['mlp.experts.gate_up_proj 2880→5760 | mlp.router 2880→32', 'Swish | Add 1', 'Multiply']);
 });
 
+test('GLM-4.5 has a dense first layer, and an expert that works on every token in all others', async () => {
+  // Stated by the authors in the config: 128 experts of size 1408, 8 for each token, and a dense layer of size 10944.
+  const first = await diagram('glm-4.5-air'),
+    second = await diagram('glm-4.5-air', 1);
+  assert.deepEqual([first.same, second.same.length], [[0], 45]);
+  assert.equal(first.branches[1].title, 'Feed-forward network');
+  assert.equal(lines(first.branches[1])[1], 'mlp.gate_proj 4096→10944 | mlp.up_proj 4096→10944');
+  assert.deepEqual(lines(second.branches[1]), [
+    'post_attention_layernorm 4096→4096',
+    'mlp.experts.*.gate_proj 4096→1408 | mlp.experts.*.up_proj 4096→1408 | mlp.gate 4096→128 | mlp.shared_experts.gate_proj 4096→1408 | mlp.shared_experts.up_proj 4096→1408',
+    'SiLU | SiLU',
+    'Multiply | Multiply',
+    'mlp.experts.*.down_proj 1408→4096 | mlp.shared_experts.down_proj 1408→4096',
+    'Sum of the 8 selected experts, weighted by the router',
+    'Add',
+  ]);
+  assert.deepEqual(second.branches[1].facts, [
+    '128 experts, one of them is drawn',
+    '8 of them work on each token',
+    'a shared expert works on every token',
+  ]);
+});
+
+test('Muse Spark has a gate for the attention, and experts that work with shorter vectors', async () => {
+  // From modeling_muse_spark.py. Norms without weights have no name.
+  const d = await diagram('muse-spark-open'),
+    norms = ['RMSNorm | RMSNorm | Sigmoid'],
+    after = ['Scaled dot-product attention', 'RMSNorm', 'Multiply', 'self_attn.o_proj 8192→8192', 'RMSNorm'];
+  assert.deepEqual(lines(d.branches[0]), [
+    'input_layernorm 8192→8192',
+    'self_attn.q_proj 8192→8192 | self_attn.k_proj 8192→1024 | self_attn.v_proj 8192→1024 | self_attn.gate_proj 8192→8192',
+    ...norms,
+    'Rotary position embedding',
+    ...after,
+    'post_attention_residual_gate.gate 8192→8192',
+  ]);
+  assert.deepEqual(lines(d.branches[1]), [
+    'pre_feedforward_layernorm 8192→8192',
+    'mlp.pre_expert_proj 8192→4096 | mlp.gate 8192→256',
+    'mlp.pre_expert_norm 4096→4096',
+    'mlp.experts.gate_up_proj 4096→8192',
+    'SiLU',
+    'Multiply',
+    'mlp.experts.down_proj 4096→4096',
+    'mlp.experts.post_expert_norm 4096→4096',
+    'Sum of the 8 selected experts, weighted by the router',
+    'mlp.post_expert_proj 4096→8192',
+    'post_feedforward_layernorm 8192→8192',
+    'post_feedforward_residual_gate.gate 8192→8192',
+  ]);
+  // Layers with full attention get no position.
+  const full = await diagram('muse-spark-open', 1);
+  assert.ok(!lines(full.branches[0]).includes('Rotary position embedding'));
+  assert.equal(full.same.length, 16);
+  // MLX files have one matrix for the attention, and two factors for each gate.
+  const mlx = await diagram('muse-spark-open-mlx-4bit');
+  assert.deepEqual(lines(mlx.branches[0]), [
+    'input_layernorm 8192→8192',
+    'self_attn.qkvg_proj 8192→18432',
+    ...norms,
+    'Rotary position embedding',
+    ...after,
+    'add_attn_alpha 8192→8192',
+    'add_attn_beta 8192→8192',
+  ]);
+});
+
 test('every supported model has a diagram that contains all of its weights', async () => {
-  for (const name of SUPPORTED) {
-    const d = await diagram(name),
-      m = await published(name),
-      steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [b.before, ...b.rows.flat(), ...(b.after ? [b.after] : [])])];
-    for (const s of steps) if (s.size) assert.ok(s.size.every(Number.isInteger), `${name}, ${s.module}: ${s.size}`);
-    // An independent count: the names in the file, without numbers, scales and biases.
-    const drawn = new Set(steps.flatMap(s => (s.tensor && s.tensor.layer >= 0 ? [s.tensor.role] : []))),
-      inFile = new Set(
-        m.tensors.filter(t => t.layer === 0 && t.params && !t.unused && !/bias$|sinks$|vis(ual|ion)/.test(t.name)).map(t => t.role),
-      );
-    assert.deepEqual([...drawn].sort(), [...inFile].sort(), name);
-  }
+  for (const name of SUPPORTED)
+    for (const layer of [0, 1, 3]) {
+      const d = await diagram(name, layer),
+        m = await published(name),
+        steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [b.before, ...b.rows.flat(), ...b.after])];
+      for (const s of steps) if (s.size) assert.ok(s.size.every(Number.isInteger), `${name}, ${s.module}: ${s.size}`);
+      // An independent count: the names in the file, without numbers, scales and biases.
+      const drawn = new Set(steps.flatMap(s => (s.tensor && s.tensor.layer >= 0 ? [s.tensor.role] : []))),
+        inFile = new Set(
+          m.tensors
+            .filter(t => t.layer === layer && t.params && !t.unused && !/bias$|sinks$|vis(ual|ion)|audio/.test(t.name))
+            .map(t => t.role),
+        );
+      assert.deepEqual([...drawn].sort(), [...inFile].sort(), name);
+    }
 });
 
 test('without a supported architecture there is a reason instead of a diagram', async () => {

@@ -34,13 +34,13 @@ The average latency is at least the longer of `t_alone` and `t_together`. Throug
 Bandwidth and compute come from the benchmark. A test lets simulated engines try to beat the limits. None does, and the best ones come within 5%. The limits take for granted that:
 
 - No engine uses the GPU better than the best run of the benchmark. Several GPUs count with the sum of their speeds, and the time for sending data between them is left out.
-- A pass yields one token for each request, so there is no speculative decoding.
+- A pass yields one token for each request, so there is no speculative decoding. Layers that a checkpoint contains only for this purpose count neither as traffic nor as memory.
 - No prompt is in the prefix cache already.
 - The model is much larger than the caches of the GPU.
 
 Where something is not known, the limit uses the fastest case or leaves it out:
 
-- **Mixture of experts**: a step reads at least the experts of one token, because all requests can be routed to the same ones. The app also shows what a step reads when they share as few as possible.
+- **Mixture of experts**: a step reads at least the experts of one token, because all requests can be routed to the same ones. The app also shows what a step reads when they share as few as possible. A shared expert works on every token, so it counts like a dense layer.
 - **KV cache**: 16 bits for each number, unless the checkpoint asks for fewer or you choose another precision.
 - **Arithmetic with fewer than 16 bits**: the benchmark measures only 16 bits. Engines compute FP8, int8 and NVFP4 checkpoints with fewer, so their limits count only memory traffic. When you choose 8 or 4 bits yourself, the limits say that they are for 16-bit arithmetic.
 - **Memory**: the engine also needs some for itself, so fewer requests fit than the app shows. On a Mac, what macOS recommends for the GPU counts as available. On a Jetson, all of the shared memory counts, although the system uses a part of it.

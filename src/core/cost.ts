@@ -48,7 +48,7 @@ export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
   for (const t of m.tensors) if (s.roles.get(t.name) === 'cache') owners.set(t.layer, (owners.get(t.layer) ?? 0) + 1);
   for (const t of m.tensors) {
     const role = s.roles.get(t.name)!;
-    if (role === 'idle' || role === 'unused') {
+    if (role === 'idle' || role === 'draft' || role === 'unused') {
       out.set(t.name, { part: 'other', read: 0, readCache: 0, ops: 0, cache: 0 });
       continue;
     }

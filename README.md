@@ -188,6 +188,9 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 - Qwen2, Qwen2.5-VL (text only), Qwen3 and Qwen3-MoE
 - Gemma 2 and Gemma 3
 - gpt-oss
+- Muse Spark Open (text only)
+- GLM-4.5, GLM-4.6 and GLM-4.7
+- MiniMax M2
 - GPT-2
 
 ### Weight formats
@@ -198,7 +201,8 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 | MLX quantization | yes | yes |
 | FP8 and int8 | yes | from memory bandwidth only, without TTFT |
 | GPTQ, AWQ, MXFP4, and 4-bit weights of bitsandbytes and compressed-tensors | no, only their number and size | yes |
-| Others, such as BitNet or the NVFP4 files of NVIDIA | no | no |
+| NVFP4 | no, only their number and size | from memory bandwidth only, without TTFT |
+| Others, such as BitNet | no | no |
 
 ### Hardware
 
@@ -213,9 +217,10 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 
 - GGUF files and PyTorch `.bin` files are not supported.
 - Models such as DeepSeek V3 and Qwen3-Next have no speed estimate and no diagram yet, because they use other types of attention.
-- For FP8 and int8 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 bits.
+- For FP8, int8 and NVFP4 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 or 4 bits.
 - For checkpoints with 32-bit weights, such as GPT-2, select a weight precision of 16 bits on the Roofline page. Engines such as vLLM load them with 16 bits, so they can be faster than the limits for the stored precision.
-- For models that also read images, the estimate covers only the text part.
+- For models that also read images or sound, the estimate covers only the text part.
+- Some checkpoints contain extra layers for speculative decoding. The app names them, but the estimates leave them out.
 - For several GPUs, the time for sending data between them is not counted. The limits are still valid, but real systems can be further away from them.
 - GPUs that are split into instances (MIG) cannot be measured.
 - AMD and Intel GPUs are not supported, and Windows has not been tested.

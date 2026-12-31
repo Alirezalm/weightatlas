@@ -28,17 +28,22 @@ export interface Shape extends Architecture {
   stored: { dense: number; head: number; experts: number };
   /** Parameters and bytes held in memory but not read in full, such as an embedding table. */
   resident: { params: number; bytes: number };
+  /** Parameters in the files that are not loaded: a second copy of the embedding, and layers for speculative decoding. */
+  spare: { copy: number; draft: number };
 }
 
 /** Whether tokens are multiplied with this tensor as a matrix. The time for everything else is small, but not known. */
 export const multiplies = (t: Tensor, role: Role): boolean => role !== 'norm' && t.shape.length > 1 && splitName(t.name)[1] !== 'bias';
 
-/** Bits for each number in the key-value cache that the checkpoint asks for, or the type it names when that is unknown here. */
+/** Bits for each number in the key-value cache that the checkpoint asks for, or a sentence with the reason why that is unknown. */
 function cacheScheme(m: Model): number | string {
   const q = m.config?.quantization_config,
     named = q?.kv_cache_quant_algo ?? q?.quantization?.kv_cache_quant_algo,
-    bits = q?.kv_cache_scheme?.num_bits ?? (named ? { FP8: 8, INT8: 8, NVFP4: 4 }[named as string] : 16);
-  return Number.isInteger(bits) && bits > 0 ? bits : String(bits ?? named);
+    bits = q?.kv_cache_scheme?.num_bits ?? (named ? { FP8: 8, INT8: 8, NVFP4: 4 }[named as string] : undefined),
+    scale = m.tensors.find(t => /\.[kv]_scale$/.test(t.name));
+  if (Number.isInteger(bits) && bits > 0) return bits;
+  if (bits !== undefined || named) return `The config asks for a KV cache of type ${bits ?? named}, which is not supported.`;
+  return scale ? `${scale.name} is a scale for the KV cache, but config.json does not state the type of the cache.` : 16;
 }
 
 /** A sentence with the reason when there can be no estimate for this model. */
@@ -46,8 +51,8 @@ export function modelShape(m: Model): Shape | string {
   const a = architecture(m),
     kvBits = cacheScheme(m);
   if (typeof a === 'string') return a;
-  if (typeof kvBits === 'string') return `The config asks for a KV cache of type ${kvBits}, which is not supported.`;
-  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], unused: [0, 0, 0] },
+  if (typeof kvBits === 'string') return kvBits;
+  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], draft: [0, 0, 0], unused: [0, 0, 0] },
     widths = new Set<number>();
   for (const t of m.tensors) {
     const role = a.roles.get(t.name)!,
@@ -72,6 +77,7 @@ export function modelShape(m: Model): Shape | string {
     quantizedMath: quantizedMath(m),
     stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) },
     resident: { params: sum.idle[0], bytes: sum.idle[1] },
+    spare: { copy: sum.unused[0], draft: sum.draft[0] },
   };
 }
 

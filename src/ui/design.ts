@@ -9,10 +9,18 @@ import { h } from './dom.ts';
 const n = (x: number) => x.toLocaleString('en-US');
 
 function step(s: Step): HTMLElement {
-  const size = s.size && (s.label.endsWith('Norm') ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
+  // A vector is multiplied number by number, so nothing changes its length.
+  const size = s.size && (s.tensor?.rows === 1 ? n(s.size[0]) : `${n(s.size[0])} → ${n(s.size[1])}`),
     text = [
       h('b', {}, s.label),
-      s.module ? h('span', { class: 'net-name' }, s.module) : null,
+      // Long names break after a dot or an underscore.
+      s.module
+        ? h(
+            'span',
+            { class: 'net-name' },
+            s.module.split(/(?<=[._])/).flatMap((x, i) => (i ? [h('wbr'), x] : [x])),
+          )
+        : null,
       size ? h('span', { class: 'num' }, size) : null,
     ],
     t = s.tensor;
@@ -70,7 +78,7 @@ function branch(b: Branch): HTMLElement {
       b.facts.length ? h('p', { class: 'muted' }, b.facts.join(' · ')) : null,
       lanes(b),
     ),
-    ...(b.after ? [wire(), step(b.after)] : []),
+    b.after.flatMap(s => [wire(), step(s)]),
     wire(),
     h('span', { class: 'net-add', title: 'The input is added to the result' }, '+'),
   );

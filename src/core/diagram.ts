@@ -24,7 +24,8 @@ export interface Branch {
   before: Step;
   lanes: number;
   rows: Step[][];
-  after: Step | null;
+  /** What happens to the result before the input is added. */
+  after: Step[];
 }
 export interface LayerDiagram {
   layer: number;
@@ -51,7 +52,7 @@ function modulesByLayer(m: Model, a: Architecture): Modules[] {
   const out: Modules[] = Array.from({ length: a.layers }, () => new Map());
   for (const t of m.tensors) {
     const role = a.roles.get(t.name);
-    if (t.layer < 0 || role === 'idle' || role === 'unused' || !t.params) continue;
+    if (t.layer < 0 || role === 'idle' || role === 'draft' || role === 'unused' || !t.params) continue;
     const [module, part] = splitName(t.role),
       had = out[t.layer].get(module);
     if (part === 'bias') continue;
@@ -68,12 +69,15 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
   const all = modulesByLayer(m, a),
     left = new Map(all[layer]),
     has = (name: string) => left.has(name),
-    /** Uses up a module. Its matrix has the hidden size on one side, so the number of weights states the other side. */
-    use = (module: string, label: string, side: 'in' | 'out' | 'norm', lanes: [number, number], each = 1): Step => {
+    /**
+     * Uses up a module. One side of its matrix is known, by default the hidden size, so the number of weights states the other
+     * one. `each` is the number of matrices that are stored in one tensor.
+     */
+    use = (module: string, label: string, side: 'in' | 'out' | 'norm', lanes: [number, number], known = a.hidden, each = 1): Step => {
       const { t } = left.get(module)!,
-        other = side === 'norm' ? t.params! : t.params! / each / a.hidden;
+        other = side === 'norm' ? t.params! : t.params! / each / known;
       left.delete(module);
-      return { label, module, tensor: t, size: side === 'in' ? [other, a.hidden] : [side === 'norm' ? other : a.hidden, other], lanes };
+      return { label, module, tensor: t, size: side === 'in' ? [other, known] : [side === 'norm' ? other : known, other], lanes };
     },
     plain = (label: string, lanes: [number, number]): Step => ({ label, module: null, tensor: null, size: null, lanes }),
     config = m.config!.text_config ?? m.config!,
@@ -85,17 +89,29 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
   const places = [
       ['ln_1', null, 'ln_2', null],
       ['input_layernorm', 'post_attention_layernorm', 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
+      // Here, the norm after the attention has no weights.
+      ['input_layernorm', null, 'pre_feedforward_layernorm', 'post_feedforward_layernorm'],
       ['input_layernorm', null, 'post_attention_layernorm', null],
     ].find(p => p.every(x => x === null || has(x))),
     order = `The order of the steps in ${m.config!.model_type} is not known.`;
   if (!places) return order;
 
-  const norm = (module: string | null, lanes: number) => (module ? use(module, normName, 'norm', [0, lanes]) : null),
+  const norm = (module: string, lanes: number) => use(module, normName, 'norm', [0, lanes]),
+    // Muse Spark weights the input and the result before it adds them.
+    factors = (part: string, short: string): Step[] =>
+      [
+        [`post_${part}_residual_gate.gate`, 'Gate for input and result'],
+        [`add_${short}_alpha`, 'Factor for the input'],
+        [`add_${short}_beta`, 'Factor for the result'],
+      ].flatMap(([name, label]) => (has(name) ? [use(name, label, 'norm', [0, 1])] : [])),
     joint = has('attn.c_attn'),
-    needed = joint ? ['attn.c_proj'] : ['q', 'k', 'v', 'o'].map(x => `self_attn.${x}_proj`);
+    fused = has('self_attn.qkvg_proj'),
+    gated = fused || has('self_attn.gate_proj'),
+    needed = joint ? ['attn.c_proj'] : [...(fused ? [] : ['q', 'k', 'v'].map(x => `self_attn.${x}_proj`)), 'self_attn.o_proj'];
   if (!needed.every(has)) return order;
   const window = a.windows[layer],
     grouped = a.kvHeads < a.heads,
+    width = gated ? 4 : 3,
     attention: Branch = {
       title: 'Self-attention',
       facts: [
@@ -103,62 +119,101 @@ export function layerDiagram(m: Model, layer: number): LayerDiagram | string {
         ...(grouped ? [`${n(a.kvHeads)} ${a.kvHeads === 1 ? 'head' : 'heads'} for keys and values`] : []),
         Number.isFinite(window) ? `sees the last ${n(window)} tokens` : 'sees all earlier tokens',
       ],
-      before: norm(places[0], 3)!,
-      lanes: 3,
+      before: norm(places[0]!, width),
+      lanes: width,
       rows: joint
         ? [[use('attn.c_attn', 'Queries, keys and values', 'out', [0, 3])]]
-        : [
-            [
-              use('self_attn.q_proj', 'Queries', 'out', [0, 1]),
-              use('self_attn.k_proj', 'Keys', 'out', [1, 2]),
-              use('self_attn.v_proj', 'Values', 'out', [2, 3]),
+        : fused
+          ? [[use('self_attn.qkvg_proj', 'Queries, keys, values and gate', 'out', [0, 4])]]
+          : [
+              [
+                use('self_attn.q_proj', 'Queries', 'out', [0, 1]),
+                use('self_attn.k_proj', 'Keys', 'out', [1, 2]),
+                use('self_attn.v_proj', 'Values', 'out', [2, 3]),
+                ...(gated ? [use('self_attn.gate_proj', 'Gate', 'out', [3, 4])] : []),
+              ],
             ],
-          ],
-      after: norm(places[1], 3),
+      after: [],
     };
-  if (has('self_attn.q_norm') && has('self_attn.k_norm'))
+  if (gated) attention.rows.push([plain(normName, [0, 1]), plain(normName, [1, 2]), plain('Sigmoid', [3, 4])]);
+  else if (has('self_attn.q_norm') && has('self_attn.k_norm'))
     attention.rows.push([use('self_attn.q_norm', normName, 'norm', [0, 1]), use('self_attn.k_norm', normName, 'norm', [1, 2])]);
-  // GPT-2 adds the position to the input of the first layer instead.
-  if (!joint) attention.rows.push([plain('Rotary position embedding', [0, 2])]);
-  attention.rows.push(
-    [plain('Scaled dot-product attention', [0, 3])],
-    [use(joint ? 'attn.c_proj' : 'self_attn.o_proj', 'Output', 'in', [0, 3])],
-  );
-  // One number for each head, added to its keys. It is a part of the attention itself.
-  left.delete('self_attn.sinks');
+  // GPT-2 adds the position to the input of the first layer instead. Muse Spark leaves it out in every fourth layer.
+  const thetas: number[] | undefined = config.layer_rope_theta,
+    rotary = gated ? (thetas ? thetas[layer] !== 0 : (a.layers - 1 - layer) % 4 !== 0) : !joint;
+  if (rotary) attention.rows.push([plain('Rotary position embedding', [0, 2])]);
+  attention.rows.push([plain('Scaled dot-product attention', [0, 3])]);
+  if (gated) attention.rows.push([plain(normName, [0, 3])], [plain('Multiply', [0, 4])]);
+  attention.rows.push([use(joint ? 'attn.c_proj' : 'self_attn.o_proj', 'Output', 'in', [0, width])]);
+  if (places[1]) attention.after.push(norm(places[1], width));
+  else if (gated) attention.after.push(plain(normName, [0, width]));
+  attention.after.push(...factors('attention', 'attn'));
+  // Numbers that belong to a step: one for each head, added to its keys, and one for each expert, added to its score.
+  for (const x of ['self_attn.sinks', 'mlp.gate.e_score_correction_bias', 'block_sparse_moe.e_score_correction_bias']) left.delete(x);
 
   const router = ['block_sparse_moe.gate', 'mlp.gate', 'mlp.router'].find(has),
-    down = [...left.keys()].find(x => /(^|\.)(down_proj|w2)$/.test(x)),
+    isShared = (x: string) => x.startsWith('mlp.shared_experts.'),
+    downs = [...left.keys()].filter(x => /(^|\.)(down_proj|w2)$/.test(x)),
+    down = downs.find(x => !isShared(x)),
+    shared = downs.find(isShared),
     // The router runs next to the experts, so it has a lane of its own.
-    lanes = router ? 3 : 2,
+    lanes = shared ? 5 : router ? 3 : 2,
     feedForward: Branch = {
       title: router ? 'Mixture of experts' : 'Feed-forward network',
-      facts: router && a.moe ? [`${n(a.moe.total)} experts, one of them is drawn`, `${n(a.moe.used)} of them work on each token`] : [],
-      before: norm(places[2], lanes)!,
+      facts:
+        router && a.moe
+          ? [
+              `${n(a.moe.total)} experts, one of them is drawn`,
+              `${n(a.moe.used)} of them work on each token`,
+              ...(shared ? ['a shared expert works on every token'] : []),
+            ]
+          : [],
+      before: norm(places[2]!, lanes),
       lanes,
       rows: [],
-      after: norm(places[3], lanes),
+      after: [],
     };
+  /** Matrices with a gate, in two lanes. Muse Spark has shorter vectors between its experts and the rest of the layer. */
+  const gatedRows = (down: string, lane: number, known: number, each: number): Step[][] => {
+    const path = down.slice(0, down.search(/[^.]+$/)),
+      [gate, up] = down.endsWith('w2') ? ['w1', 'w3'] : ['gate_proj', 'up_proj'],
+      both = `${path}gate_up_proj`;
+    return [
+      has(both)
+        ? [use(both, 'Gate and up', 'out', [lane, lane + 2], known, each)]
+        : [gate, up].flatMap((x, i) =>
+            has(path + x) ? [use(path + x, i ? 'Up' : 'Gate', 'out', [lane + i, lane + i + 1], known, each)] : [],
+          ),
+      // gpt-oss has a gate of its own, although its config names SiLU.
+      router === 'mlp.router'
+        ? [plain('Swish', [lane, lane + 1]), plain('Add 1', [lane + 1, lane + 2])]
+        : [plain(activation, [lane, lane + 1])],
+      [plain('Multiply', [lane, lane + 2])],
+      [use(down, 'Down', 'in', [lane, lane + 2], known, each)],
+    ];
+  };
   if (has('mlp.c_fc') && has('mlp.c_proj'))
     feedForward.rows.push([use('mlp.c_fc', 'Up', 'out', [0, 2])], [plain(activation, [0, 2])], [use('mlp.c_proj', 'Down', 'in', [0, 2])]);
   else if (down) {
-    const path = down.slice(0, down.search(/[^.]+$/)),
-      [gate, up] = down.endsWith('w2') ? ['w1', 'w3'] : ['gate_proj', 'up_proj'],
-      fused = `${path}gate_up_proj`,
+    const short = has('mlp.pre_expert_proj') && has('mlp.pre_expert_norm') && has('mlp.post_expert_proj'),
+      known = short ? left.get('mlp.pre_expert_norm')!.t.params! : a.hidden,
       // Experts are stored one by one, or all of them in one tensor.
-      each = router && left.get(down)!.count === 1 ? a.moe!.total : 1,
-      first = has(fused)
-        ? [use(fused, 'Gate and up', 'out', [0, 2], each)]
-        : [gate, up].flatMap((x, i) => (has(path + x) ? [use(path + x, i ? 'Up' : 'Gate', 'out', [i, i + 1], each)] : []));
-    feedForward.rows.push(
-      router ? [...first, use(router, 'Router', 'out', [2, 3])] : first,
-      // gpt-oss has a gate of its own, although its config names SiLU.
-      router === 'mlp.router' ? [plain('Swish', [0, 1]), plain('Add 1', [1, 2])] : [plain(activation, [0, 1])],
-      [plain('Multiply', [0, 2])],
-      [use(down, 'Down', 'in', [0, 2], each)],
-    );
-    if (router) feedForward.rows.push([plain(`Sum of the ${n(a.moe!.used)} selected experts, weighted by the router`, [0, 3])]);
+      rows = gatedRows(down, 0, known, router && left.get(down)!.count === 1 ? a.moe!.total : 1);
+    if (short)
+      rows.unshift(
+        [use('mlp.pre_expert_proj', 'Input of the experts', 'out', [0, 2])],
+        [use('mlp.pre_expert_norm', normName, 'norm', [0, 2])],
+      );
+    if (router) rows[0].push(use(router, 'Router', 'out', [2, 3]));
+    if (shared) for (const [i, row] of gatedRows(shared, 3, a.hidden, 1).entries()) rows[i].push(...row);
+    if (has('mlp.experts.post_expert_norm')) rows.push([use('mlp.experts.post_expert_norm', normName, 'norm', [0, 2])]);
+    if (router) rows.push([plain(`Sum of the ${n(a.moe!.used)} selected experts, weighted by the router`, [0, 3])]);
+    if (short) rows.push([use('mlp.post_expert_proj', 'Output of the experts', 'in', [0, 3])]);
+    if (shared) rows.push([plain('Add', [0, 5])]);
+    feedForward.rows.push(...rows);
   }
+  if (places[3]) feedForward.after.push(norm(places[3], lanes));
+  feedForward.after.push(...factors('feedforward', 'ffn'));
   if (left.size) return order;
 
   const design = (i: number) => JSON.stringify([String(a.windows[i]), [...all[i]].map(([k, { t }]) => [k, t.params]).sort()]),

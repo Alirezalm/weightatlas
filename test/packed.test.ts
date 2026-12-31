@@ -17,6 +17,7 @@ const ORIGINAL = {
   // The repository is not public. This is the number of meta-llama/Llama-3.1-8B-Instruct.
   'llama-3.1-8b': 8_030_261_248,
   'tinyllama-1.1b': 1_100_048_384,
+  'qwen3-30b-a3b': 30_532_122_624,
 };
 
 test('a quantized model has as many weights as its original', async () => {
@@ -30,6 +31,8 @@ test('a quantized model has as many weights as its original', async () => {
     ['qwen3-0.6b-w4a16', 'qwen3-0.6b'],
     ['gemma-3-1b-mlx-6bit', 'gemma-3-1b', /^lm_head/],
     ['llama-3.1-8b-nvfp4', 'llama-3.1-8b'],
+    ['qwen3-30b-a3b', 'qwen3-30b-a3b'],
+    ['qwen3-30b-a3b-nvfp4', 'qwen3-30b-a3b'],
     ['tinyllama-bnb-8bit', 'tinyllama-1.1b'],
   ] as [string, keyof typeof ORIGINAL, RegExp?][])
     assert.equal(total(await published(name), skip), ORIGINAL[original], name);
@@ -62,10 +65,12 @@ test('every packed weight has the shape of the original', async () => {
     ['qwen2.5-0.5b-awq', 'qwen2.5-0.5b'],
     ['qwen3-0.6b-gptq-int8', 'qwen3-0.6b'],
     ['qwen3-0.6b-w4a16', 'qwen3-0.6b'],
+    ['qwen3-30b-a3b-nvfp4', 'qwen3-30b-a3b'],
+    ['muse-spark-open-nvfp4', 'muse-spark-open'],
   ]) {
     const a = await published(original),
       b = await published(name),
-      packed = b.tensors.filter(t => /\.(qweight|weight_packed)$/.test(t.name));
+      packed = b.tensors.filter(t => /\.(qweight|weight_packed)$/.test(t.name) || t.dtype === 'Q4 packed');
     assert.ok(packed.length > 100, name);
     for (const t of packed) {
       const o = a.byName.get(plain(t.name))!;

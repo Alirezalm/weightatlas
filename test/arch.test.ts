@@ -38,6 +38,12 @@ test('every layer looks back as far as the authors state', async () => {
     ['qwen3-0.6b', 0, 0, 28],
     ['qwen3-30b-a3b', 0, 0, 48],
     ['gpt2', 0, 0, 12],
+    // Muse Spark has full attention in the last layer and in every fourth one before it.
+    ['muse-spark-open', 46, 2048, 16],
+    ['muse-spark-open-nvfp4', 46, 2048, 16],
+    ['muse-spark-open-mlx-4bit', 46, 2048, 16],
+    ['minimax-m2', 0, 0, 62],
+    ['glm-4.6', 0, 0, 92],
   ] as [string, number, number, number][]) {
     const { windows } = await shapeOf(name),
       limited = windows.filter(Number.isFinite);
@@ -50,12 +56,14 @@ test('every layer looks back as far as the authors state', async () => {
 });
 
 test('layer types that a config leaves out are the ones that Transformers writes into others', async () => {
-  for (const name of ['gemma-3-270m', 'gpt-oss-20b']) {
+  for (const name of ['gemma-3-270m', 'gpt-oss-20b', 'muse-spark-open']) {
+    const text = (p: Published) => p.config.text_config ?? p.config;
     let types: string[] = [];
     const listed = await shapeOf(name, p => {
-        types = p.config.layer_types;
+        types = text(p).layer_types;
       }),
-      derived = await shapeOf(name, p => delete p.config.layer_types);
+      derived = await shapeOf(name, p => delete text(p).layer_types);
+    assert.equal(types.length, listed.layers);
     assert.deepEqual(
       listed.windows.map(w => (Number.isFinite(w) ? 'sliding_attention' : 'full_attention')),
       types,
@@ -72,11 +80,18 @@ test('the cache holds what the key and value matrices produce', async () => {
     const m = await published(name),
       s = await shapeOf(name),
       kv = m.tensors.filter(
-        t => /(^|\.)layers\.\d+\.self_attn\.[kv]_proj\.(q?weight|weight_packed)$/.test(t.name) && !/^vision/.test(t.name),
-      );
-    // GPT-2 has one matrix for queries, keys and values, and bitsandbytes does not keep the shape.
-    const outputs = name === 'gpt2' ? 12 * 2 * 768 : name.includes('bnb-4bit') ? 16 * 2 * 512 : kv.reduce((n, t) => n + t.rows, 0);
-    assert.equal(s.layers * s.kvPerToken, outputs, name);
+        t =>
+          /(^|\.)layers\.\d+\.self_attn\.[kv]_proj\.(q?weight|weight_packed)$/.test(t.name) &&
+          !/^vision/.test(t.name) &&
+          t.layer < s.layers,
+      ),
+      // Some files have one matrix for all of them, and bitsandbytes does not keep the shape.
+      stated: Record<string, number> = {
+        gpt2: 12 * 2 * 768,
+        'llama-3.2-1b-bnb-4bit': 16 * 2 * 512,
+        'muse-spark-open-mlx-4bit': 62 * 2 * 1024,
+      };
+    assert.equal(s.layers * s.kvPerToken, stated[name] ?? kv.reduce((n, t) => n + t.rows, 0), name);
   }
 });
 
@@ -96,6 +111,49 @@ test('the active parameters of a mixture of experts are the ones the authors sta
       active = s.dense + s.head + (s.experts * s.moe!.used) / s.moe!.total + (withEmbedding ? s.resident.params : 0);
     assert.ok(Math.abs(active / 1e9 - stated) < 0.06, `${name}: ${active}`);
   }
+  // Others state whole billions. The active ones are those in the layers.
+  for (const [name, total, active] of [
+    // "an 816B total/42B active parameter open weights model"
+    ['muse-spark-open', 816, 42],
+    ['muse-spark-open-nvfp4', 816, 42],
+    ['muse-spark-open-mlx-4bit', 816, 42],
+    // "230 billion total parameters with 10 billion active parameters"
+    ['minimax-m2', 230, 10],
+    // "106 billion total parameters and 12 billion active parameters"
+    ['glm-4.5-air', 106, 12],
+  ] as [string, number, number][]) {
+    const s = await shapeOf(name),
+      all = (s.dense + s.head + s.experts + s.vocab * s.hidden) / 1e9,
+      perToken = (s.dense + (s.experts * s.moe!.used) / s.moe!.total) / 1e9;
+    assert.ok(Math.abs(all / total - 1) < 0.01, `${name}: ${all}`);
+    assert.ok(Math.abs(perToken - active) < 1, `${name}: ${perToken}`);
+  }
+});
+
+test('layers for speculative decoding are not a part of the model', async () => {
+  const m = await published('glm-4.6'),
+    s = await shapeOf('glm-4.6'),
+    drafts = m.tensors.filter(t => t.layer === 92);
+  // The original has 92 layers, and one more that guesses the next token.
+  assert.equal(s.layers, 92);
+  assert.ok(drafts.length > 400 && drafts.every(t => s.roles.get(t.name) === 'draft'));
+  assert.equal(
+    s.spare.draft,
+    drafts.reduce((n, t) => n + t.params!, 0),
+  );
+  // Files without them are complete, and a second one of them is not known.
+  const cut = await shapeOf('glm-4.5-air', p => {
+    for (const x in p.tensors) {
+      const text = p.tensors[x];
+      delete p.tensors[x];
+      if (!x.startsWith('model.layers.46.')) p.tensors[x.replace('{0-46}', '{0-45}').replace('{1-46}', '{1-45}')] = text;
+    }
+  });
+  assert.deepEqual([cut.dense, cut.experts], [(await shapeOf('glm-4.5-air')).dense, (await shapeOf('glm-4.5-air')).experts]);
+  assert.equal(
+    await reason('glm-4.6', p => (p.config.num_nextn_predict_layers = 0)),
+    'config.json describes 92 layers, but the files have 93.',
+  );
 });
 
 test('a token reads neither vision towers nor embeddings, and copies and masks are not loaded', async () => {
