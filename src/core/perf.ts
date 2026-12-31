@@ -96,9 +96,38 @@ const activePerToken = (s: Shape) => s.dense + (s.moe ? (s.experts * s.moe.used)
 const readBytes = (s: Shape, p: Precision, tokens: number) =>
   s.dense * bytesPer(s, 'dense', p) + s.head * bytesPer(s, 'head', p) + s.experts * bytesPer(s, 'experts', p) * touched(s, tokens);
 
-export interface Estimate {
+/** What a model needs under a load. This is the same on every machine. */
+export interface Work {
+  /** Bytes in memory: all weights, and the cache of one request at its full length. */
   weights: number;
   cachePerUser: number;
+  /** One decode step for all requests: bytes read, the part of them that is cache, and operations. */
+  bytesPerStep: number;
+  cachePerStep: number;
+  opsPerStep: number;
+  /** Processing one prompt: the operations, and the weights they are done with, which are read once. */
+  prefillOps: number;
+  prefillBytes: number;
+}
+
+export function work(s: Shape, l: Load): Work {
+  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
+    opsPerAttended = 4 * s.heads * s.headDim,
+    attended = allLayers(w => attendedPerStep(w, l)),
+    cachePerStep = l.users * attended * s.kvPerLayerToken;
+  return {
+    weights: weightBytes(s, l.precision),
+    cachePerUser: cacheBytes(s, l.prompt + l.output),
+    bytesPerStep: readBytes(s, l.precision, l.users) + cachePerStep,
+    cachePerStep,
+    opsPerStep: l.users * (2 * (activePerToken(s) + s.head) + attended * opsPerAttended),
+    // Only the last token of the prompt needs the output layer.
+    prefillOps: 2 * (l.prompt * activePerToken(s) + s.head) + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
+    prefillBytes: readBytes(s, l.precision, l.prompt),
+  };
+}
+
+export interface Estimate extends Work {
   room: number /** Sequences whose full length fits in memory. */;
   maxUsers: number;
   fits: boolean;
@@ -113,41 +142,22 @@ export interface Estimate {
   perUser: number;
   total: number;
   limit: 'memory bandwidth' | 'compute';
-  bytesPerStep: number;
-  /** The part of `bytesPerStep` that is cache. */
-  cachePerStep: number;
-  opsPerStep: number;
-  /** Processing one prompt: the operations, and the weights they are done with, which are read once. */
-  prefillOps: number;
-  prefillBytes: number;
 }
 
 export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
-  const weights = weightBytes(s, l.precision),
-    length = l.prompt + l.output,
-    cachePerUser = cacheBytes(s, length),
-    room = hw.memory * hw.usable - weights;
-  const maxUsers = Math.max(0, Math.floor(room / cachePerUser));
-  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
-    opsPerAttended = 4 * s.heads * s.headDim;
-  const attended = allLayers(w => attendedPerStep(w, l)),
-    cachePerStep = l.users * attended * s.kvPerLayerToken,
-    bytesPerStep = readBytes(s, l.precision, l.users) + cachePerStep,
-    opsPerStep = l.users * (2 * (activePerToken(s) + s.head) + attended * opsPerAttended);
-  const stepMemory = bytesPerStep / hw.bandwidth,
-    stepCompute = hw.flops ? opsPerStep / hw.flops : null;
-  const step = Math.max(stepMemory, stepCompute ?? 0);
-  // Only the last token of the prompt needs the output layer.
-  const prefillOps = 2 * (l.prompt * activePerToken(s) + s.head) + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
-    prefillBytes = readBytes(s, l.precision, l.prompt);
-  const prefillMemory = prefillBytes / hw.bandwidth,
-    prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillMemory) : null;
+  const w = work(s, l),
+    room = hw.memory * hw.usable - w.weights,
+    maxUsers = Math.max(0, Math.floor(room / w.cachePerUser));
+  const stepMemory = w.bytesPerStep / hw.bandwidth,
+    stepCompute = hw.flops ? w.opsPerStep / hw.flops : null,
+    step = Math.max(stepMemory, stepCompute ?? 0);
+  const prefillMemory = w.prefillBytes / hw.bandwidth,
+    prefill = hw.flops ? Math.max(w.prefillOps / hw.flops, prefillMemory) : null;
   // The pass over a prompt also yields the first token. While one request is served, every user's prompt has to be
   // processed once, and the further tokens of all of them take one step each.
   const latency = l.users * (prefill ?? prefillMemory) + (l.output - 1) * step;
   return {
-    weights,
-    cachePerUser,
+    ...w,
     room,
     maxUsers,
     fits: maxUsers >= l.users,
@@ -159,11 +169,6 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
     perUser: l.output / latency,
     total: (l.users * l.output) / latency,
     limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth',
-    bytesPerStep,
-    cachePerStep,
-    opsPerStep,
-    prefillOps,
-    prefillBytes,
   };
 }
 /** FLOPS that the roofline allows at an operational intensity in FLOP per byte. */

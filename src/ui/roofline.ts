@@ -11,9 +11,10 @@ export interface Mark {
   measured: boolean;
 }
 export interface RoofData {
+  /** Both ceilings come from the benchmark. */
   bandwidth: number;
-  flops: number /** Whether both ceilings come from the benchmark. */;
-  measured: boolean;
+  flops: number;
+  /** For reference, on the Hardware page only. */
   spec?: { bandwidth: number; flops: number | null } | null;
   sweep?: [number, number][];
   marks?: Mark[];
@@ -43,8 +44,8 @@ export class Roofline {
     return h(
       'div',
       { class: 'keys' },
-      key('line-key roof', d.measured ? 'measured ceilings' : 'ceilings from the spec sheet'),
-      d.spec && d.measured ? key('line-key limit', 'spec sheet') : null,
+      key('line-key roof', 'measured ceilings'),
+      d.spec ? key('line-key limit', 'spec sheet, for reference') : null,
       d.sweep ? key('dot-key got', 'measured, matmul with batch 1 to 1,024') : null,
       d.marks?.some(m => !m.measured) ? key('dot-key bound', 'this workload, upper bound') : null,
       d.marks?.some(m => m.measured) ? key('dot-key run', 'last load test, measured') : null,
@@ -91,7 +92,7 @@ export class Roofline {
       );
     };
     // Without a published compute figure only the bandwidth slope can be compared.
-    if (d.spec && d.measured) roof(d.spec.bandwidth, d.spec.flops ?? d.flops, 'limit', !!d.spec.flops);
+    if (d.spec) roof(d.spec.bandwidth, d.spec.flops ?? d.flops, 'limit', !!d.spec.flops);
     roof(d.bandwidth, d.flops, 'roof');
 
     const tip = (title: string, i: number, f: number) => (e: PointerEvent) =>

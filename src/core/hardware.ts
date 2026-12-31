@@ -1,10 +1,11 @@
 /** What a machine is made of, and parsers for the tools that describe it. No I/O here. */
 
+/** What the vendor states. It is only shown next to a measurement, to tell whether that is plausible. Estimates never use it. */
 export interface Spec {
-  /** Bytes per second. */ bandwidth: number /** Dense FP16/BF16 operations per second; null when the vendor does not state it. */;
+  /** Bytes per second. */
+  bandwidth: number;
+  /** Dense FP16/BF16 operations per second; null when the vendor does not state it. */
   flops: number | null;
-  memory?: number;
-  note?: string;
 }
 export interface Gpu {
   index: number;
@@ -97,26 +98,24 @@ export function parseBench(out: string): {
 }
 
 const G = 1e9,
-  T = 1e12,
-  GB = 1e9;
-/** NVIDIA figures are from its product pages. Compute stated "with sparsity" there is halved. Order matters: first match wins. */
-export const GPU_SPECS: { name: string; test: RegExp; spec: Spec }[] = [
-  {
-    name: 'B200',
-    test: /B200/i,
-    spec: { bandwidth: 8000 * G, flops: 2250 * T, memory: 180 * GB, note: 'Compute figure is from a secondary source.' },
-  },
-  { name: 'H200 NVL', test: /H200 NVL/i, spec: { bandwidth: 4800 * G, flops: 835.5 * T, memory: 141 * GB } },
-  { name: 'H200', test: /H200/i, spec: { bandwidth: 4800 * G, flops: 989.5 * T, memory: 141 * GB } },
-  { name: 'H100 NVL', test: /H100 NVL/i, spec: { bandwidth: 3900 * G, flops: 835.5 * T, memory: 94 * GB } },
-  { name: 'H100 SXM', test: /H100(?!.*PCIe)/i, spec: { bandwidth: 3350 * G, flops: 989.5 * T, memory: 80 * GB } },
-  { name: 'A100 80GB SXM', test: /A100-SXM\d?-80/i, spec: { bandwidth: 2039 * G, flops: 312 * T, memory: 80 * GB } },
-  { name: 'A100 80GB PCIe', test: /A100.*80/i, spec: { bandwidth: 1935 * G, flops: 312 * T, memory: 80 * GB } },
-  { name: 'L40S', test: /L40S/i, spec: { bandwidth: 864 * G, flops: 362 * T, memory: 48 * GB } },
-  { name: 'A10', test: /\bA10\b/i, spec: { bandwidth: 600 * G, flops: 125 * T, memory: 24 * GB } },
-  { name: 'L4', test: /\bL4\b/i, spec: { bandwidth: 300 * G, flops: 121 * T, memory: 24 * GB } },
+  T = 1e12;
+/** From NVIDIA's product pages. Compute stated "with sparsity" there is halved. Order matters: first match wins. */
+const NVIDIA_SPECS: [name: RegExp, bandwidth: number, flops: number | null][] = [
+  [/B200/i, 8000, null],
+  [/H200 NVL/i, 4800, 835.5],
+  [/H200/i, 4800, 989.5],
+  [/H100 NVL/i, 3900, 835.5],
+  [/H100(?!.*PCIe)/i, 3350, 989.5],
+  [/A100-SXM\d?-80/i, 2039, 312],
+  [/A100.*80/i, 1935, 312],
+  [/L40S/i, 864, 362],
+  [/\bA10\b/i, 600, 125],
+  [/\bL4\b/i, 300, 121],
 ];
-export const nvidiaSpec = (name: string): Spec | null => GPU_SPECS.find(s => s.test.test(name))?.spec ?? null;
+export function nvidiaSpec(name: string): Spec | null {
+  const hit = NVIDIA_SPECS.find(([test]) => test.test(name));
+  return hit ? { bandwidth: hit[1] * G, flops: hit[2] && hit[2] * T } : null;
+}
 
 /** Unified memory bandwidth in GB/s. Max chips depend on the GPU core count. Apple does not publish FP16 compute. */
 export function appleSpec(name: string, cores: number): Spec | null {
@@ -383,11 +382,14 @@ export function machineAdvice(m: Machine, live: Live | null, bench: Bench | null
         `Persistence mode is off on ${who.toLowerCase()}`,
         'The driver unloads when idle, which adds a delay to the first request.',
       );
-    if (bench?.gpuBandwidth && g.spec && bench.gpuBandwidth < g.spec.bandwidth * 0.7)
+    const reached = bench?.gpuBandwidth && g.spec ? bench.gpuBandwidth / g.spec.bandwidth : 1;
+    if (reached < 0.7 || reached > 1.05)
       add(
         'warning',
-        `Measured GPU bandwidth is ${Math.round((bench.gpuBandwidth / g.spec.bandwidth) * 100)}% of the spec sheet`,
-        'Below 70% usually means another process was using the GPU, or clocks were throttled. Stop other processes and rerun the benchmark.',
+        `Measured GPU bandwidth is ${Math.round(reached * 100)}% of the spec sheet`,
+        reached < 1
+          ? 'Below 70% usually means another process was using the GPU, or clocks were throttled. Stop other processes and rerun the benchmark.'
+          : 'More than the spec sheet states should not be possible. Rerun the benchmark. If the number stays, please report it with the name of the GPU.',
       );
   }
   if (live && live.swapUsed > 1e9 && live.pressure && live.pressure !== 'normal')

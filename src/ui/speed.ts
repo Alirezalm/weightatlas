@@ -1,16 +1,27 @@
-/** Best possible speed of a model on a machine, before anything is installed. */
+/** Best possible speed of a model on this machine, before an engine is installed. */
 import { fingerprint, type ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
-import { GPU_SPECS } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
-import { attainable, estimate, modelShape, sweep, type Estimate, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
+import {
+  attainable,
+  estimate,
+  modelShape,
+  sweep,
+  work,
+  type Estimate,
+  type Load,
+  type Precision,
+  type Setup,
+  type Shape,
+  type Work,
+} from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
-import { block, duration, speed } from './hardware.ts';
+import { block, duration, flops, noSpeed, speed } from './hardware.ts';
 import { box } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
 import { Roofline, type Mark } from './roofline.ts';
-import { gpuSelect, hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
+import { hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
 
 const shapes = new WeakMap<ModelEntry, Shape | string | Promise<void>>();
 /** The shape of a listed model, read from its headers the first time. */
@@ -75,6 +86,7 @@ export class SpeedView {
         app.entries.length,
         box.machine?.gpus,
         box.bench,
+        box.benching,
         box.error,
         document.documentElement.dataset.theme,
       ]);
@@ -88,32 +100,8 @@ export class SpeedView {
       inner.append(h('p', { class: 'empty' }, shape ? `No estimate for this model. ${shape}` : 'Reading the model…'));
       return;
     }
-    if (!hw) {
-      inner.append(
-        h(
-          'p',
-          { class: 'empty' },
-          box.error ||
-            (box.machine
-              ? 'No bandwidth figure for the GPU in this machine. Run the benchmark in Hardware or select another GPU.'
-              : 'Reading the hardware…'),
-        ),
-      );
-      return;
-    }
     const load = loadNow(),
-      e = estimate(shape, hw.setup, load);
-    const long = shape.maxContext && st.prompt + st.output > shape.maxContext,
-      usable = hw.setup.memory * hw.setup.usable,
-      cache = e.cachePerUser * st.users;
-    const stat = (v: string, unit: string, text: string) =>
-      h('div', {}, h('b', {}, v, unit ? h('small', {}, ` ${unit}`) : null), h('span', {}, text));
-    const verdict = e.fits
-      ? `Fits in GPU memory. Max. concurrency at this sequence length: ${count(e.maxUsers)}.`
-      : e.room <= 0
-        ? `Out of memory: weights need ${bytes(e.weights)}, ${bytes(usable)} usable.`
-        : `Out of memory at concurrency ${st.users}. Max. concurrency: ${e.maxUsers}.`;
-    const bar = (b: number, cls: string) => h('span', { class: cls, style: `flex:${b} 0 0` });
+      long = load.prompt + load.output > shape.maxContext;
     inner.append(
       h(
         'header',
@@ -122,31 +110,56 @@ export class SpeedView {
           'div',
           {},
           h('h1', {}, app.shortName(shape.name)),
-          h('p', { class: 'muted' }, `Roofline estimate on ${hw.name}. Memory bandwidth ${speed(hw.setup.bandwidth)}, ${hw.source}.`),
+          h(
+            'p',
+            { class: 'muted' },
+            hw
+              ? `Roofline estimate on ${hw.name}. Memory bandwidth ${speed(hw.setup.bandwidth)}${hw.setup.flops ? ` and compute ${flops(hw.setup.flops)}` : ''}, measured.`
+              : 'The limits of this machine follow from what the model needs and what the machine reaches.',
+          ),
         ),
       ),
+      long
+        ? h(
+            'p',
+            { class: 'verdict sev warning' },
+            h('span', {}, `Prompt and output exceed the model's context window of ${count(shape.maxContext)} tokens.`),
+          )
+        : '',
+      ...(hw ? this.limits(shape, hw, load, fingerprint(entry!)) : [noSpeed(), this.needs(work(shape, load), load)]),
+    );
+  }
+
+  private limits(shape: Shape, hw: { setup: Setup; name: string }, load: Load, files: string): (Node | string)[] {
+    const e = estimate(shape, hw.setup, load),
+      usable = hw.setup.memory * hw.setup.usable,
+      cache = e.cachePerUser * load.users;
+    const stat = (v: string, unit: string, text: string) =>
+      h('div', {}, h('b', {}, v, unit ? h('small', {}, ` ${unit}`) : null), h('span', {}, text));
+    const verdict = e.fits
+      ? `Fits in GPU memory. Max. concurrency at this sequence length: ${count(e.maxUsers)}.`
+      : e.room <= 0
+        ? `Out of memory: weights need ${bytes(e.weights)}, ${bytes(usable)} usable.`
+        : `Out of memory at concurrency ${load.users}. Max. concurrency: ${e.maxUsers}.`;
+    const bar = (b: number, cls: string) => h('span', { class: cls, style: `flex:${b} 0 0` });
+    return [
       h(
         'div',
         { class: 'stats' },
         stat(rateText(e.perUser), 'tokens/s', 'per request, TTFT included, upper bound'),
-        st.users > 1 ? stat(rateText(e.total), 'tokens/s', 'total output throughput, upper bound') : null,
+        load.users > 1 ? stat(rateText(e.total), 'tokens/s', 'total output throughput, upper bound') : null,
         stat(
           e.prefill === null ? '–' : duration(e.prefill),
           '',
-          e.prefill === null ? 'TTFT: run the benchmark in Hardware to estimate it' : 'TTFT, lower bound',
+          e.prefill === null ? 'TTFT: the benchmark could not measure compute' : 'TTFT, lower bound',
         ),
         stat(
           duration(e.latency),
           '',
-          `${st.users > 1 ? 'average ' : ''}end-to-end latency for ${count(st.output)} output tokens, lower bound`,
+          `${load.users > 1 ? 'average ' : ''}end-to-end latency for ${count(load.output)} output tokens, lower bound`,
         ),
       ),
-      h(
-        'p',
-        { class: `verdict sev ${e.fits ? 'ok' : 'critical'}` },
-        h('span', {}, verdict),
-        long ? h('span', { class: 'muted' }, ` Exceeds the model's context window of ${count(shape.maxContext!)} tokens.`) : null,
-      ),
+      h('p', { class: `verdict sev ${e.fits ? 'ok' : 'critical'}` }, h('span', {}, verdict)),
       block(
         'GPU memory',
         '',
@@ -165,14 +178,61 @@ export class SpeedView {
           h('span', {}, h('i', { class: 'm-free' }), `free ${bytes(Math.max(0, usable - e.weights - cache))} of ${bytes(usable)} usable`),
         ),
       ),
+      this.needs(e, load),
       this.step(shape, hw.setup, e),
-      this.roofline(shape, hw, load, fingerprint(entry!)) ?? '',
-      this.curves(shape, hw.setup, load, e.maxUsers, fingerprint(entry!)) ?? '',
-      this.others(shape, load),
+      this.roofline(shape, hw, load, files) ?? '',
+      this.curves(shape, hw.setup, load, e.maxUsers, files) ?? '',
       h(
         'p',
         { class: 'muted fine' },
         'Upper bounds, not predictions; real engines reach a fraction of them. The model counts weight and FP16 KV cache traffic and matmul FLOPs. It assumes linear multi-GPU scaling, no speculative decoding, no prefix caching, and prefill that is not batched with decode.',
+      ),
+    ];
+  }
+
+  /** The numbers behind every estimate, so that they can be checked by hand. */
+  private needs(w: Work, l: Load): HTMLElement {
+    const row = (name: string, note: string, weights: number, cache: number, ops: number | null) =>
+      h(
+        'tr',
+        {},
+        h('th', {}, name, h('small', { class: 'muted' }, note)),
+        [bytes(weights), cache ? bytes(cache) : '–', bytes(weights + cache), ops === null ? '–' : `${count(Math.round(ops))} FLOP`].map(x =>
+          h('td', {}, x),
+        ),
+      );
+    return block(
+      'What the model needs',
+      'Calculated from the size of every tensor and the workload. It is the same on every machine.',
+      h(
+        'div',
+        { class: 'scroll' },
+        h(
+          'table',
+          { class: 'plain needs' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              ['', 'Weights', 'KV cache', 'Weights and cache', 'Compute'].map(x => h('th', {}, x)),
+            ),
+          ),
+          h(
+            'tbody',
+            {},
+            row('Kept in memory', `for ${plural(l.users, 'request')}`, w.weights, w.cachePerUser * l.users, null),
+            row('Read for a prompt', `${count(l.prompt)} tokens`, w.prefillBytes, 0, w.prefillOps),
+            row(
+              'Read for each decode step',
+              l.users > 1 ? `one token for each of ${l.users} requests` : 'one token',
+              w.bytesPerStep - w.cachePerStep,
+              w.cachePerStep,
+              w.opsPerStep,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -205,7 +265,7 @@ export class SpeedView {
         e.stepMemory,
       ),
       compute === null
-        ? h('p', { class: 'muted' }, 'Compute: unknown until you run the benchmark in Hardware.')
+        ? h('p', { class: 'muted' }, 'Compute: unknown, because the benchmark could not measure it.')
         : line('Compute', [[compute, 'm-c']], compute),
       s.moe
         ? h(
@@ -217,14 +277,11 @@ export class SpeedView {
     );
   }
 
-  /** Where this workload sits on the roofline of the chosen hardware, and how close the last load test came. */
+  /** Where this workload sits on the roofline of this machine, and how close the last load test came. */
   private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, files: string): HTMLElement | null {
     if (!hw.setup.flops) return null;
-    const here = st.hw === 'here',
-      b = here ? box.bench : null,
+    const b = box.bench,
       gpus = box.machine?.gpus ?? [],
-      g = gpus[0],
-      n = here ? gpus.filter(x => x.name === g?.name).length : 1,
       e = estimate(s, hw.setup, l);
     const at = (label: string, ops: number, read: number): Mark => ({
       label,
@@ -233,7 +290,7 @@ export class SpeedView {
       measured: false,
     });
     const marks = [at(`decode, concurrency ${l.users}`, e.opsPerStep, e.bytesPerStep), at('prefill', e.prefillOps, e.prefillBytes)],
-      run = here ? JSON.parse(localStorage.getItem('run') ?? 'null') : null;
+      run = JSON.parse(localStorage.getItem('run') ?? 'null');
     const levels =
       run?.files === files && /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(run.plan.url)
         ? run.levels.filter((x: any) => x.itl?.p50 > 0)
@@ -256,16 +313,14 @@ export class SpeedView {
     this.roof.set({
       bandwidth: hw.setup.bandwidth,
       flops: hw.setup.flops,
-      measured: !!(b?.gpuBandwidth && b.gpuFlops),
-      spec: here && g?.spec ? { bandwidth: g.spec.bandwidth * n, flops: g.spec.flops && g.spec.flops * n } : undefined,
-      sweep: n === 1 ? b?.sweep : undefined,
+      sweep: gpus.length === 1 ? b?.sweep : undefined,
       marks,
     });
     const ridge = hw.setup.flops / hw.setup.bandwidth,
       i = marks[0].intensity;
     return block(
       'Roofline',
-      `Decode runs at ${i < 10 ? i.toFixed(1) : Math.round(i)} FLOP/byte, ${i < ridge ? `left of the ridge at ${Math.round(ridge)}, so memory bandwidth limits it to ${Math.round((marks[0].flops / hw.setup.flops) * 100) || 'under 1'}% of peak compute` : `right of the ridge at ${Math.round(ridge)}, so compute limits it`}.${here && !b?.sweep ? ' Run the benchmark in Hardware to measure the points along the roofline.' : ''}`,
+      `Decode runs at ${i < 10 ? i.toFixed(1) : Math.round(i)} FLOP/byte, ${i < ridge ? `left of the ridge at ${Math.round(ridge)}, so memory bandwidth limits it to ${Math.round((marks[0].flops / hw.setup.flops) * 100) || 'under 1'}% of peak compute` : `right of the ridge at ${Math.round(ridge)}, so compute limits it`}.`,
       this.roof.el,
       this.roof.keys(),
     );
@@ -286,7 +341,7 @@ export class SpeedView {
     const best = e.reduce((a, x, i) => (x.total > e[a].total ? i : a), 0),
       run = JSON.parse(localStorage.getItem('run') ?? 'null');
     // A load test of the same model on this machine belongs in the same picture.
-    const got = st.hw === 'here' && run?.files === files && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
+    const got = run?.files === files && run.plan.prompt === l.prompt && run.plan.output === l.output ? run.levels : [],
       ticks = [...new Set([...xs, ...got.map((x: any) => x.users)])].sort((a, b) => a - b);
     this.total.set(
       [
@@ -315,76 +370,11 @@ export class SpeedView {
     );
   }
 
-  private others(s: Shape, l: { precision: Precision; prompt: number; output: number; users: number }): HTMLElement {
-    const list = GPU_SPECS.map(g => ({
-        g,
-        e: estimate(s, { bandwidth: g.spec.bandwidth, flops: g.spec.flops, memory: g.spec.memory!, usable: 0.9 }, l),
-      })),
-      max = Math.max(...list.map(x => x.e.total));
-    return block(
-      'Same workload on other GPUs',
-      'Single GPU, spec-sheet figures. Select a row to use it.',
-      h(
-        'div',
-        { class: 'scroll' },
-        h(
-          'table',
-          { class: 'plain pick' },
-          h(
-            'thead',
-            {},
-            h(
-              'tr',
-              {},
-              ['GPU', 'Memory', 'Bandwidth', 'Max. concurrency', 'TTFT', 'Per request', 'Total', ''].map(x => h('th', {}, x)),
-            ),
-          ),
-          h(
-            'tbody',
-            {},
-            list.map(({ g, e }) =>
-              h(
-                'tr',
-                { class: e.fits ? '' : 'muted', 'aria-selected': String(st.hw === g.name) },
-                h('td', {}, h('button', { class: 'link', onclick: () => put({ hw: g.name }) }, g.name)),
-                h('td', {}, bytes(g.spec.memory!)),
-                h('td', {}, speed(g.spec.bandwidth)),
-                h('td', {}, count(e.maxUsers)),
-                ...(e.fits
-                  ? [
-                      h('td', {}, duration(e.prefill!)),
-                      h('td', {}, `${rateText(e.perUser)} tok/s`),
-                      h('td', {}, `${rateText(e.total)} tok/s`),
-                      h('td', { class: 'bar-cell' }, h('i', { style: `width:${(e.total / max) * 100}%` })),
-                    ]
-                  : [h('td', { colspan: 4 }, 'out of memory')]),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   private form(entry: ModelEntry | undefined): void {
     // Rebuilding a slider while it is held would end the drag.
     if (this.side.querySelector('input[type=range]:active')) return;
     const act = document.activeElement?.id,
       field = (label: string, el: Node) => h('label', {}, h('span', {}, label), el);
-    const number = (id: 'bandwidth' | 'flops' | 'memory' | 'count', label: string) =>
-      field(
-        label,
-        h('input', {
-          id,
-          type: 'number',
-          min: id === 'flops' ? 0 : 1,
-          value: st[id],
-          onchange: (e: Event) => {
-            const v = Number((e.target as HTMLInputElement).value);
-            if (v > 0 || (id === 'flops' && v === 0)) put({ [id]: id === 'count' ? Math.min(64, Math.round(v)) : v });
-          },
-        }),
-      );
     this.side.replaceChildren(
       h('h3', {}, 'Model'),
       field(
@@ -397,16 +387,6 @@ export class SpeedView {
         ),
       ),
       h('div', { class: 'field' }, h('span', {}, 'Precision'), precision()),
-      h('h3', {}, 'Hardware'),
-      field('GPU', gpuSelect('hw')),
-      ...(st.hw === 'here' ? [] : [number('count', 'GPU count')]),
-      ...(st.hw === 'custom'
-        ? [
-            number('memory', 'Memory (GB)'),
-            number('bandwidth', 'Memory bandwidth (GB/s)'),
-            number('flops', 'FP16/BF16 compute (TFLOPS, 0 if unknown)'),
-          ]
-        : []),
       h('h3', {}, 'Workload'),
       slider('prompt'),
       slider('output'),

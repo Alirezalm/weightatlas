@@ -1,7 +1,7 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
 import { bytes, count, plural } from './format.ts';
 import type { Model } from './model.ts';
-import { attendedPerStep, cacheBytes, estimate, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
+import { attendedPerStep, cacheBytes, estimate, touched, weightBytes, work, type Load, type Setup, type Shape } from './perf.ts';
 
 export type Part = 'attention' | 'mlp' | 'experts' | 'head' | 'other';
 export const PARTS: { id: Part | 'kv'; label: string }[] = [
@@ -181,27 +181,31 @@ export interface Fact {
   note?: string;
 }
 export function costFacts(hw: Setup | null, l: Load): Fact[] {
-  const e = (f: (x: ReturnType<typeof estimate>) => number | null) => (s: Shape) => (hw ? f(estimate(s, hw, l)) : null),
-    any = { bandwidth: 1, flops: 1, memory: 1, usable: 1 },
-    tokens = l.prompt + l.output;
+  const tokens = l.prompt + l.output;
   return [
     { label: 'Weight memory', get: s => weightBytes(s, l.precision), format: bytes },
     // With a sliding window, further tokens need less than the first ones.
     { label: 'KV cache per token', get: s => cacheBytes(s, tokens) / tokens, format: bytes, note: `average over ${count(tokens)} tokens` },
     { label: 'KV cache per request', get: s => cacheBytes(s, tokens), format: bytes, note: `${count(tokens)} tokens` },
-    { label: 'Memory traffic per decode step', get: s => estimate(s, any, l).bytesPerStep, format: bytes, note: `concurrency ${l.users}` },
+    { label: 'Memory traffic per decode step', get: s => work(s, l).bytesPerStep, format: bytes, note: `concurrency ${l.users}` },
     {
       label: 'FLOPs per decode step',
-      get: s => estimate(s, any, l).stepCompute,
+      get: s => work(s, l).opsPerStep,
       format: v => `${count(Math.round(v))} FLOP`,
       note: `concurrency ${l.users}`,
     },
-    { label: 'Max. concurrency', get: e(x => x.maxUsers), format: count },
-    {
-      label: 'Throughput per request, upper bound',
-      get: e(x => (x.fits ? x.perUser : null)),
-      format: v => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} tok/s`,
-      note: 'TTFT included',
-    },
+    ...(hw ? speedFacts(hw, l) : []),
   ];
 }
+const speedFacts = (hw: Setup, l: Load): Fact[] => [
+  { label: 'Max. concurrency', get: s => estimate(s, hw, l).maxUsers, format: count },
+  {
+    label: 'Throughput per request, upper bound',
+    get: s => {
+      const e = estimate(s, hw, l);
+      return e.fits ? e.perUser : null;
+    },
+    format: v => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} tok/s`,
+    note: 'TTFT included',
+  },
+];

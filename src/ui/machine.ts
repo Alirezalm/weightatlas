@@ -111,21 +111,17 @@ class MachineStore {
       app.changed();
     }
   }
-  /** What the speed estimate should assume for this machine. Measured numbers win over the specification. */
-  setup(): (Setup & { source: string }) | null {
+  /** What the GPUs of this machine reach. Null until the benchmark has measured it: a spec sheet states what is possible at best. */
+  setup(): Setup | null {
     const g = this.machine?.gpus[0],
       n = this.machine?.gpus.filter(x => x.name === g?.name).length ?? 0,
       b = this.bench;
-    if (!g) return null;
-    const one = b?.gpuBandwidth ?? g.spec?.bandwidth,
-      flops = b?.gpuFlops ?? g.spec?.flops ?? null;
-    if (!one) return null;
+    if (!g || !b?.gpuBandwidth) return null;
     return {
-      bandwidth: one * n,
-      flops: flops && flops * n,
+      bandwidth: b.gpuBandwidth * n,
+      flops: b.gpuFlops ? b.gpuFlops * n : null,
       memory: g.memory * n,
-      usable: g.vendor === 'apple' ? (b?.gpuUsable ?? g.memory * 0.74) / g.memory : 0.9,
-      source: b?.gpuBandwidth ? 'measured' : 'from the spec sheet',
+      usable: g.vendor === 'apple' ? (b.gpuUsable ?? g.memory) / g.memory : 0.9,
     };
   }
 }

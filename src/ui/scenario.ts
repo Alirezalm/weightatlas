@@ -1,6 +1,5 @@
-/** The load and hardware that every estimate uses, shared by the Roofline page and the inference lenses. */
+/** The load and the hardware that every estimate uses, shared by the Roofline page and the inference lenses. */
 import { tensorCosts, type Cost } from '../core/cost.ts';
-import { GPU_SPECS } from '../core/hardware.ts';
 import type { Model } from '../core/model.ts';
 import { modelShape, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
 import { app } from './app.ts';
@@ -18,11 +17,6 @@ const SLIDERS = {
 } as const;
 interface Scenario {
   model: string;
-  hw: string;
-  count: number;
-  bandwidth: number;
-  flops: number;
-  memory: number;
   precision: string;
   prompt: number;
   output: number;
@@ -30,11 +24,6 @@ interface Scenario {
 }
 export const st: Scenario = {
   model: '',
-  hw: 'here',
-  count: 1,
-  bandwidth: 1000,
-  flops: 100,
-  memory: 24,
   precision: 'stored',
   prompt: 1024,
   output: 256,
@@ -53,36 +42,11 @@ export const loadNow = (): Load => ({
   output: st.output,
   users: st.users,
 });
-export function hardware(): { setup: Setup; name: string; source: string } | null {
-  if (st.hw === 'here') {
-    const s = box.setup(),
-      g = box.machine?.gpus;
-    return s && { setup: s, name: gpuNames(g!.filter(x => x.name === g![0].name)), source: s.source };
-  }
-  if (st.hw === 'custom')
-    return {
-      setup: {
-        bandwidth: st.bandwidth * 1e9 * st.count,
-        flops: st.flops > 0 ? st.flops * 1e12 * st.count : null,
-        memory: st.memory * 1e9 * st.count,
-        usable: 0.9,
-      },
-      name: 'Custom GPU',
-      source: 'entered by you',
-    };
-  const g = GPU_SPECS.find(x => x.name === st.hw);
-  return g
-    ? {
-        setup: {
-          bandwidth: g.spec.bandwidth * st.count,
-          flops: g.spec.flops && g.spec.flops * st.count,
-          memory: g.spec.memory! * st.count,
-          usable: 0.9,
-        },
-        name: `${st.count > 1 ? `${st.count} × ` : ''}${g.name}`,
-        source: 'from the spec sheet',
-      }
-    : null;
+/** The GPUs of this machine, once the benchmark has measured them. */
+export function hardware(): { setup: Setup; name: string } | null {
+  const setup = box.setup(),
+    g = box.machine?.gpus;
+  return setup && { setup, name: gpuNames(g!.filter(x => x.name === g![0].name)) };
 }
 
 const known = new WeakMap<Model, Shape | string>();
@@ -133,22 +97,6 @@ export const precision = (): HTMLElement =>
     ],
     v => put({ precision: v }),
   );
-export function gpuSelect(id: string): HTMLSelectElement {
-  const here = box.machine?.gpus[0]?.name;
-  return select(
-    id,
-    st.hw,
-    [
-      ['here', here ? `This machine (${here})` : 'This machine'],
-      ...GPU_SPECS.map(g => [g.name, g.name] as [string, string]),
-      ['custom', 'Custom…'],
-    ],
-    v => {
-      put({ hw: v });
-      if (v === 'custom') app.set({ section: 'speed' });
-    },
-  );
-}
 export function slider(id: keyof typeof SLIDERS, prefix = ''): HTMLElement {
   const [label, all] = SLIDERS[id],
     i = all.reduce((a, v, k) => (Math.abs(v - st[id]) < Math.abs(all[a] - st[id]) ? k : a), 0),

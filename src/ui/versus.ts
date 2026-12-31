@@ -8,7 +8,8 @@ import { app } from './app.ts';
 import { shortRole } from './atlas.ts';
 import { componentColor } from './color.ts';
 import { h, svg, tooltip } from './dom.ts';
-import { block } from './hardware.ts';
+import { block, noSpeed } from './hardware.ts';
+import { box } from './machine.ts';
 import { hardware, loadNow, shapeNow } from './scenario.ts';
 import { readBar, readKeys } from './whatif.ts';
 
@@ -33,7 +34,7 @@ export class VersusView {
         !!app.compare,
         b?.entry.id,
         b?.fingerprint,
-        hw,
+        hw ?? [box.machine?.gpus.length, box.bench, box.benching, box.error],
         l,
         document.documentElement.dataset.theme,
       ]);
@@ -99,7 +100,8 @@ export class VersusView {
         ),
         block(
           'Inference cost',
-          hw ? `Throughput is the roofline upper bound on ${hw.name}.` : 'Select a GPU below to estimate throughput.',
+          hw ? `Throughput is the roofline upper bound on ${hw.name}.` : '',
+          hw ? null : noSpeed(),
           this.facts(costFacts(hw?.setup ?? null, l), sa, sb, na, nb),
         ),
       );

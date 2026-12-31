@@ -68,8 +68,7 @@ export async function readMachine(): Promise<Machine> {
     const cuda = /CUDA (?:UMD )?Version\s*:\s*([\d.]+)/.exec(await tryRun('nvidia-smi', []))?.[1];
     if (cuda) base.software.push(['CUDA supported', cuda]);
     nvFields = (await smi(NV_LIVE).catch(() => ({ fields: NV_LIVE }))).fields;
-    for (const g of gpus)
-      if (!g.spec) notes.push(`No specification on file for ${g.name}. Run the benchmark, or enter its bandwidth in the speed estimate.`);
+    for (const g of gpus) if (!g.spec) notes.push(`No spec sheet on file for ${g.name}, so there is no reference for the benchmark.`);
   } else if (!mac && !base.gpus.length) notes.push('No NVIDIA GPU was found (nvidia-smi is not available).');
   // Loads all of PyTorch first, so it is filled in later.
   void tryRun('vllm', ['--version'], 30000).then(s => {

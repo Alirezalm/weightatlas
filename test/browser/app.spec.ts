@@ -113,7 +113,7 @@ test('speed limit from a measured GPU', async ({ page }) => {
   await section(page, 'Roofline').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base');
   const result = page.locator('.page-host');
-  await expect(result).toContainText('Memory bandwidth 100 GB/s, measured.');
+  await expect(result).toContainText('Memory bandwidth 100 GB/s and compute 1.0 TFLOPS, measured.');
   // By hand, for 1,024 prompt and 256 output tokens: a step reads all weights except the embedding table, 45,114,368 bytes,
   // and the KV cache of 1,152 tokens on average, 12,288 bytes each. The sum divided by 100 GB/s is 593 µs.
   await expect(result).toContainText('the slower one sets the step time: 590 µs, memory-bound');
@@ -122,12 +122,47 @@ test('speed limit from a measured GPU', async ({ page }) => {
   await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
+test('speed limits need a benchmark, a spec sheet is not enough', async ({ page }) => {
+  await pretendGpu(page, [{ ...GPU, spec: { bandwidth: 3350e9, flops: 989.5e12 } }], null);
+  await page.route('**/api/bench', route => route.fulfill({ json: BENCH }));
+  await openDemo(page);
+  await page.getByLabel('Lenses').getByText('Memory traffic').click();
+  const workload = page.getByLabel('Workload');
+  await expect(workload.getByRole('button', { name: 'Run benchmark' })).toBeVisible();
+  await expect(workload).not.toContainText('tok/s');
+
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  // What the model needs is the same on every machine. A step reads 45,114,368 bytes of weights and 1,152 × 12,288 bytes of cache.
+  await expect(result).toContainText('Read for each decode stepone token45.1 MB14.2 MB59.3 MB');
+  await expect(result).not.toContainText('tokens/s');
+  await expect(result).not.toContainText('other GPUs');
+  await expect(page.getByRole('combobox')).toHaveCount(1); // The model. There is no list of GPUs.
+  await result.getByRole('button', { name: 'Run benchmark' }).click();
+  await expect(result).toContainText('1,434 tokens/s');
+  await expect(result.getByRole('button', { name: 'Run benchmark' })).toHaveCount(0);
+
+  await section(page, 'Models').click();
+  await expect(workload).toContainText('1,434 tok/s');
+});
+
+test('a benchmark that could not measure the GPU says why', async ({ page }) => {
+  await pretendGpu(page, [GPU], { at: 0, notes: ['The GPU benchmark needs PyTorch.'] });
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  await expect(result).toContainText('The GPU benchmark needs PyTorch.');
+  await expect(result.getByRole('button', { name: 'Rerun benchmark' })).toBeVisible();
+  await expect(result).not.toContainText('tokens/s');
+});
+
 test('no speed limit without a GPU', async ({ page }) => {
   await pretendGpu(page, [], null);
   await openDemo(page);
   await section(page, 'Roofline').click();
   const result = page.locator('.page-host');
-  await expect(result).toContainText('Run the benchmark in Hardware');
+  await expect(result).toContainText('No supported GPU was found');
+  await expect(result.getByRole('button', { name: 'Run benchmark' })).toHaveCount(0);
   await expect(result).not.toContainText('tokens/s');
 });
 

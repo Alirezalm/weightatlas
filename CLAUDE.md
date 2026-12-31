@@ -16,6 +16,7 @@ People use this tool to make decisions, so a missing number is better than a wro
 - If a model architecture, layer type, or weight format is not explicitly supported, say so and show no estimate. Never fall back to a default.
 - Call something an upper or lower bound only if it holds in every case. An average or a typical value is not a bound.
 - Label simulated results as simulated, for example int4 SQNR.
+- Speed limits use only what the benchmark measured on this machine. A spec sheet may stand next to a measurement for reference, and nowhere else.
 
 Some existing code does not follow this yet. New code must.
 

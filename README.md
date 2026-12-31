@@ -10,8 +10,8 @@
 - **Quantization analysis**: outliers, kurtosis, and simulated int8 and int4 SQNR for each tensor.
 - **Model diff**: relative change, SQNR and cosine distance between two checkpoints, for example a base model and its fine-tuned or quantized version.
 - **Checkpoint validation**: NaN and Inf, missing shards, dead rows and columns, duplicate tensors. Also runs in CI from the command line.
-- **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length, concurrency and GPU.
-- **Roofline estimates**: upper bounds for throughput and lower bounds for TTFT and end-to-end latency, including MoE and sliding-window models.
+- **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length and concurrency.
+- **Roofline estimates**: upper bounds for throughput and lower bounds for TTFT and end-to-end latency on your machine, from the measured speed of its GPU. Includes MoE and sliding-window models.
 - **Hardware view**: GPU, CPU, NUMA, interconnect and network, with a benchmark that measures the GPU's roofline.
 - **Serving**: live vLLM metrics, a closed-loop load test, and bottleneck analysis against the roofline.
 
@@ -73,21 +73,23 @@ The **Compare** view also works across architectures. It contrasts attention typ
 
 ### Estimate inference cost
 
-The metrics under **Per decode step** color the atlas by memory traffic, FLOPs or KV cache. Change precision, prompt length, concurrency or GPU below the map to see what dominates, for example: "Above concurrency 13, KV cache traffic exceeds weight traffic."
+The metrics under **Per decode step** color the atlas by memory traffic, FLOPs or KV cache. Change precision, prompt length or concurrency below the map to see what dominates, for example: "Above concurrency 13, KV cache traffic exceeds weight traffic."
 
 ![Memory traffic per matrix of Llama 3.2 3B at concurrency 32](docs/cost.png)
 
-**Roofline** gives the full estimate: GPU memory, maximum concurrency, throughput, TTFT, end-to-end latency, throughput against concurrency, and the same workload on other GPUs.
+**Roofline** shows what the model needs: memory, bytes read and FLOPs for a prompt and for each decode step. After the benchmark it also shows the limits of your machine: maximum concurrency, throughput, TTFT, end-to-end latency, and throughput against concurrency.
+
+Speed limits need the benchmark, because a spec sheet states what a GPU could reach, not what yours does. There is no estimate for hardware that you do not have.
 
 ![Roofline estimate for Llama 3.2 3B](docs/speed.png)
 
-The roofline diagram places decode and prefill of the selected model on the ceilings of the GPU. On the machine that ran the benchmark it also shows the measured points, and the last load test of the same model on a local server.
+The roofline diagram places decode and prefill of the selected model on the measured ceilings of the GPU. It also shows the points of the benchmark, and the last load test of the same model on a local server.
 
 ![Roofline diagram with benchmark points, workload bounds and load test results](docs/roofline.png)
 
 ### Benchmark the hardware
 
-**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures GPU memory bandwidth, host memory bandwidth, storage throughput and FP16/BF16 compute in about 20 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference. Estimates for this machine then use the measured values.
+**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures GPU memory bandwidth, host memory bandwidth, storage throughput and FP16/BF16 compute in about 20 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference. All speed limits use these values. The spec sheet is shown next to them, so you can see whether the measurement is plausible.
 
 ![Bandwidth hierarchy and measured roofline of an Apple M5 Pro](docs/hardware.png)
 
@@ -132,7 +134,7 @@ To pass the report to another program, use `npm start --silent -- check ./my-mod
 > [!NOTE]
 > NVIDIA support was written against the documented output of `nvidia-smi` and has not been tested on real hardware yet. Reports are welcome.
 
-Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40S, A10 and L4. Other GPUs need the benchmark or custom values.
+Spec-sheet figures for reference are included for Apple M1 to M5, B200, H200, H100 SXM and NVL, A100 80GB, L40S, A10 and L4. Other GPUs show only the measurement.
 
 ## How it works
 
@@ -152,7 +154,7 @@ t_request ≥ concurrency × t_prompt + (n − 1) × t_step
 
 Throughput per request is *n* / t_request. It includes the time for the prompt, so decoding alone can be faster.
 
-Estimates use benchmark results when available, otherwise spec-sheet figures. They assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
+Bandwidth and compute come from the benchmark. The estimates assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
 
 **Validation so far.** vLLM 0.36 on an Apple M5 Pro reached 81 to 89% of the single-request bound with Llama 3.2 3B (4-bit), depending on prompt and output length. With Qwen3 0.6B (4-bit) it reached about 50%, and the analysis attributed the gap to a fixed overhead of about 1.5 ms per step.
 

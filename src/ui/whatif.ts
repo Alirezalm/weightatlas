@@ -1,12 +1,12 @@
-/** Under the map: change the load or the hardware and see what one step reads, how fast it can be, and why. */
+/** Under the map: change the load and see what one step reads, how fast it can be, and why. */
 import { insights, readParts } from '../core/cost.ts';
 import { bytes, count } from '../core/format.ts';
 import { estimate } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
-import { duration } from './hardware.ts';
+import { duration, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
-import { gpuSelect, hardware, loadNow, precision, put, shapeNow, slider } from './scenario.ts';
+import { hardware, loadNow, precision, put, shapeNow, slider } from './scenario.ts';
 import { rateText } from './speed.ts';
 
 const controls = h('div', { class: 'whatif-controls' }),
@@ -38,7 +38,7 @@ let key = '';
 export function renderControls(): void {
   void box.load();
   if (controls.querySelector('input[type=range]:active')) return;
-  const now = JSON.stringify([loadNow(), hardware()?.name, box.machine?.gpus[0]?.name]);
+  const now = JSON.stringify(loadNow());
   if (now === key) return;
   key = now;
   const act = document.activeElement?.id;
@@ -46,7 +46,6 @@ export function renderControls(): void {
     h('div', { class: 'field' }, h('span', { class: 'muted' }, 'Weight precision'), precision()),
     slider('prompt', 'w-'),
     slider('users', 'w-'),
-    h('label', { class: 'field' }, h('span', { class: 'muted' }, 'GPU'), gpuSelect('w-hw')),
   );
   if (act?.startsWith('w-')) document.getElementById(act)?.focus();
 }
@@ -90,20 +89,12 @@ export function renderWhatIf(versus: boolean): void {
             e.fits
               ? stat(
                   e.prefill === null ? '–' : duration(e.prefill),
-                  e.prefill === null ? 'TTFT: run the benchmark in Hardware' : 'TTFT, lower bound',
+                  e.prefill === null ? 'TTFT: the benchmark could not measure compute' : 'TTFT, lower bound',
                 )
               : null,
             e.fits ? stat(count(e.maxUsers), 'max. concurrency') : null,
           )
-        : h(
-            'p',
-            { class: 'muted' },
-            box.error
-              ? 'Select a GPU to estimate throughput.'
-              : box.machine
-                ? 'No bandwidth figure for this GPU. Run the benchmark or select another one.'
-                : 'Reading the hardware…',
-          ),
+        : noSpeed(),
       hw
         ? h(
             'ul',

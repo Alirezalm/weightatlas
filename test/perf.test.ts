@@ -70,6 +70,15 @@ test('matches GPU names to the right specification', () => {
   assert.equal(appleSpec('Intel', 0), null);
 });
 
+test('a measurement is compared with the spec sheet, in both directions', () => {
+  const spec = { bandwidth: 300e9, flops: null },
+    m = { gpus: [{ index: 0, spec }], cpu: { numa: [] }, memory: {} } as unknown as Machine,
+    titles = (gpuBandwidth: number) => machineAdvice(m, null, { gpuBandwidth, at: 0, notes: [] }).map(a => a.title);
+  assert.deepEqual(titles(180e9), ['Measured GPU bandwidth is 60% of the spec sheet']);
+  assert.deepEqual(titles(270e9), []);
+  assert.deepEqual(titles(330e9), ['Measured GPU bandwidth is 110% of the spec sheet']);
+});
+
 test('reads topology, /proc and macOS tools', () => {
   const t = parseTopology(
     '\t\x1b[4mGPU0\tGPU1\tNIC0\tCPU Affinity\tNUMA Affinity\x1b[0m\nGPU0\t X \tNV18\tPIX\t0-31\t0\nGPU1\tNV18\t X \tSYS\t32-63\t1\nNIC0\tPIX\tSYS\t X \n\nLegend:\n',

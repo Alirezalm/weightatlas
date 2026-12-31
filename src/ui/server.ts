@@ -15,7 +15,7 @@ import {
 } from '../core/serving.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
-import { advice, block, duration } from './hardware.ts';
+import { advice, block, duration, noSpeed } from './hardware.ts';
 import { api, box, KEEP } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
 import { rateText, shapeOf } from './speed.ts';
@@ -438,7 +438,16 @@ export class ServerView {
       shape = entry ? shapeOf(entry) : null,
       setup = box.setup(),
       local = /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(r.plan.url);
-    const key = JSON.stringify([r, typeof shape, shape === null, setup, st.ttft, st.itl, app.entries.length, this.load?.running]);
+    const key = JSON.stringify([
+      r,
+      typeof shape,
+      shape === null,
+      setup ?? [box.machine?.gpus.length, box.bench, box.benching, box.error],
+      st.ttft,
+      st.itl,
+      app.entries.length,
+      this.load?.running,
+    ]);
     if (key === this.resultKey || (this.result.contains(document.activeElement) && document.activeElement?.tagName === 'SELECT')) return;
     this.resultKey = key;
     const ok = shape && typeof shape !== 'string' && setup && local ? shape : null,
@@ -509,15 +518,13 @@ export class ServerView {
           ? `No roofline for this checkpoint. ${shape}`
           : !entry
             ? 'Select the checkpoint the server runs to compare with the roofline.'
-            : !setup
-              ? 'GPU bandwidth is unknown. Run the benchmark in Hardware.'
-              : '';
+            : '';
     this.result.replaceChildren(
       block(
         'Bottleneck analysis',
         '',
         h('p', { class: 'against' }, h('span', { class: 'muted' }, 'Roofline for'), pick),
-        why ? h('p', { class: 'muted' }, why) : null,
+        why ? h('p', { class: 'muted' }, why) : setup ? null : noSpeed(),
         done
           ? advice(diagnose(L, est, local ? box.machine : null, r.before, r.after))
           : h('p', { class: 'muted' }, 'Available when the test ends.'),
