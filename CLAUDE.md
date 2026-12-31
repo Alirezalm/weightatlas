@@ -25,7 +25,10 @@ Some existing code does not follow this yet. New code must.
 npm install                        # also builds the app
 npm run build                      # type check, then build dist/
 npm run typecheck
-npm test                           # all tests
+npm run lint                       # lint and formatting, changes nothing
+npm run format                     # format all files
+npm test                           # all tests except the browser tests
+npm run test:browser               # built app in Google Chrome, run the build first
 node --test test/core.test.ts      # one file
 npm start -- ~/models              # run the built app
 npm start -- check ./my-model      # print findings
@@ -34,6 +37,7 @@ npm run dev                        # live reload, but without the local server
 
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
 - `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
+- `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
 - `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. The other files take 2 seconds or less.
 
 ## Layout
@@ -43,7 +47,9 @@ npm run dev                        # live reload, but without the local server
 | `src/core` | Parsing, statistics, cost model. All numbers come from here. | Nothing from Node.js or the DOM |
 | `src/node` | Command line, local server, hardware readings, benchmark, load test | `src/core`, Node.js |
 | `src/ui` | Web app without a framework. Should not calculate model numbers itself. | `src/core`, the DOM |
-| `test` | Tests with the Node.js test runner | |
+| `test` | Tests with the Node.js test runner, and Playwright tests in `test/browser` | |
+
+`npm run lint` enforces these imports, except for the DOM in `src/core`.
 
 How a scan flows: `discover.ts` groups files into models, `model.ts` reads headers into tensors, `jobs.ts` defines the work, workers run it (`src/ui/worker.ts` or `src/node/worker.ts`), `scan.ts` calculates the statistics, and `findings.ts` turns them into findings.
 
@@ -54,9 +60,9 @@ How an estimate flows: `perf.ts` turns the config and tensors into a `Shape`, th
 1. Work on a branch: `fix/...`, `feat/...`, or `chore/...`. One topic per branch.
 2. For a bug, first write a test that fails because of it.
 3. Make the change. Keep unrelated cleanup out of it.
-4. Run `npm run build` and `npm test`. For UI changes, also open the built app and check the page, including the browser console.
+4. Run `npm run lint`, `npm run build`, `npm test`, and `npm run test:browser`. For UI changes, also open the built app and check the page.
 5. Update `README.md` in the same change if behavior, commands, or limitations changed. Run every command you document.
-6. Commit and push only when asked. CI runs the build and tests on Linux and macOS.
+6. Commit and push only when asked. CI runs the same four commands on Linux and macOS, with Node.js 22.18 and 24.
 
 If `PLAN.md` exists in the root folder, it is the local work plan. Read it before starting a task and tick off finished items. It is ignored by Git and must stay that way.
 
