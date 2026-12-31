@@ -18,6 +18,15 @@ export interface ModelEntry {
   index?: SourceDesc;
 }
 
+/**
+ * Results may be reused only for files with the same fingerprint. The config is part of it, because it decides how
+ * packed weights are read.
+ */
+export const fingerprint = (e: ModelEntry): string =>
+  [...e.files, ...(e.config ? [e.config] : [])].map(f => `${f.id}:${f.size}:${f.mtime}`).join('|');
+/** The browser hides where opened files are, so they get a new id each time and cannot be recognised later. */
+export const recognisable = (e: ModelEntry): boolean => e.files.every(f => f.kind !== 'file');
+
 const SHARD = /^(.*?)[-_.]?(\d{5})-of-(\d{5})\.safetensors$/;
 
 export function groupModels(files: FoundFile[]): ModelEntry[] {

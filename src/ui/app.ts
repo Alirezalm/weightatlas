@@ -1,6 +1,6 @@
 /** Application state and the background work that fills it. Views subscribe and redraw. */
 import type { Cost } from '../core/cost.ts';
-import { groupModels, type FoundFile, type ModelEntry } from '../core/discover.ts';
+import { groupModels, recognisable, type FoundFile, type ModelEntry } from '../core/discover.ts';
 import { findFindings, type Finding, type Severity } from '../core/findings.ts';
 import { METRICS, metricById, metricRange, type Metric } from '../core/metrics.ts';
 import { loadModel, matchTensors, type Model, type Tensor } from '../core/model.ts';
@@ -17,8 +17,8 @@ export interface Compare {
   diff: Map<string, DiffStats>;
 }
 
-/** Bump when Stats or DiffStats change shape. */
-const CACHE = 'v1';
+/** Bump when Stats or DiffStats change shape or meaning. */
+const CACHE = 'v2';
 
 class App {
   entries: ModelEntry[] = [];
@@ -193,6 +193,7 @@ class App {
     const model = this.model!;
     await this.batch({
       key: `${CACHE}|scan|${model.fingerprint}`,
+      lasting: recognisable(model.entry),
       label: 'Scanning',
       group: 'scan',
       into: this.stats,
@@ -236,6 +237,7 @@ class App {
       this.changed();
       await this.batch({
         key: `${CACHE}|diff|${a.fingerprint}|${b.fingerprint}`,
+        lasting: recognisable(a.entry) && recognisable(b.entry),
         label: 'Comparing',
         group: 'diff',
         into: diff,
@@ -253,6 +255,7 @@ class App {
 
   private async batch<R>(o: {
     key: string;
+    lasting: boolean;
     label: string;
     group: string;
     into: Map<string, R>;
@@ -289,7 +292,7 @@ class App {
     );
     if (this.progress === progress) this.progress = null;
     if (!o.alive()) return;
-    if (!failed) void cachePut(o.key, o.into);
+    if (!failed) void cachePut(o.key, o.into, o.lasting);
     this.changed();
   }
 

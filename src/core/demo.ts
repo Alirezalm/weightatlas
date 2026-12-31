@@ -127,7 +127,10 @@ export function demoModels(): ModelEntry[] {
           ['model.safetensors', file],
           ['config.json', config],
         ] as const
-      ).map(([name, f]) => ({ path: `${dir}/${name}`, desc: { kind: 'file', name, size: f.size, mtime: 1, file: f } as const }));
+      ).map(([name, f]) => ({
+        path: `${dir}/${name}`,
+        desc: { kind: 'file', id: crypto.randomUUID(), name, size: f.size, mtime: 1, file: f } as const,
+      }));
     }),
   );
 }

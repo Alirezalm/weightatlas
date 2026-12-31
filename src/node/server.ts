@@ -7,6 +7,7 @@ import type { FoundFile } from '../core/discover.ts';
 import type { Bench, Machine } from '../core/hardware.ts';
 import type { SourceDesc } from '../core/source.ts';
 import { runBench } from './bench.ts';
+import { describeFile } from './fs-source.ts';
 import { readLive, readMachine } from './machine.ts';
 import { LoadTest, readMetrics } from './serving.ts';
 
@@ -32,10 +33,21 @@ async function body(req: IncomingMessage): Promise<any> {
 
 export function makeServer(webRoot: string, files: FoundFile[]): Server {
   // Files are addressed by index only, so a request can never name a path on disk.
-  const list = files.map((f, i) => {
-    const { name, size, mtime } = f.desc;
-    return { path: f.path, desc: { kind: 'http', name, size, mtime, url: `/api/file/${i}` } satisfies SourceDesc };
-  });
+  const current = async (i: number) => {
+    const d = files[i]?.desc;
+    return d?.kind === 'fs' ? describeFile(d.path) : null;
+  };
+  // The URL names the version that was listed. A page must not mix it with one that was written later.
+  const version = (d: SourceDesc) => `${d.size}-${d.mtime}`;
+  const list = async () => {
+    const now = await Promise.all(files.map((_, i) => current(i)));
+    return files.flatMap((f, i) => {
+      const d = now[i];
+      if (!d) return [];
+      const { id, name, size, mtime } = d;
+      return [{ path: f.path, desc: { kind: 'http', id, name, size, mtime, url: `/api/file/${i}?v=${version(d)}` } satisfies SourceDesc }];
+    });
+  };
   let machine: Promise<Machine> | null = null,
     bench: Promise<Bench> | null = null,
     measured: Bench | null = null;
@@ -96,19 +108,22 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method not allowed');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    let path: string;
+    let path: string, wanted: string | null;
     try {
-      path = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      path = url.pathname;
+      wanted = url.searchParams.get('v');
     } catch {
       return fail(400, 'Bad path');
     }
 
     if (path === '/api/files')
-      return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(list));
+      return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(await list()));
     const hit = /^\/api\/file\/(\d+)$/.exec(path);
     if (hit) {
-      const desc = files[Number(hit[1])]?.desc;
-      if (desc?.kind !== 'fs') return fail(404, 'Not found');
+      const desc = await current(Number(hit[1]));
+      if (!desc) return fail(404, 'Not found');
+      if (wanted !== version(desc)) return fail(409, 'The file has changed');
       const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
       const start = m ? Number(m[1]) : 0,
         end = m ? Math.min(Number(m[2]), desc.size - 1) : desc.size - 1;

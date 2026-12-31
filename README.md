@@ -128,7 +128,7 @@ Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40
 
 ## How it works
 
-**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. Results are cached in the browser until a file changes.
+**Weight statistics** are exact: every element is read, in chunks, so memory use stays flat for any model size. Results are cached in the browser until a file changes. For files opened from the page, the browser hides their folder, so their results are kept only until the page is closed.
 
 **Roofline model.** A decode step reads all active weights and the KV cache from GPU memory once, and performs a known number of FLOPs. The step time is at least the larger of the two:
 

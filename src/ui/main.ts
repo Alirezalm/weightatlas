@@ -1,5 +1,5 @@
 import './style.css';
-import type { FoundFile, ModelEntry } from '../core/discover.ts';
+import { fingerprint, type FoundFile, type ModelEntry } from '../core/discover.ts';
 import { demoModels } from '../core/demo.ts';
 import { bytes, plural } from '../core/format.ts';
 import { buildReport, reportMarkdown } from '../core/report.ts';
@@ -124,9 +124,15 @@ const home = h(
   ),
 );
 
-const portraitKey = (id: string, theme = document.documentElement.dataset.theme) => `portrait:${theme}:${id}`;
-const portraitOf = (id: string) =>
-  localStorage.getItem(portraitKey(id)) ?? localStorage.getItem(portraitKey(id, 'dark')) ?? localStorage.getItem(portraitKey(id, 'light'));
+const portraitKey = (e: ModelEntry, theme = document.documentElement.dataset.theme) => `portrait:${theme}:${e.id}`;
+/** Stored after the fingerprint, because another model may have been found under the same name. */
+function portraitOf(e: ModelEntry): string | null {
+  for (const theme of [undefined, 'dark', 'light']) {
+    const [owner, src] = localStorage.getItem(portraitKey(e, theme))?.split('\n') ?? [];
+    if (src && owner === fingerprint(e)) return src;
+  }
+  return null;
+}
 
 function renderHome(): void {
   homeError.hidden = !app.error;
@@ -151,7 +157,7 @@ function renderHome(): void {
     {},
     list.map(e => {
       const slash = e.name.lastIndexOf('/'),
-        src = portraitOf(e.id);
+        src = portraitOf(e);
       return h(
         'li',
         {},
@@ -537,12 +543,14 @@ app.on(() => {
     pages[s].render();
   } else if (app.model) renderWorkspace();
   else renderHome();
-  const key = app.model && app.scanned ? portraitKey(app.model.entry.id) : '';
-  if (key && key !== portrayed) {
-    portrayed = key;
+  const done = app.scanned ? app.model : null,
+    key = done ? portraitKey(done.entry) : '',
+    shown = `${key}|${done?.fingerprint}`;
+  if (done && shown !== portrayed) {
+    portrayed = shown;
     const p = views.atlas.portrait(280, 80);
     try {
-      if (p) localStorage.setItem(key, p);
+      if (p) localStorage.setItem(key, `${done.fingerprint}\n${p}`);
     } catch {
       /* storage full: the list simply shows no picture */
     }

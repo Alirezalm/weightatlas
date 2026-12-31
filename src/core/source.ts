@@ -1,9 +1,13 @@
 /** Random-access byte sources. Descriptors are structured-cloneable so workers can reopen them. */
 
-export type SourceDesc =
-  | { kind: 'file'; name: string; size: number; mtime: number; file: Blob }
-  | { kind: 'http'; name: string; size: number; mtime: number; url: string }
-  | { kind: 'fs'; name: string; size: number; mtime: number; path: string };
+interface FileInfo {
+  /** Differs for every file on this machine, even when name, size and time are the same. */
+  id: string;
+  name: string;
+  size: number;
+  mtime: number;
+}
+export type SourceDesc = FileInfo & ({ kind: 'file'; file: Blob } | { kind: 'http'; url: string } | { kind: 'fs'; path: string });
 
 export type ReadFn = (desc: SourceDesc, start: number, end: number) => Promise<ArrayBuffer>;
 
@@ -26,7 +30,11 @@ const readers: Partial<Record<SourceDesc['kind'], ReadFn>> = {
         await new Promise(r => setTimeout(r, 20 * 2 ** attempt));
         continue;
       }
-      throw new Error(`Range read failed (${res.status}) for ${d.name}`);
+      throw new Error(
+        res.status === 409
+          ? `${d.name} has changed on disk. Reload the page to read it again.`
+          : `Range read failed (${res.status}) for ${d.name}`,
+      );
     }
   },
 };

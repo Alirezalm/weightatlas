@@ -12,21 +12,21 @@ import { lineKey, Plot } from './plot.ts';
 import { Roofline, type Mark } from './roofline.ts';
 import { gpuSelect, hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
 
-const shapes = new Map<string, Shape | string | Promise<void>>();
+const shapes = new WeakMap<ModelEntry, Shape | string | Promise<void>>();
 /** The shape of a listed model, read from its headers the first time. */
 export function shapeOf(e: ModelEntry): Shape | string | null {
-  const s = shapes.get(e.id);
+  const s = shapes.get(e);
   if (s && !(s instanceof Promise)) return s;
   if (!s)
     shapes.set(
-      e.id,
+      e,
       loadModel(e)
         .then(
           m => {
-            shapes.set(e.id, modelShape(m));
+            shapes.set(e, modelShape(m));
           },
           x => {
-            shapes.set(e.id, (x as Error).message);
+            shapes.set(e, (x as Error).message);
           },
         )
         .finally(() => app.changed()),

@@ -3,6 +3,9 @@ const DB = 'weightatlas',
   STORE = 'scans',
   VERSION = 1,
   KEEP = 40;
+/** Results of files that cannot be recognised once the page is closed. */
+const memory = new Map<string, unknown>(),
+  KEEP_IN_MEMORY = 8;
 
 function open(): Promise<IDBDatabase> {
   return new Promise((ok, no) => {
@@ -23,6 +26,7 @@ const wait = <T>(r: IDBRequest<T>) =>
 
 /** The cache is only a speed-up: any failure (private mode, full disk) reads as a miss. */
 export async function cacheGet<T>(key: string): Promise<T | undefined> {
+  if (memory.has(key)) return memory.get(key) as T;
   try {
     return (await wait((await open()).transaction(STORE).objectStore(STORE).get(key)))?.data;
   } catch {
@@ -30,7 +34,12 @@ export async function cacheGet<T>(key: string): Promise<T | undefined> {
   }
 }
 
-export async function cachePut(key: string, data: unknown): Promise<void> {
+export async function cachePut(key: string, data: unknown, lasting: boolean): Promise<void> {
+  if (!lasting) {
+    memory.set(key, data);
+    if (memory.size > KEEP_IN_MEMORY) memory.delete(memory.keys().next().value!);
+    return;
+  }
   try {
     const store = (await open()).transaction(STORE, 'readwrite').objectStore(STORE);
     await wait(store.put({ data, at: Date.now() }, key));

@@ -1,4 +1,5 @@
-import { open, readdir, stat, type FileHandle } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import type { FoundFile } from '../core/discover.ts';
 import { registerReader, type SourceDesc } from '../core/source.ts';
@@ -25,10 +26,10 @@ const wanted = (n: string) => n.endsWith('.safetensors') || n === 'config.json' 
 /** Find model files under a folder. Follows symlinks, because the Hugging Face cache is built from them. */
 export async function findFiles(root: string, maxDepth = 8): Promise<FoundFile[]> {
   root = resolve(root);
-  const top = await stat(root);
-  if (top.isFile()) {
+  if ((await stat(root)).isFile()) {
     if (!root.endsWith('.safetensors')) throw new Error(`${root} is not a .safetensors file`);
-    return [{ path: basename(root), desc: describe(root, top) }];
+    const desc = await describeFile(root);
+    return desc ? [{ path: basename(root), desc }] : [];
   }
   const out: FoundFile[] = [],
     prefix = basename(root);
@@ -43,8 +44,8 @@ export async function findFiles(root: string, maxDepth = 8): Promise<FoundFile[]
           return;
         }
         if (!wanted(e.name)) return; // symlinked folders are not followed, so loops are impossible
-        const s = await stat(full).catch(() => null);
-        if (s?.isFile()) out.push({ path: r, desc: describe(full, s) });
+        const desc = await describeFile(full);
+        if (desc) out.push({ path: r, desc });
       }),
     );
   };
@@ -52,10 +53,15 @@ export async function findFiles(root: string, maxDepth = 8): Promise<FoundFile[]
   return out;
 }
 
-const describe = (path: string, s: { size: number; mtimeMs: number }): SourceDesc => ({
-  kind: 'fs',
-  name: basename(path),
-  size: s.size,
-  mtime: Math.round(s.mtimeMs),
-  path,
-});
+/** The file as it is now, or null when it is gone. */
+export async function describeFile(path: string): Promise<Extract<SourceDesc, { kind: 'fs' }> | null> {
+  try {
+    const [s, real] = await Promise.all([stat(path), realpath(path)]);
+    if (!s.isFile()) return null;
+    // The hash is sent to the browser, the path is not. Links are resolved, because "latest" may point elsewhere tomorrow.
+    const id = createHash('sha256').update(real).digest('hex').slice(0, 32);
+    return { kind: 'fs', id, name: basename(path), size: s.size, mtime: Math.round(s.mtimeMs), path };
+  } catch {
+    return null;
+  }
+}

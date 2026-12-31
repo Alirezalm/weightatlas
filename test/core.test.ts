@@ -16,6 +16,7 @@ import { computeTile } from '../src/core/tiles.ts';
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
 const blob = (data: Uint8Array, name = 'model.safetensors'): SourceDesc => ({
   kind: 'file',
+  id: name,
   name,
   size: data.length,
   mtime: 0,
