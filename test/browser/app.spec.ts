@@ -139,6 +139,31 @@ test('speed limit from a measured GPU', async ({ page }) => {
   await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
+test('all texts of the roofline diagram can be read, whatever its width', async ({ page }) => {
+  await pretendGpu(page, [GPU], BENCH);
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const longest = page.getByLabel('Prompt tokens');
+  await longest.fill((await longest.getAttribute('max'))!);
+  await expect(page.locator('.page-host')).toContainText('131,072');
+  for (const width of [1280, 1000, 800, 620, 480]) {
+    await page.setViewportSize({ width, height: 900 });
+    const unreadable = () =>
+      page.locator('.roofline svg').evaluate(diagram => {
+        const area = diagram.getBoundingClientRect(),
+          all = [...diagram.querySelectorAll('text')].map(t => ({ text: t.textContent, box: t.getBoundingClientRect() })),
+          problems = all.filter(x => x.box.left < area.left || x.box.right > area.right).map(x => `${x.text} is cut off`),
+          // The numbers below the diagram stand in one line.
+          axis = all.filter(x => /^[\d,/]+$/.test(x.text!) && x.box.top > area.bottom - 45).sort((a, b) => a.box.left - b.box.left);
+        axis.forEach((x, i) => {
+          if (i && x.box.left < axis[i - 1].box.right + 4) problems.push(`${axis[i - 1].text} touches ${x.text}`);
+        });
+        return axis.length < 3 ? ['no axis'] : problems;
+      });
+    await expect.poll(unreadable, { message: `${width} pixels` }).toEqual([]);
+  }
+});
+
 test('the KV cache precision counts on every page', async ({ page }) => {
   await pretendGpu(page, [GPU], BENCH);
   await openDemo(page);

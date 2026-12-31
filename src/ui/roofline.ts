@@ -72,11 +72,16 @@ export class Roofline {
         svg('line', { x1: L, x2: w - R, y1: Y(10 ** e), y2: Y(10 ** e), class: 'grid-line' }),
         text(L - 8, Y(10 ** e) + 4, `${Number((10 ** (e - 12)).toPrecision(1))}`, 'end'),
       );
-    for (let e = Math.ceil(Math.log2(x0) / 2) * 2; 2 ** e <= x1; e += 2)
-      kids.push(
-        svg('line', { x1: X(2 ** e), x2: X(2 ** e), y1: T, y2: HEIGHT - B, class: 'grid-line' }),
-        text(X(2 ** e), HEIGHT - B + 16, e < 0 ? `1/${2 ** -e}` : (2 ** e).toLocaleString('en-US'), 'middle'),
-      );
+    const number = (e: number) => (e < 0 ? `1/${2 ** -e}` : (2 ** e).toLocaleString('en-US')),
+      wide = (e: number) => number(e).length * 6.4,
+      octave = (w - L - R) / Math.log2(x1 / x0),
+      // Every second power of two, or fewer if the numbers would touch.
+      step = 2 * Math.ceil((wide(Math.floor(Math.log2(x1))) + 8) / octave / 2);
+    for (let e = Math.ceil(Math.log2(x0) / step) * step; 2 ** e <= x1; e += step) {
+      const x = X(2 ** e);
+      kids.push(svg('line', { x1: x, x2: x, y1: T, y2: HEIGHT - B, class: 'grid-line' }));
+      if (x + wide(e) / 2 <= w) kids.push(text(x, HEIGHT - B + 16, number(e), 'middle'));
+    }
     kids.push(
       text(L + (w - L - R) / 2, HEIGHT - 6, 'Operational intensity (FLOP/byte)', 'middle'),
       svg('text', { x: 0, y: 0, 'text-anchor': 'middle', transform: `translate(12 ${T + (HEIGHT - T - B) / 2}) rotate(-90)` }, 'TFLOPS'),
