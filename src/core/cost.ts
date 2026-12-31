@@ -1,6 +1,6 @@
 /** What each tensor costs while a model generates text, and what that means in plain sentences. */
 import { bytes, count, plural } from './format.ts';
-import type { Model, Tensor } from './model.ts';
+import { sizeOf, type Model, type Tensor } from './model.ts';
 import { attendedPerStep, cacheBytes, estimate, roleOf, touched, weightBytes, type Load, type Setup, type Shape } from './perf.ts';
 import { componentOf } from './structure.ts';
 
@@ -26,7 +26,7 @@ export interface Cost {
 function cacheOwners(m: Model): Map<number, Tensor[]> {
   const size = new Map<string, number>(),
     out = new Map<number, Tensor[]>();
-  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + t.params);
+  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + sizeOf(t));
   // Vision or audio towers have attention too, but keep no cache.
   const main = [...size].sort((a, b) => b[1] - a[1])[0]?.[0],
     all = m.tensors.filter(t => t.layer >= 0 && t.stack === main && t.rows > 1 && componentOf(t) === 'attention');
@@ -53,13 +53,14 @@ export function tensorCosts(m: Model, s: Shape, l: Load): Map<string, Cost> {
       r = 'head';
     }
     const c = componentOf(t),
+      params = t.params!, // There is no shape without it.
       share = r === 'experts' ? touched(s, l.users) : 1,
       active = r === 'experts' ? s.moe!.used / s.moe!.total : 1;
     const cost: Cost = {
       part: r === 'experts' ? 'experts' : r === 'head' ? 'head' : c === 'attention' ? 'attention' : c === 'mlp' ? 'mlp' : 'other',
-      read: (l.precision === 'stored' ? t.bytes : (t.params * l.precision) / 8) * share,
+      read: (l.precision === 'stored' ? t.bytes : (params * l.precision) / 8) * share,
       readCache: 0,
-      ops: 2 * t.params * active * l.users,
+      ops: 2 * params * active * l.users,
       cache: 0,
     };
     const own = owners.get(t.layer),

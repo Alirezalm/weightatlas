@@ -172,7 +172,8 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 ## Limitations
 
 - Only `.safetensors`. GGUF and PyTorch pickle files are not supported.
-- GPTQ, AWQ, bitsandbytes and MXFP4 weights are shown as stored, not dequantized.
+- Packed weights are only decoded for MLX. For GPTQ, AWQ, bitsandbytes 4-bit, compressed-tensors and MXFP4, the app shows their size and number, but no values.
+- For any other packing, such as BitNet, the number of weights is unknown and there is no estimate.
 - No inference cost for models with multi-head latent attention (MLA), such as DeepSeek V3.
 - The storage benchmark can read too high when the file is still in the page cache.
 - Folders opened from the browser may miss symbolic links. Pass the Hugging Face cache on the command line instead.

@@ -1,7 +1,7 @@
 /** Two models side by side: what differs in the design, and what each difference costs. */
 import { attentionKind, contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
 import { bytes, count, plural } from '../core/format.ts';
-import type { Model, Tensor } from '../core/model.ts';
+import { sizeOf, type Model, type Tensor } from '../core/model.ts';
 import type { Shape } from '../core/perf.ts';
 import { componentOf, flowRank } from '../core/structure.ts';
 import { app } from './app.ts';
@@ -187,7 +187,7 @@ export class VersusView {
       return w.length ? `sliding window, ${n(w[0])} tokens in ${w.length} of ${x.layers} layers` : 'full';
     };
     const rows: [string, (m: Model, x: Shape | string) => string][] = [
-      ['Parameters', m => count(m.params)],
+      ['Parameters', m => (m.params === null ? 'unknown' : count(m.params))],
       ['Dtype', m => `mostly ${types(m)}, ${bytes(m.bytes)}`],
       ['Layers', (m, x) => (typeof x === 'string' ? n(conf(m).num_hidden_layers ?? conf(m).n_layer) : n(x.layers))],
       ['Hidden size', (m, x) => (typeof x === 'string' ? n(conf(m).hidden_size ?? conf(m).n_embd) : n(x.hidden))],
@@ -239,13 +239,14 @@ interface Matrix {
 function blockOf(m: Model): Matrix[] {
   const s = app.model === m ? app.structure.stacks[0]?.name : undefined,
     size = new Map<string, number>();
-  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + t.params);
+  for (const t of m.tensors) if (t.layer >= 0) size.set(t.stack, (size.get(t.stack) ?? 0) + sizeOf(t));
   const stack = s ?? [...size].sort((a, b) => b[1] - a[1])[0]?.[0],
     mine = m.tensors.filter(t => t.layer >= 0 && t.stack === stack),
     layer = Math.floor((Math.max(-1, ...mine.map(t => t.layer)) + 1) / 2),
     out = new Map<string, Matrix>();
   for (const t of mine) {
-    if (t.layer !== layer || t.shape.length < 2) continue;
+    // Scales have no weights, and without their number the shape of packed weights is unknown.
+    if (t.layer !== layer || t.shape.length < 2 || !t.params) continue;
     const [rows, cols] = t.shape.slice(-2),
       have = out.get(t.role),
       copies = t.params / (rows * cols);

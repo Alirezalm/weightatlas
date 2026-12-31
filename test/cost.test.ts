@@ -96,7 +96,7 @@ test('costs of single tensors add up to the estimate of the whole model', () => 
 
 test('mixed precision: each tensor reads the bytes it is stored in', () => {
   const m = structuredClone(MODELS[0][1]);
-  for (const t of m.tensors) if (/_proj/.test(t.name)) t.bytes = t.params / 2;
+  for (const t of m.tensors) if (/_proj/.test(t.name)) t.bytes = t.params! / 2;
   const s = modelShape(m) as Shape,
     l: Load = { precision: 'stored', prompt: 200, output: 40, users: 3 },
     c = tensorCosts(m, s, l);

@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { groupModels } from '../core/discover.ts';
-import { bytes, count, db, pct, plural } from '../core/format.ts';
+import { bytes, db, parameters, pct, plural } from '../core/format.ts';
 import type { Job, JobResult } from '../core/jobs.ts';
-import { loadModel, matchTensors, type Model } from '../core/model.ts';
+import { cells, loadModel, matchTensors, type Model } from '../core/model.ts';
 import { buildReport, byChange, notCompared, reportMarkdown, type Report } from '../core/report.ts';
 import type { DiffStats, Stats } from '../core/scan.ts';
 import { findFiles, isModelFile, shortestEnds } from './fs-source.ts';
@@ -118,7 +118,7 @@ async function check(path: string, o: CheckOptions): Promise<number> {
     diff = new Map<string, DiffStats>();
   const t0 = performance.now();
   try {
-    const order = model.tensors.filter(t => t.kind !== 'opaque' && t.params > 0).sort((a, b) => b.bytes - a.bytes);
+    const order = model.tensors.filter(t => t.kind !== 'opaque' && cells(t) > 0).sort((a, b) => b.bytes - a.bytes);
     await Promise.all(
       order.map(async t => {
         stats.set(t.name, await pool.run({ type: 'scan', ref: t.ref }));
@@ -139,7 +139,7 @@ async function check(path: string, o: CheckOptions): Promise<number> {
   if (text !== null && o.output === undefined) console.log(text);
   else {
     console.log(
-      `${model.name}: ${count(model.params)} parameters, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`,
+      `${model.name}: ${parameters(model.params)}, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`,
     );
     if (!report.findings.length) console.log('No issues found.');
     for (const f of report.findings) {

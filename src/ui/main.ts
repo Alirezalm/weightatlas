@@ -24,7 +24,7 @@ import { TensorView } from './tensor.ts';
 import { updateCosts } from './scenario.ts';
 import { VersusView } from './versus.ts';
 import { renderWhatIf, whatIf } from './whatif.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 
 const root = document.getElementById('app')!;
 const logo = () =>
@@ -371,7 +371,7 @@ function renderWorkspace(): void {
     tensorView = null;
   }
   if (app.open && !tensorView) {
-    if (app.open.kind === 'opaque' || !app.open.params) app.open = null;
+    if (app.open.kind === 'opaque' || !cells(app.open)) app.open = null;
     else tensorView = new TensorView(app.open);
   }
   const current = tensorView ?? views[app.view];

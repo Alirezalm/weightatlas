@@ -23,6 +23,9 @@ export function count(n: number): string {
   return `${Number((n / d).toPrecision(3))}${u}`;
 }
 
+/** Null means that the number is unknown. */
+export const parameters = (n: number | null): string => (n === null ? 'Unknown number of parameters' : `${count(n)} parameters`);
+
 export const pct = (x: number): string =>
   Number.isNaN(x)
     ? '–'

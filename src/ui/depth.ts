@@ -1,7 +1,7 @@
 /** Depth: one small chart per role showing how its values spread, layer by layer. */
 import { num } from '../core/format.ts';
 import type { Metric } from '../core/metrics.ts';
-import type { Tensor } from '../core/model.ts';
+import { sizeOf, type Tensor } from '../core/model.ts';
 import type { Stats } from '../core/scan.ts';
 import { magnitudeQuantiles, type Row } from '../core/structure.ts';
 import { app } from './app.ts';
@@ -248,7 +248,7 @@ export class DepthView {
       ok = (x: number) => Number.isFinite(x) && (!m.log || x > 0);
     const data = rows.map(r =>
       r.cells.map(list => {
-        const v = (list ?? []).map(t => ({ v: app.value(t), n: t.params })).filter(x => ok(x.v)),
+        const v = (list ?? []).map(t => ({ v: app.value(t), n: sizeOf(t) })).filter(x => ok(x.v)),
           n = v.reduce((a, x) => a + x.n, 0);
         return n ? v.reduce((a, x) => a + x.v * x.n, 0) / n : NaN;
       }),

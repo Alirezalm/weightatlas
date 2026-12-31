@@ -1,6 +1,7 @@
 /** A model: tensors from all shards, with quantized parts folded into one logical tensor. */
 import { dtypeKind } from './dtype.ts';
 import { fingerprint, type ModelEntry } from './discover.ts';
+import { readPacking } from './packed.ts';
 import { readHeader, type RawTensor } from './safetensors.ts';
 import { readText, type SourceDesc } from './source.ts';
 
@@ -17,7 +18,6 @@ export interface Quant {
   group: number;
   scales: Part;
   biases: Part;
-  guessed: boolean;
 }
 
 /** Everything a worker needs to read a tensor's values. */
@@ -29,17 +29,20 @@ export interface TensorRef {
   quant?: Quant;
 }
 
+/** Opaque tensors have values that we cannot decode. Only their size is known, and for some the number of weights. */
 export type TensorKind = 'float' | 'int' | 'quant' | 'opaque';
 
 export interface Tensor {
   name: string;
-  /** Display dtype, e.g. BF16 or "Q4 g64". */
+  /** Display dtype, e.g. BF16, "Q4 g64" or "Q4 packed". */
   dtype: string;
   kind: TensorKind;
+  /** Shape of the weights where it is known, not of the packed form. */
   shape: number[];
   rows: number;
   cols: number;
-  params: number;
+  /** Number of weights. Zero for data that only helps to unpack others, null when the packing is unknown. */
+  params: number | null;
   bytes: number;
   shard: string;
   ref: TensorRef;
@@ -56,7 +59,8 @@ export interface Model {
   name: string;
   tensors: Tensor[];
   byName: Map<string, Tensor>;
-  params: number;
+  /** Null when the packing of some weights is unknown. */
+  params: number | null;
   bytes: number;
   config: Record<string, any> | null;
   metadata: Record<string, string>;
@@ -66,6 +70,12 @@ export interface Model {
 }
 
 const prod = (a: number[]) => a.reduce((x, y) => x * y, 1);
+/** Null as soon as one number is unknown. */
+export const sumOrNull = (a: (number | null)[]): number | null => a.reduce((x, y) => (x === null || y === null ? null : x + y), 0);
+/** The number of cells when a tensor is drawn as a matrix. */
+export const cells = (t: Pick<Tensor, 'rows' | 'cols'>): number => t.rows * t.cols;
+/** What layouts use as the size of a tensor, because the number of weights can be zero or unknown. */
+export const sizeOf = (t: Pick<Tensor, 'rows' | 'cols' | 'params'>): number => t.params || cells(t);
 
 /** How an N-d tensor is flattened to rows x columns for display and row/column statistics. */
 export function matrixShape(shape: number[]): [rows: number, cols: number] {
@@ -135,7 +145,7 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
     name: entry.name,
     tensors,
     byName: new Map(tensors.map(t => [t.name, t])),
-    params: tensors.reduce((s, t) => s + t.params, 0),
+    params: sumOrNull(tensors.map(t => t.params)),
     bytes: tensors.reduce((s, t) => s + t.bytes, 0),
     config,
     metadata,
@@ -154,8 +164,12 @@ async function readJson(src: SourceDesc, issues: string[]): Promise<Record<strin
 }
 
 function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<string, any> | null): Tensor[] {
-  const byName = new Map(raw.map(r => [r.t.name, r]));
-  const folded = new Set<string>();
+  const byName = new Map(raw.map(r => [r.t.name, r])),
+    packing = readPacking(
+      raw.map(r => r.t),
+      config,
+    ),
+    folded = new Set<string>();
   const part = (r: { t: RawTensor; src: SourceDesc }): Part => ({
     src: r.src,
     dtype: r.t.dtype,
@@ -166,38 +180,37 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
   const out: Tensor[] = [];
 
   for (const r of raw) {
-    const { t } = r;
-    let shape = t.shape,
-      dtype = t.dtype,
+    const { t } = r,
+      p = packing.get(t.name),
+      shape = p?.shape ?? t.shape;
+    let dtype = t.dtype,
       kind: TensorKind = dtypeKind(dtype),
-      bytes = t.end - t.start;
-    let quant: Quant | undefined;
+      bytes = t.end - t.start,
+      quant: Quant | undefined;
 
-    // MLX layout: packed U32 "x.weight" beside "x.scales" (and "x.biases" for affine mode).
+    if (p && (p.bits || p.params === null)) {
+      kind = 'opaque';
+      dtype = p.bits ? `Q${p.bits} packed` : 'packed';
+    }
+    // MLX layout: packed U32 "x.weight" beside "x.scales", and "x.biases" for affine mode. They count as one tensor.
     if (t.dtype === 'U32' && t.name.endsWith('.weight')) {
-      const base = t.name.slice(0, -'.weight'.length);
-      const s = byName.get(`${base}.scales`),
+      const base = t.name.slice(0, -'.weight'.length),
+        s = byName.get(`${base}.scales`),
         b = byName.get(`${base}.biases`);
-      if (s) {
-        const q = mlxQuant(base, t, s.t, config);
+      if (s)
         for (const x of [s, b])
           if (x) {
             folded.add(x.t.name);
             bytes += x.t.end - x.t.start;
           }
-        if (q && b) {
-          quant = { ...q, scales: part(s), biases: part(b) };
-          shape = [...t.shape.slice(0, -1), (t.shape.at(-1)! * 32) / q.bits];
-          kind = 'quant';
-          dtype = `Q${q.bits} g${q.group}`;
-        } else {
-          kind = 'opaque'; // e.g. mxfp4, which we do not decode
-          if (q) shape = [...t.shape.slice(0, -1), (t.shape.at(-1)! * 32) / q.bits];
-          dtype = q ? `Q${q.bits} packed` : 'packed';
-        }
+      if (s && b && p?.bits && p.group) {
+        quant = { bits: p.bits, group: p.group, scales: part(s), biases: part(b) };
+        kind = 'quant';
+        dtype = `Q${p.bits} g${p.group}`;
       }
     }
-    const [rows, cols] = quant ? [prod(shape.slice(0, -1)), shape.at(-1)!] : matrixShape(shape);
+    const [rows, cols] = p?.bits ? [prod(shape.slice(0, -1)), shape.at(-1) ?? 1] : matrixShape(shape),
+      [storedRows, storedCols] = quant ? [rows, cols] : matrixShape(t.shape);
     out.push({
       name: t.name,
       dtype,
@@ -205,27 +218,14 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
       shape,
       rows,
       cols,
-      params: prod(shape),
+      params: p ? p.params : prod(shape),
       bytes,
       shard: r.src.name,
-      ref: { name: t.name, part: part(r), rows, cols, quant },
+      ref: { name: t.name, part: part(r), rows: storedRows, cols: storedCols, quant },
       ...parseName(t.name),
     });
   }
   return out.filter(t => !folded.has(t.name)).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
-}
-
-function mlxQuant(base: string, w: RawTensor, s: RawTensor, config: Record<string, any> | null) {
-  const q = config?.quantization ?? config?.quantization_config;
-  const own = q?.[base] && typeof q[base] === 'object' ? q[base] : null;
-  const product = (w.shape.at(-1)! * 32) / s.shape.at(-1)!; // = bits * group
-  const bits = own?.bits ?? q?.bits,
-    group = own?.group_size ?? q?.group_size;
-  if (bits && group && bits * group === product) return { bits: bits as number, group: group as number, guessed: false };
-  for (const g of [64, 32, 128]) {
-    if ([2, 3, 4, 5, 6, 8].includes(product / g)) return { bits: product / g, group: g, guessed: true };
-  }
-  return null;
 }
 
 const PREFIX = /^(?:module\.|model\.|language_model\.|transformer\.|base_model\.)+/;

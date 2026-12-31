@@ -1,11 +1,12 @@
 import { findFindings, type Finding } from './findings.ts';
-import { bytes, count, db, pct, plural } from './format.ts';
+import { bytes, db, parameters, pct, plural } from './format.ts';
 import type { Model } from './model.ts';
 import type { DiffStats, Stats } from './scan.ts';
 
 export interface Report {
   tool: string;
-  model: { name: string; files: string[]; params: number; bytes: number; dtypes: Record<string, number> };
+  /** `params` is null when the packing of some weights is unknown. */
+  model: { name: string; files: string[]; params: number | null; bytes: number; dtypes: Record<string, number> };
   baseline?: string;
   findings: Finding[];
   tensors: Record<string, unknown>[];
@@ -38,6 +39,7 @@ export function buildReport(model: Model, stats: Map<string, Stats>, diff?: { na
         name: t.name,
         dtype: t.dtype,
         shape: t.shape,
+        params: t.params,
         bytes: t.bytes,
         shard: t.shard,
         stats: s ? rest : null,
@@ -51,7 +53,7 @@ export function reportMarkdown(r: Report): string {
   const lines = [
     `# ${r.model.name}`,
     '',
-    `${count(r.model.params)} parameters, ${bytes(r.model.bytes)} in ${r.model.files.length} file(s).`,
+    `${parameters(r.model.params)}, ${bytes(r.model.bytes)} in ${r.model.files.length} file(s).`,
     '',
     '## Findings',
     '',

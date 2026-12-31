@@ -1,7 +1,7 @@
 /** The right-hand panel: model summary, or everything known about the selected tensor. */
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 import { loadedParams } from '../core/perf.ts';
 import { byChange } from '../core/report.ts';
 import { identical } from '../core/scan.ts';
@@ -81,9 +81,10 @@ function modelPanel(): Node[] {
       h(
         'div',
         { class: 'figures' },
-        h('div', {}, h('b', {}, count(m.params)), h('span', {}, 'parameters')),
+        h('div', {}, h('b', {}, m.params === null ? '–' : count(m.params)), h('span', {}, 'parameters')),
         h('div', {}, h('b', {}, bytes(m.bytes)), h('span', {}, 'on disk')),
       ),
+      m.params === null ? note('Some weights are packed in a way that is not supported, so their number is unknown.') : null,
     ),
   ];
 
@@ -146,23 +147,25 @@ function modelPanel(): Node[] {
     types = new Map<string, number>();
   for (const t of m.tensors) {
     const k = componentOf(t);
-    parts.set(k, (parts.get(k) ?? 0) + t.params);
+    parts.set(k, (parts.get(k) ?? 0) + (t.params ?? 0));
     types.set(dtypeLabel(t.dtype), (types.get(dtypeLabel(t.dtype)) ?? 0) + t.bytes);
   }
-  out.push(
-    section(
-      'Parameters by component',
-      shares(
-        COMPONENTS.filter(x => parts.get(x.id)).map(x => ({
-          label: x.label,
-          color: componentColor(x.id),
-          value: parts.get(x.id)!,
-          text: count(parts.get(x.id)!),
-        })),
+  if (m.params !== null)
+    out.push(
+      section(
+        'Parameters by component',
+        shares(
+          COMPONENTS.filter(x => parts.get(x.id)).map(x => ({
+            label: x.label,
+            color: componentColor(x.id),
+            value: parts.get(x.id)!,
+            text: count(parts.get(x.id)!),
+          })),
+        ),
       ),
-    ),
-  );
-  out.push(memory(loadedParams(m), m.params, cachePerToken(m.config), conf?.max_position_embeddings));
+    );
+  const loaded = loadedParams(m);
+  if (loaded !== null) out.push(memory(loaded, m.params!, cachePerToken(m.config), conf?.max_position_embeddings));
   const order = DTYPES.filter(d => types.has(d.label));
   out.push(
     section(
@@ -327,7 +330,6 @@ function tensorPanel(t: Tensor): Node[] {
         h('span', {}, shape(t.shape)),
         h('span', {}, bytes(t.bytes)),
       ),
-      t.ref.quant?.guessed ? note('Bit width was inferred from tensor shapes because config.json does not state it.') : null,
       app.open || t.kind === 'opaque' ? null : h('button', { class: 'primary', onclick: () => app.set({ open: t }) }, 'Look inside'),
     ),
   ];
@@ -383,7 +385,16 @@ function tensorPanel(t: Tensor): Node[] {
     );
 
   if (t.kind === 'opaque') {
-    out.push(section('Values', note(`Decoding ${t.dtype} is not supported yet; only the size is shown.`)));
+    out.push(
+      section(
+        'Values',
+        note(
+          t.params === null
+            ? 'These weights are packed in a way that is not supported, or config.json does not state it. Only their size is shown.'
+            : `Decoding ${t.dtype} is not supported yet; only the size is shown.`,
+        ),
+      ),
+    );
     return out;
   }
   if (!s) {
@@ -523,7 +534,7 @@ function spectrumSection(t: Tensor): HTMLElement {
       other ? 'A low-rank delta is the signature of a merged LoRA adapter.' : 'Singular value spectrum and effective rank of the matrix.',
     ),
     // The number of multiplications, which takes 10 seconds or more.
-    (t.params * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
+    (cells(t) * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
     h('div', { class: 'buttons' }, block('W', null), other && changed !== 0 ? block('ΔW', other) : null),
   );
 }

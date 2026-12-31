@@ -39,7 +39,7 @@ export function roleOf(t: Tensor, moe: boolean): Role {
   return moe && /expert/.test(t.name) && !/shared/.test(t.name) ? 'experts' : 'dense';
 }
 
-/** Null, with a reason, when the config does not describe a decoder this model fits. */
+/** A sentence with the reason when there can be no estimate for this model. */
 export function modelShape(m: Model): Shape | string {
   const c = m.config?.text_config ?? m.config;
   if (!c) return 'There is no config.json next to the weights.';
@@ -56,6 +56,7 @@ export function modelShape(m: Model): Shape | string {
     k = c.num_experts_per_tok ?? c.experts_per_token;
   const sum = { dense: [0, 0], head: [0, 0], experts: [0, 0], embed: [0, 0] };
   for (const t of m.tensors) {
+    if (t.params === null) return `The number of weights in ${t.name} is unknown, because the way they are packed is not supported.`;
     const part = roleOf(t, !!(E && k));
     sum[part][0] += t.params;
     sum[part][1] += t.bytes;
@@ -91,8 +92,11 @@ export function modelShape(m: Model): Shape | string {
   };
 }
 
-/** Parameters an engine keeps in memory. An output layer stored as a copy of a tied embedding is loaded once. */
-export function loadedParams(m: Model): number {
+/**
+ * Parameters an engine keeps in memory. An output layer stored as a copy of a tied embedding is loaded once. Null when
+ * the packing of some weights is unknown.
+ */
+export function loadedParams(m: Model): number | null {
   const s = modelShape(m);
   return typeof s === 'string' ? m.params : s.dense + s.head + s.experts + s.resident.params;
 }

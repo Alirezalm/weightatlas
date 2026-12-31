@@ -1,6 +1,6 @@
 /** The size map: a zoomable treemap where area is storage. */
 import { shape as fmtShape } from '../core/format.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 import { app } from './app.ts';
 import { Camera } from './camera.ts';
 import { css, face, inkOn, token } from './color.ts';
@@ -112,7 +112,7 @@ export class MapView {
     this.key = key;
     this.root = buildTree(
       m.tensors,
-      t => (area === 'cost' ? app.value(t) || 0 : area === 'bytes' ? t.bytes : t.params ? 1 : 0),
+      t => (area === 'cost' ? app.value(t) || 0 : area === 'bytes' ? t.bytes : cells(t) ? 1 : 0),
       t => (app.groupBy === 'shard' && m.entry.files.length > 1 ? [t.shard, ...t.name.split('.')] : t.name.split('.')),
     );
     layout(this.root, 0, 0, w, ht);

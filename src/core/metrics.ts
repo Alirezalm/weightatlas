@@ -109,7 +109,7 @@ export const METRICS: Metric[] = [
     help: 'Largest input-column RMS over the median column RMS. High values flag outlier feature dimensions.',
   },
   { id: 'sparsity', label: 'Sparsity', format: pct, get: w(s => s.zeros / s.count), help: 'Fraction of elements that are exactly zero.' },
-  { id: 'params', label: 'Parameters', log: true, format: count, get: t => t.params, help: 'Number of elements in the tensor.' },
+  { id: 'params', label: 'Parameters', log: true, format: count, get: t => t.params ?? NaN, help: 'Number of weights in the tensor.' },
   {
     id: 'read',
     label: 'Memory traffic',

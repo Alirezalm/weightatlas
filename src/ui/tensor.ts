@@ -1,6 +1,6 @@
 /** Full view of one tensor: toolbar plus heatmap. */
 import { num } from '../core/format.ts';
-import type { Tensor } from '../core/model.ts';
+import { cells, type Tensor } from '../core/model.ts';
 import { app } from './app.ts';
 import { gradient } from './color.ts';
 import { h, icon } from './dom.ts';
@@ -31,7 +31,7 @@ export class TensorView {
     this.tensor = t;
     this.pair = app.compare?.pairs.get(t.name);
     this.source = this.pair && app.metric?.needsDiff && app.compare!.diff.get(t.name)?.changed !== 0 ? 'delta' : 'a';
-    if (Math.min(t.rows, t.cols) > 1 && t.params > 1 << 16) this.channel = 'rms';
+    if (Math.min(t.rows, t.cols) > 1 && cells(t) > 1 << 16) this.channel = 'rms';
     this.el.append(this.bar, this.host, this.foot);
     this.load();
   }
