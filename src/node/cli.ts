@@ -11,7 +11,7 @@ import { groupModels } from '../core/discover.ts';
 import { bytes, count, db, pct, plural } from '../core/format.ts';
 import type { Job, JobResult } from '../core/jobs.ts';
 import { loadModel, matchTensors, type Model } from '../core/model.ts';
-import { buildReport, reportMarkdown, type Report } from '../core/report.ts';
+import { buildReport, byChange, notCompared, reportMarkdown, type Report } from '../core/report.ts';
 import type { DiffStats, Stats } from '../core/scan.ts';
 import { findFiles, isModelFile, shortestEnds } from './fs-source.ts';
 import { makeServer } from './server.ts';
@@ -148,9 +148,10 @@ async function check(path: string, o: CheckOptions): Promise<number> {
     }
     if (base) {
       console.log(`\nCompared with ${base.name}: ${diff.size} of ${model.tensors.length} tensors matched. Largest changes:`);
-      for (const [n, d] of [...diff].sort((a, b) => b[1].relative - a[1].relative).slice(0, 10))
-        console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
+      for (const [n, d] of byChange(diff).slice(0, 10)) console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
       if (!diff.size) console.log('  No tensors matched by name and shape.');
+      const gaps = notCompared(diff.values());
+      if (gaps) console.log(`  ${gaps}`);
     }
     if (text !== null) {
       await writeFile(o.output!, `${text}\n`);

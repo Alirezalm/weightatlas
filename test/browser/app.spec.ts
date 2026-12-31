@@ -37,7 +37,12 @@ test('comparing two models', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('demo-base and demo-finetuned');
   await expect(page.locator('.stage-host')).toContainText('111 tensors match by name and shape');
 
-  // The demo adapter changes the q and o projections from layer 6 on, and nothing else.
+  // The demo adapter changes the q and o projections from layer 6 on, and nothing else. One tensor holds 16 NaN.
+  const details = page.getByLabel('Details');
+  await tab(page, 'Atlas').click();
+  await expect(details).toContainText('Identical98');
+  await expect(details).toContainText('Changed12');
+  await expect(details).toContainText('Unknown because of NaN or ∞1');
   await tab(page, 'Tensors').click();
   await expect(await cell(page, Q8, 'Relative change')).toHaveText(/^[1-9][\d.]*%$/);
   await expect(await cell(page, 'model.layers.8.self_attn.k_proj.weight', 'Relative change')).toHaveText('0%');

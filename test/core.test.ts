@@ -8,7 +8,7 @@ import { findFindings } from '../src/core/findings.ts';
 import { loadModel, matchTensors, matrixShape, parseName, type Model } from '../src/core/model.ts';
 import { readRows } from '../src/core/reader.ts';
 import { parseHeader } from '../src/core/safetensors.ts';
-import { HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
+import { diffMarginals, HistogramBuilder, scanDiff, scanTensor, type Stats } from '../src/core/scan.ts';
 import type { SourceDesc } from '../src/core/source.ts';
 import { computeSpectrum, symmetricEigenvalues } from '../src/core/spectrum.ts';
 import { computeTile } from '../src/core/tiles.ts';
@@ -183,6 +183,64 @@ test('counts NaN, infinity, dead rows and dead columns', async () => {
   const { stats: s } = await scanTensor((await f32([20, 20], data)).tensors[0].ref);
   assert.deepEqual([s.nan, s.inf, s.deadRows, s.deadCols], [1, 1, 1, 1]);
   assert.ok(Number.isFinite(s.mean) && Number.isFinite(s.max));
+});
+
+test('NaN is not zero: such rows and columns are not dead and have no magnitude', async () => {
+  // Line 0 is NaN, line 7 is zero, line 8 is zero except for one NaN. All others are ones, except for a four in place 9.
+  const at = (line: number, place: number) =>
+    line === 0 || (line === 8 && place === 2) ? NaN : line === 7 || line === 8 ? 0 : place === 9 ? 4 : 1;
+  for (const turned of [false, true]) {
+    const data = Array.from({ length: 400 }, (_, i) => (turned ? at(i % 20, Math.floor(i / 20)) : at(Math.floor(i / 20), i % 20))),
+      m = await f32([20, 20], data),
+      { stats: s, marginals } = await scanTensor(m.tensors[0].ref),
+      [lines, places] = turned ? [marginals.colRms, marginals.rowRms] : [marginals.rowRms, marginals.colRms];
+    assert.deepEqual([s.deadRows, s.deadCols], turned ? [0, 1] : [1, 0]);
+    assert.ok(Number.isNaN(lines[0]));
+    assert.equal(lines[8], 0);
+    near(lines[1], Math.sqrt((19 + 16) / 20));
+    // 17 ones and two zeros in the 19 finite lines, and one value less in place 2.
+    near(places[0], Math.sqrt(17 / 19));
+    near(places[2], Math.sqrt(17 / 18));
+    const [ratio, index] = turned ? [s.rowPeak, s.rowPeakIndex] : [s.colPeak, s.colPeakIndex],
+      [level, first] = turned ? [s.colPeak, s.colPeakIndex] : [s.rowPeak, s.rowPeakIndex];
+    near(ratio, 4);
+    assert.equal(index, 9);
+    near(level, 1);
+    assert.equal(first, 1); // line 0 has no magnitude
+    assert.deepEqual(
+      findFindings(m, new Map([['x', s]])).map(f => f.id),
+      ['nonfinite', 'dead'],
+    );
+  }
+});
+
+test('a tensor with NaN is neither constant nor zero', async () => {
+  for (const value of [0, 2]) {
+    const m = await f32([2, 2], [value, NaN, NaN, value]),
+      { stats } = await scanTensor(m.tensors[0].ref);
+    assert.deepEqual(
+      findFindings(m, new Map([['x', stats]])).map(f => f.id),
+      ['nonfinite'],
+    );
+  }
+});
+
+test('values that cannot be compared are left out, not counted as equal', async () => {
+  const ref = async (data: number[]) => (await f32([2, 4], data)).tensors[0].ref,
+    ones = await ref([1, 1, 1, 1, 1, 1, 1, 1]),
+    holes = await ref([NaN, NaN, NaN, Infinity, 1, 3, NaN, 1]),
+    d = await scanDiff(ones, holes);
+  assert.deepEqual([d.skipped, d.maxDelta], [5, 2]);
+  near(d.changed, 1 / 3);
+  near(d.relative, 2 / Math.sqrt(3));
+  const m = await diffMarginals(ones, holes);
+  assert.ok(Number.isNaN(m.rowRms[0]) && Number.isNaN(m.colRms[2]));
+  near(m.rowRms[1], Math.sqrt(4 / 3));
+  near(m.colRms[1], 2);
+  // Nothing is left to compare here, so nothing is known about the change.
+  const none = await scanDiff(ones, await ref(Array(8).fill(NaN)));
+  assert.equal(none.skipped, 8);
+  assert.deepEqual([none.relative, none.cosine, none.sqnr, none.changed, none.maxDelta], [NaN, NaN, NaN, NaN, NaN]);
 });
 
 test('histogram growth keeps exact counts', () => {

@@ -1,5 +1,5 @@
 import { findFindings, type Finding } from './findings.ts';
-import { bytes, count, db, pct } from './format.ts';
+import { bytes, count, db, pct, plural } from './format.ts';
 import type { Model } from './model.ts';
 import type { DiffStats, Stats } from './scan.ts';
 
@@ -9,6 +9,16 @@ export interface Report {
   baseline?: string;
   findings: Finding[];
   tensors: Record<string, unknown>[];
+}
+
+/** Largest change first, without the tensors whose change is unknown. */
+export const byChange = <T>(all: Iterable<[T, DiffStats]>): [T, DiffStats][] =>
+  [...all].filter(x => !Number.isNaN(x[1].relative)).sort((a, b) => b[1].relative - a[1].relative);
+/** What a comparison could not cover, or an empty text. */
+export function notCompared(all: Iterable<DiffStats>): string {
+  const some = [...all].filter(d => d.skipped),
+    values = some.reduce((sum, d) => sum + d.skipped, 0);
+  return values ? `Not compared, because of NaN or infinity: ${plural(values, 'value')} in ${plural(some.length, 'tensor')}.` : '';
 }
 
 export function buildReport(model: Model, stats: Map<string, Stats>, diff?: { name: string; stats: Map<string, DiffStats> }): Report {
@@ -54,11 +64,12 @@ export function reportMarkdown(r: Report): string {
     lines.push('');
   }
   if (r.baseline) {
-    const d = r.tensors.filter(t => t.diff).map(t => ({ name: t.name as string, ...(t.diff as DiffStats) }));
+    const all = r.tensors.filter(t => t.diff).map(t => [t.name, t.diff] as [string, DiffStats]),
+      gaps = notCompared(all.map(x => x[1]));
     lines.push(`## Largest changes against ${r.baseline}`, '', '| Tensor | Relative change | SQNR |', '|---|---:|---:|');
-    for (const t of d.sort((a, b) => b.relative - a.relative).slice(0, 20))
-      lines.push(`| \`${t.name}\` | ${pct(t.relative)} | ${db(t.sqnr)} |`);
+    for (const [name, d] of byChange(all).slice(0, 20)) lines.push(`| \`${name}\` | ${pct(d.relative)} | ${db(d.sqnr)} |`);
     lines.push('');
+    if (gaps) lines.push(gaps, '');
   }
   return lines.join('\n');
 }

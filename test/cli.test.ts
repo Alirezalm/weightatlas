@@ -49,6 +49,18 @@ test('check names both models when their folders have the same name', async () =
   assert.match(r.out, /Compared with run2\/ckpt: 1 of 1 tensors matched/);
 });
 
+test('check says which values it could not compare', async () => {
+  await writeModel('good', 0.5);
+  await writeModel('broken', NaN);
+  const r = await run('check', 'good', '--baseline', 'broken');
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Not compared, because of NaN or infinity: 64 values in 1 tensor\./);
+  assert.doesNotMatch(r.out, /0%|exact/);
+  const report = await run('check', 'good', '--baseline', 'broken', '--markdown');
+  assert.match(report.out, /Not compared, because of NaN or infinity: 64 values in 1 tensor\./);
+  assert.doesNotMatch(report.out, /0%|exact/);
+});
+
 test('the JSON report can be parsed, printed through npm or saved', async () => {
   await writeModel('good', 0.5);
   await writeModel('broken', NaN);
