@@ -11,7 +11,7 @@
     "dist"
   ],
   "engines": {
-    "node": ">=20.3"
+    "node": ">=22.18"
   },
   "keywords": [
     "safetensors",
@@ -29,7 +29,7 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run typecheck && vite build && npm run build:cli",
-    "build:cli": "esbuild src/node/cli.ts src/node/worker.ts --bundle --platform=node --format=esm --target=node20 --outdir=dist --out-extension:.js=.mjs",
+    "build:cli": "esbuild src/node/cli.ts src/node/worker.ts --bundle --platform=node --format=esm --target=node22 --outdir=dist --out-extension:.js=.mjs",
     "start": "node dist/cli.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@fontsource-variable/archivo": "^6.0.1",
-    "@types/node": "^26.6.12",
+    "@types/node": "^22.20.8",
     "esbuild": "^0.28.2",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"

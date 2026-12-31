@@ -19,7 +19,7 @@ No runtime dependencies, no account, no telemetry. Checkpoints are read in place
 
 ## Installation
 
-Requires [Node.js](https://nodejs.org) 20.3 or newer. Clone this repository, then run in its folder:
+Requires [Node.js](https://nodejs.org) 22.18 or newer. Clone this repository, then run in its folder:
 
 ```sh
 npm install    # installs the build tools and builds the app
@@ -165,7 +165,7 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 
 ```sh
 npm run dev      # dev server with live reload
-npm test         # needs Node.js 22.18 or newer
+npm test
 npm run build    # type check and production build
 ```
 

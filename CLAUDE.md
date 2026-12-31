@@ -25,7 +25,7 @@ Some existing code does not follow this yet. New code must.
 npm install                        # also builds the app
 npm run build                      # type check, then build dist/
 npm run typecheck
-npm test                           # all tests, needs Node.js 22.18 or newer
+npm test                           # all tests
 node --test test/core.test.ts      # one file
 npm start -- ~/models              # run the built app
 npm start -- check ./my-model      # print findings
