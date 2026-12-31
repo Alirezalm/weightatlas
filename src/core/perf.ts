@@ -48,10 +48,8 @@ export function modelShape(m: Model): Shape | string {
  * Parameters an engine keeps in memory. An output layer stored as a copy of a tied embedding is loaded once. Null when
  * the packing of some weights is unknown.
  */
-export function loadedParams(m: Model): number | null {
-  const s = modelShape(m);
-  return typeof s === 'string' ? m.params : s.dense + s.head + s.experts + s.resident.params;
-}
+export const loadedParams = (m: Model, s: Shape | string): number | null =>
+  typeof s === 'string' ? m.params : s.dense + s.head + s.experts + s.resident.params;
 
 export type Precision = 'stored' | 16 | 8 | 4;
 export interface Setup {

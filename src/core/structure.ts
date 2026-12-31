@@ -180,13 +180,3 @@ export function byLayer(m: Model, value: (t: Tensor) => number, log: boolean): n
   }
   return Array.from({ length: sum.length }, (_, i) => (weight[i] ? sum[i] / weight[i] : NaN));
 }
-
-/** Bytes per token of context for a standard key-value cache at 16 bits. */
-export function cachePerToken(config: Record<string, any> | null): number | null {
-  const c = config?.text_config ?? config,
-    layers = c?.num_hidden_layers ?? c?.n_layer,
-    heads = c?.num_attention_heads ?? c?.n_head,
-    hidden = c?.hidden_size ?? c?.n_embd;
-  if (!layers || !heads || !hidden || c.kv_lora_rank || c.is_decoder === false || /bert|vit|clip|t5/i.test(c.model_type ?? '')) return null;
-  return 2 * layers * (c.num_key_value_heads ?? heads) * (c.head_dim ?? hidden / heads) * 2;
-}

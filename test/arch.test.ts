@@ -117,7 +117,7 @@ test('a token reads neither vision towers nor embeddings, and copies and masks a
   ] as [string, number, number][]) {
     const s = await shapeOf(name);
     assert.deepEqual([s.dense + s.head, s.resident.params], [read, idle], name);
-    assert.equal(loadedParams(await published(name)), read + idle, name);
+    assert.equal(loadedParams(await published(name), s), read + idle, name);
   }
   assert.equal((await published('gpt2')).params, 137_022_720 - 12 * 1024 ** 2);
   assert.equal((await published('llama-7b')).params, 6_738_417_664 - 32 * 64);

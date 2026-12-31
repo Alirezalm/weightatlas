@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { contrast, insights, readParts, tensorCosts } from '../src/core/cost.ts';
+import { contrast, costFacts, insights, readParts, tensorCosts } from '../src/core/cost.ts';
 import { cacheBytes, estimate, modelShape, type Load, type Setup, type Shape } from '../src/core/perf.ts';
 import { published, SUPPORTED } from './models/load.ts';
 
@@ -78,7 +78,38 @@ test('contrast names the reason for a smaller cache', async () => {
   const s = await shapeOf('mistral-7b-instruct-v0.3'),
     wide = { ...s, kvHeads: 16, kvPerLayerToken: s.kvPerLayerToken * 2 },
     l: Load = { precision: 16, prompt: 200, output: 40, users: 1 };
-  assert.match(contrast(s, wide, 'A', 'B', hw, l)[0], /^A needs 2× less KV cache per token than B: 8 KV heads instead of 16\./);
+  assert.match(contrast(s, wide, 'A', 'B', hw, l)[0], /^A needs 2× less KV cache than B for 240 tokens: 8 KV heads instead of 16\./);
   assert.match(contrast(s, s, 'A', 'B', hw, l).join(' '), /about the same KV cache.*same throughput bound/);
   assert.match(contrast(s, wide, 'A', 'B', { ...hw, memory: 10 }, l).at(-1)!, /A and B do not fit/);
+});
+
+test('a sliding window makes the cache smaller, but only from its size on', async () => {
+  const gemma = await shapeOf('gemma-3-1b'),
+    qwen = await shapeOf('qwen3-0.6b'),
+    load = (prompt: number): Load => ({ precision: 'stored', prompt, output: 192, users: 1 }),
+    perToken = (s: Shape, prompt: number) =>
+      costFacts(null, load(prompt))
+        .find(f => f.label === 'KV cache per token')!
+        .get(s);
+  // 16-bit keys and values: 1 head of 256 in each layer of Gemma, 8 heads of 128 in each of the 28 layers of Qwen.
+  const inGemma = 2 * 256 * 2,
+    inQwen = 28 * 2 * 8 * 128 * 2;
+  assert.deepEqual([perToken(gemma, 300), perToken(gemma, 8000)], [26 * inGemma, ((22 * 512 + 4 * 8192) * inGemma) / 8192]);
+  assert.deepEqual([perToken(qwen, 300), perToken(qwen, 8000)], [inQwen, inQwen]);
+  const say = (prompt: number) => contrast(gemma, qwen, 'Gemma', 'Qwen', null, load(prompt))[0];
+  assert.equal(
+    say(300),
+    'Gemma needs 4.3× less KV cache than Qwen for 492 tokens: 1 KV head instead of 8 and 26 layers instead of 28. The same memory holds that many more requests of this length.',
+  );
+  assert.equal(
+    say(8000),
+    'Gemma needs 20.8× less KV cache than Qwen for 8,192 tokens: 1 KV head instead of 8, 26 layers instead of 28 and a window of 512 tokens in 22 layers. The same memory holds that many more requests of this length.',
+  );
+  // The window can be the only reason.
+  const full = { ...gemma, windows: gemma.windows.map(() => Infinity) };
+  assert.match(
+    contrast(full, gemma, 'A', 'B', null, load(8000))[0],
+    /^B needs 4\.8× less KV cache than A for 8,192 tokens: a window of 512 tokens in 22 layers\./,
+  );
+  assert.match(contrast(full, gemma, 'A', 'B', null, load(300))[0], /^Both need about the same KV cache for 492 tokens, 13\.1 MB\.$/);
 });

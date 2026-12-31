@@ -118,7 +118,6 @@ export function insights(s: Shape, hw: Setup, l: Load): string[] {
   return out.slice(0, 3);
 }
 
-export const cachePerToken = (s: Shape): number => s.layers * s.kvPerLayerToken;
 export const attentionKind = (s: Shape): string =>
   s.kvHeads === 1 && s.heads > 1 ? 'Multi-query' : s.kvHeads < s.heads ? 'Grouped-query' : 'Multi-head';
 
@@ -126,18 +125,25 @@ const times = (r: number) => `${Number(r.toPrecision(r < 10 ? 2 : 3))}×`;
 /** What sets two designs apart, in sentences. `a` and `b` are the names to use. */
 export function contrast(a: Shape, b: Shape, na: string, nb: string, hw: Setup | null, l: Load): string[] {
   const out: string[] = [],
-    ka = cachePerToken(a),
-    kb = cachePerToken(b);
+    tokens = l.prompt + l.output,
+    length = `${tokens.toLocaleString('en-US')} tokens`,
+    ka = cacheBytes(a, tokens),
+    kb = cacheBytes(b, tokens);
   if (Math.max(ka / kb, kb / ka) >= 1.1) {
     const [few, many, name, other] = ka < kb ? [a, b, na, nb] : [b, a, nb, na],
-      why: string[] = [];
+      why: string[] = [],
+      /** Tokens that a layer keeps, on average. */
+      kept = (s: Shape) => cacheBytes(s, tokens) / s.kvPerLayerToken / s.layers,
+      windows = few.windows.filter(w => w < tokens);
     if (few.kvHeads < many.kvHeads) why.push(`${plural(few.kvHeads, 'KV head')} instead of ${many.kvHeads}`);
     if (few.headDim < many.headDim) why.push(`head dim ${few.headDim} instead of ${many.headDim}`);
     if (few.layers < many.layers) why.push(`${few.layers} layers instead of ${many.layers}`);
+    if (kept(few) < kept(many)) why.push(`a window of ${windows[0].toLocaleString('en-US')} tokens in ${plural(windows.length, 'layer')}`);
+    const last = why.pop();
     out.push(
-      `${name} needs ${times(Math.max(ka, kb) / Math.min(ka, kb))} less KV cache per token than ${other}: ${why.join(', ').replace(/, ([^,]*)$/, ' and $1')}. The same memory holds that many more tokens.`,
+      `${name} needs ${times(Math.max(ka, kb) / Math.min(ka, kb))} less KV cache than ${other} for ${length}: ${why.length ? `${why.join(', ')} and ` : ''}${last}. The same memory holds that many more requests of this length.`,
     );
-  } else out.push(`Both need about the same KV cache per token, ${bytes(ka)}.`);
+  } else out.push(`Both need about the same KV cache for ${length}, ${bytes(ka)}.`);
   for (const [s, n, o, on] of [
     [a, na, b, nb],
     [b, nb, a, na],
@@ -176,16 +182,13 @@ export interface Fact {
 }
 export function costFacts(hw: Setup | null, l: Load): Fact[] {
   const e = (f: (x: ReturnType<typeof estimate>) => number | null) => (s: Shape) => (hw ? f(estimate(s, hw, l)) : null),
-    any = { bandwidth: 1, flops: 1, memory: 1, usable: 1 };
+    any = { bandwidth: 1, flops: 1, memory: 1, usable: 1 },
+    tokens = l.prompt + l.output;
   return [
     { label: 'Weight memory', get: s => weightBytes(s, l.precision), format: bytes },
-    { label: 'KV cache per token', get: cachePerToken, format: bytes },
-    {
-      label: 'KV cache per request',
-      get: s => cacheBytes(s, l.prompt + l.output),
-      format: bytes,
-      note: `${count(l.prompt + l.output)} tokens`,
-    },
+    // With a sliding window, further tokens need less than the first ones.
+    { label: 'KV cache per token', get: s => cacheBytes(s, tokens) / tokens, format: bytes, note: `average over ${count(tokens)} tokens` },
+    { label: 'KV cache per request', get: s => cacheBytes(s, tokens), format: bytes, note: `${count(tokens)} tokens` },
     { label: 'Memory traffic per decode step', get: s => estimate(s, any, l).bytesPerStep, format: bytes, note: `concurrency ${l.users}` },
     {
       label: 'FLOPs per decode step',

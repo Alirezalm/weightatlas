@@ -416,7 +416,7 @@ test('demo: planted problems are found, and the merged adapter shows as rank 4',
 });
 
 test('structure follows the data flow and keeps the residual stream vertical', async () => {
-  const { structure, componentOf, flowRank, transposed, magnitudeQuantiles, cachePerToken } = await import('../src/core/structure.ts');
+  const { structure, componentOf, flowRank, transposed, magnitudeQuantiles } = await import('../src/core/structure.ts');
   const order = (r: string[]) => [...r].sort((a, b) => flowRank(a) - flowRank(b));
   const llama = [
     'input_layernorm.weight',
@@ -474,9 +474,4 @@ test('structure follows the data flow and keeps the residual stream vertical', a
   const q = magnitudeQuantiles([{ exponents, absMax: 3.5 } as any], [0.5, 1])!;
   assert.equal(q[0], 2);
   assert.equal(q[1], 3.5);
-  assert.equal(
-    cachePerToken({ num_hidden_layers: 28, num_attention_heads: 16, num_key_value_heads: 8, head_dim: 128, hidden_size: 1024 }),
-    2 * 28 * 8 * 128 * 2,
-  );
-  assert.equal(cachePerToken({ model_type: 'bert', num_hidden_layers: 6, num_attention_heads: 12, hidden_size: 384 }), null);
 });

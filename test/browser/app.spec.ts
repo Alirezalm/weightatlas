@@ -157,3 +157,27 @@ test('a model that is not supported has no speed limit, and the reason is shown'
   await page.getByLabel('Weights').selectOption({ label: 'known' });
   await expect(result).toContainText('tokens/s');
 });
+
+test('the side panel counts the cache like the estimate, and does not guess it for other models', async ({ page, serve }) => {
+  const s = await serve(async folder => {
+    await writeLlama(join(folder, 'full'), { max_position_embeddings: 8192 });
+    await writeLlama(join(folder, 'window'), { model_type: 'mistral', num_key_value_heads: 2, sliding_window: 512 });
+    await writeLlama(join(folder, 'other'), { model_type: 'mystery' });
+    return [folder];
+  });
+  await page.goto(s.link);
+  const details = page.getByLabel('Details');
+  // 2 heads of 16 for keys and for values, 2 bytes each: 128 bytes per token in the only layer.
+  for (const [name, cache] of [
+    ['full', '1.05 MB'],
+    ['window', '65.5 KB'],
+  ]) {
+    await model(page, name).click();
+    await expect(details).toContainText('8,192 tokens');
+    await expect(details).toContainText(`KV cache${cache}`);
+    await page.getByRole('button', { name: 'All models' }).click();
+  }
+  await model(page, 'other').click();
+  await expect(details).toContainText('No estimate of the KV cache. The architecture mystery is not supported.');
+  await expect(details.getByLabel('Context length')).toHaveCount(0);
+});

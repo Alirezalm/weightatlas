@@ -2,16 +2,17 @@
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
 import { cells, type Tensor } from '../core/model.ts';
-import { loadedParams } from '../core/perf.ts';
+import { cacheBytes, loadedParams, type Shape } from '../core/perf.ts';
 import { byChange } from '../core/report.ts';
 import { identical } from '../core/scan.ts';
 import { MAX_SIDE, type Spectrum } from '../core/spectrum.ts';
-import { cachePerToken, COMPONENTS, componentOf } from '../core/structure.ts';
+import { COMPONENTS, componentOf } from '../core/structure.ts';
 import { app } from './app.ts';
 import { componentColor, css, DTYPES, dtypeColor, dtypeLabel } from './color.ts';
 import { exponents, histogram, lineChart, spectrumChart, standing } from './charts.ts';
 import { h, icon, rows } from './dom.ts';
 import { seg } from './rail.ts';
+import { shapeNow } from './scenario.ts';
 
 const section = (title: string, ...body: (Node | string | null | false)[]) => h('section', {}, h('h3', {}, title), ...body);
 const note = (s: string) => h('p', { class: 'muted' }, s);
@@ -164,8 +165,9 @@ function modelPanel(): Node[] {
         ),
       ),
     );
-  const loaded = loadedParams(m);
-  if (loaded !== null) out.push(memory(loaded, m.params!, cachePerToken(m.config), conf?.max_position_embeddings));
+  const s = shapeNow(m),
+    loaded = loadedParams(m, s);
+  if (loaded !== null) out.push(memory(loaded, m.params!, s));
   const order = DTYPES.filter(d => types.has(d.label));
   out.push(
     section(
@@ -197,13 +199,15 @@ function modelPanel(): Node[] {
   return out;
 }
 
-/** Weights plus key-value cache for a chosen precision and context length. */
-function memory(params: number, stored: number, perToken: number | null, limit: unknown): HTMLElement {
-  const max = typeof limit === 'number' ? Math.max(10, Math.min(20, Math.ceil(Math.log2(limit)))) : 17;
+/** Weights plus key-value cache for a chosen precision and context length. Without a shape, only the weights are known. */
+function memory(params: number, stored: number, s: Shape | string): HTMLElement {
+  const limit = typeof s === 'string' ? Infinity : s.maxContext,
+    max = Math.max(7, Math.min(20, Math.ceil(Math.log2(limit)))),
+    short = typeof s === 'string' ? [] : s.windows.filter(Number.isFinite);
   const result = h('div', { class: 'memory' });
   const slider = h('input', {
     type: 'range',
-    min: '10',
+    min: '7',
     max: String(max),
     step: '1',
     value: Math.min(plan.context, max),
@@ -215,18 +219,13 @@ function memory(params: number, stored: number, perToken: number | null, limit: 
   });
   const ctx = h('span', { class: 'num' });
   const draw = () => {
-    const tokens = Math.min(2 ** Number(slider.value), typeof limit === 'number' ? limit : Infinity),
+    const tokens = Math.min(2 ** Number(slider.value), limit),
       w = (params * Number(plan.bits)) / 8,
-      kv = perToken ? perToken * tokens : 0;
+      kv = typeof s === 'string' ? 0 : cacheBytes(s, tokens);
     ctx.textContent = `${tokens.toLocaleString('en-US')} tokens`;
     result.replaceChildren(
-      h(
-        'div',
-        { class: 'mem-total' },
-        h('b', {}, bytes(w + kv)),
-        h('span', { class: 'muted' }, perToken ? 'weights + KV cache' : 'weights'),
-      ),
-      ...(perToken
+      h('div', { class: 'mem-total' }, h('b', {}, bytes(w + kv)), h('span', { class: 'muted' }, kv ? 'weights + KV cache' : 'weights')),
+      ...(kv
         ? [
             h(
               'div',
@@ -267,12 +266,14 @@ function memory(params: number, stored: number, perToken: number | null, limit: 
   return section(
     'Inference memory',
     bits,
-    perToken ? h('label', { class: 'slider' }, h('span', {}, 'Context length', ctx), slider) : null,
+    typeof s === 'string' ? null : h('label', { class: 'slider' }, h('span', {}, 'Context length', ctx), slider),
     result,
     note(
-      perToken
-        ? 'One sequence, FP16 KV cache at every layer. Excludes quantization scales, activations and runtime overhead.'
-        : 'Weights only. Excludes quantization scales, activations and runtime overhead.',
+      `${
+        typeof s === 'string'
+          ? `No estimate of the KV cache. ${s}`
+          : `One sequence, FP16 KV cache.${short.length ? ` ${short.length} of ${s.layers} layers keep only the last ${short[0].toLocaleString('en-US')} tokens.` : ''}`
+      } Excludes quantization scales, activations and runtime overhead.`,
     ),
     params < stored ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,
   );

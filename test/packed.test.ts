@@ -89,7 +89,7 @@ test('without a known packing the number of weights is unknown, and so is the sp
         change?.(p);
       }),
       t = m.byName.get(weight!)!;
-    assert.deepEqual([t.params, t.kind, t.dtype, m.params, loadedParams(m)], [null, 'opaque', 'packed', null, null], name);
+    assert.deepEqual([t.params, t.kind, t.dtype, m.params, loadedParams(m, modelShape(m))], [null, 'opaque', 'packed', null, null], name);
     // Its size is known all the same.
     assert.ok(t.bytes > 1e5 && m.bytes > t.bytes, name);
     assert.match(modelShape(m) as string, /^The number of weights in \S+ is unknown, because the way they are packed is not supported\.$/);
