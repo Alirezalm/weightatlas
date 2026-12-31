@@ -36,6 +36,9 @@ export const test = base.extend<{ serve: typeof serve }>({
 export const tab = (page: Page, name: string) => page.locator('.tabs').getByRole('button', { name });
 export const section = (page: Page, name: string) => page.getByRole('navigation', { name: 'Sections' }).getByRole('button', { name });
 
+/** Scanning the demo model takes a second here, but slow machines that do other work too can need much longer. */
+const SCAN = { timeout: 45_000 };
+
 /** The app that `playwright.config.ts` has started, without any models. */
 export const openApp = (page: Page) => page.goto(process.env.APP_LINK!);
 
@@ -44,14 +47,14 @@ export async function openDemo(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Load demo model' }).click();
   await expect(page).toHaveTitle('demo-base · Weight Atlas');
   // The badge counts critical findings and warnings, so it reaches 3 only when the scan has found all planted defects.
-  await expect(page.locator('[data-view=findings] .badge')).toHaveText('3');
-  await expect(page.getByRole('status')).toBeHidden();
+  await expect(page.locator('[data-view=findings] .badge')).toHaveText('3', SCAN);
+  await expect(page.getByRole('status')).toBeHidden(SCAN);
 }
 
 export async function compareWithTuned(page: Page): Promise<void> {
   await page.getByLabel('Compare with').selectOption({ label: 'demo-finetuned (49.3 MB)' });
-  await expect(page.getByLabel('Color by').locator('option', { hasText: 'Relative change' })).toHaveCount(1);
-  await expect(page.getByRole('status')).toBeHidden();
+  await expect(page.getByLabel('Color by').locator('option', { hasText: 'Relative change' })).toHaveCount(1, SCAN);
+  await expect(page.getByRole('status')).toBeHidden(SCAN);
 }
 
 export const GPU: Gpu = { index: 0, name: 'Test GPU', vendor: 'nvidia', memory: 80e9, spec: null };
