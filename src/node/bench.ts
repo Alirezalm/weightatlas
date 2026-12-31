@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { cpus, homedir, hostname, platform, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { bytes } from '../core/format.ts';
 import {
@@ -93,7 +93,7 @@ for _ in 1...3 {
 
 const TORCH = `
 import time, torch
-assert torch.cuda.is_available(), "PyTorch cannot use the GPU"
+if not torch.cuda.is_available(): raise SystemExit("PyTorch cannot use the GPU")
 # Prints the operations, the bytes, and the seconds of each run. The first run pays for setup and rising clocks, so it is left out.
 def run(kernel, ops, size, f, n, repeat=1):
     t = []
@@ -104,7 +104,7 @@ def run(kernel, ops, size, f, n, repeat=1):
     print("run", kernel, ops, size, *t[1:], flush=True)
 def measure(dev):
     free, _ = torch.cuda.mem_get_info(dev)
-    assert free > 3e9, "Less than 3 GB of its memory is free. Stop the server that uses it and measure again."
+    if free < 3e9: raise Exception("Less than 3 GB of its memory is free. Stop the server that uses it and measure again.")
     n, k, N = int(min(4e9, free * 0.3)) // 4, 8192, 16384
     # Before Ampere, GPUs only emulate BF16, and vLLM uses FP16 there.
     half = torch.bfloat16 if torch.cuda.get_device_capability(dev)[0] >= 8 else torch.float16
@@ -213,6 +213,18 @@ async function busyNow(gpus: Gpu[]): Promise<Map<number, GpuBench['busy']>> {
   );
 }
 
+/** Measures these GPUs with PyTorch. `dir` is an empty folder that only this user can write to. */
+export async function torchBench(gpus: Gpu[], dir: string): Promise<string> {
+  const src = join(dir, 'bench.py'),
+    given = process.env.WEIGHTATLAS_PYTHON ?? 'python3',
+    python = given.includes('/') ? resolve(given) : given,
+    // PyTorch numbers the GPUs in the order of this list. The indices of nvidia-smi only mean the same with this device order.
+    only = `CUDA_VISIBLE_DEVICES=${gpus.map(g => g.uuid ?? g.index)}`;
+  await writeFile(src, TORCH);
+  // PyTorch can be on PYTHONPATH. An empty entry in it means the current folder, and Python would run what a model contains.
+  return run('env', ['CUDA_DEVICE_ORDER=PCI_BUS_ID', only, python, src], 120000 + 30000 * gpus.length, dir);
+}
+
 export async function runBench(m: Machine, file: string | null): Promise<Bench> {
   const notes: string[] = [],
     out: Bench = { at: Date.now(), software: gpuSoftware(m), gpus: [], notes },
@@ -258,12 +270,7 @@ export async function runBench(m: Machine, file: string | null): Promise<Bench> 
       seen = allowed.filter(g => !split.includes(g));
     out.gpus.push(...split.map(g => ({ index: g.index, problem: 'It is split into instances (MIG), which are not supported.' })));
     if (seen.length) {
-      const src = join(dir, 'bench.py'),
-        python = process.env.WEIGHTATLAS_PYTHON ?? 'python3';
-      await writeFile(src, TORCH);
-      // PyTorch numbers the GPUs in the order of this list. The indices of nvidia-smi only mean the same with this device order.
-      const only = `CUDA_VISIBLE_DEVICES=${seen.map(g => g.uuid ?? g.index)}`;
-      await run('env', ['CUDA_DEVICE_ORDER=PCI_BUS_ID', only, python, '-I', src], 120000 + 30000 * seen.length)
+      await torchBench(seen, dir)
         .then(s => add(seen, parseBench(s).gpus))
         .catch(e =>
           /No module named 'torch'|No such file/.test(e.message)

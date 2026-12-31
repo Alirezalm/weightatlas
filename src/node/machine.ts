@@ -21,9 +21,9 @@ import {
   type Nic,
 } from '../core/hardware.ts';
 
-export const run = (cmd: string, args: string[], timeout = 8000): Promise<string> =>
+export const run = (cmd: string, args: string[], timeout = 8000, cwd?: string): Promise<string> =>
   new Promise((ok, no) => {
-    execFile(cmd, args, { timeout, maxBuffer: 1 << 24, env: { ...process.env, LC_ALL: 'C' } }, (e, out, err) =>
+    execFile(cmd, args, { timeout, cwd, maxBuffer: 1 << 24, env: { ...process.env, LC_ALL: 'C' } }, (e, out, err) =>
       e ? no(Object.assign(new Error(String(err || out || e.message).trim()), { code: e.code })) : ok(out),
     );
   });

@@ -1,6 +1,7 @@
 /** The benchmark: what its programs print, what follows from that, and where the result is kept. */
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ import {
   type Machine,
   type Measured,
 } from '../src/core/hardware.ts';
-import { allowedGpus, linuxDisk, loadBench, renewBench, runBench, saveBench } from '../src/node/bench.ts';
+import { allowedGpus, linuxDisk, loadBench, renewBench, runBench, saveBench, torchBench } from '../src/node/bench.ts';
 import { readMachine } from '../src/node/machine.ts';
 import { makeServer } from '../src/node/server.ts';
 
@@ -188,6 +189,39 @@ test('CUDA_VISIBLE_DEVICES decides which GPUs may be measured', () => {
   assert.deepEqual([index('2,0'), index(' 1 '), index('GPU-111')], [[2, 0], [1], [1]]);
   // CUDA ignores everything after the first entry that it does not know, and an empty list hides all GPUs.
   assert.deepEqual([index('1,7,0'), index('-1'), index(''), index('NoDevFiles')], [[1], [], [], []]);
+});
+
+const noPython = spawnSync('python3', ['--version']).status === 0 ? false : 'needs python3';
+test('the benchmark finds PyTorch where the user has it, and runs no code from the current folder', { skip: noPython }, async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'wa-')),
+    [model, own] = ['model', 'own'].map(x => join(folder, x)),
+    before = process.cwd(),
+    measure = async () => parseBench(await torchBench([gpu(0), gpu(1), gpu(2)], own)).gpus;
+  await mkdir(model);
+  await mkdir(own);
+  // An empty entry is common, and means the current folder. Downloaded models can contain anything.
+  await writeFile(join(model, 'torch.py'), 'raise SystemExit("ran code from the model")');
+  process.chdir(model);
+  process.env.PYTHONPATH = `:${join(fixtures, 'packages')}`;
+  try {
+    const gpus = await measure();
+    assert.ok(gpus[0].bandwidth && gpus[0].flops && gpus[2].bandwidth);
+    assert.match(gpus[1].problem!, /^Less than 3 GB of its memory is free/);
+    // The user can set this for all programs. Python then skips every assert.
+    process.env.PYTHONOPTIMIZE = '1';
+    assert.match((await measure())[1].problem!, /^Less than 3 GB of its memory is free/);
+    process.env.FAKE_NO_GPU = '1';
+    await assert.rejects(measure(), /^Error: PyTorch cannot use the GPU$/);
+    delete process.env.FAKE_NO_GPU;
+    // The path of the interpreter can start at the current folder.
+    await writeFile(join(model, 'python'), `#!/bin/sh\nexec python3 "$@"`, { mode: 0o755 });
+    process.env.WEIGHTATLAS_PYTHON = './python';
+    assert.ok((await measure())[0].bandwidth);
+  } finally {
+    process.chdir(before);
+    for (const name of ['PYTHONPATH', 'PYTHONOPTIMIZE', 'FAKE_NO_GPU', 'WEIGHTATLAS_PYTHON']) delete process.env[name];
+    await rm(folder, { recursive: true });
+  }
 });
 
 test('every GPU is measured on its own', async () => {
