@@ -161,7 +161,7 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 - **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
 - **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
 - **Quantiles** in the Layers view come from exponent histograms, interpolated within each power of two.
-- **Singular values** are available for matrices whose short side is at most 2048. For very long matrices the long side is sampled, and the result says so.
+- **Singular values** use every value of the matrix. They are available when the short side is at most 2048 and no value is NaN or infinity. A large embedding table can take a few minutes. The noise edge is the largest singular value that random noise of the same size and variance would have.
 
 </details>
 

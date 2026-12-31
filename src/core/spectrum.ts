@@ -1,10 +1,11 @@
 /** Singular values of a tensor (or of the change between two), via the Gram matrix of its short side. */
+import { plural } from './format.ts';
 import type { TensorRef } from './model.ts';
 import { readRows, rowsPerChunk } from './reader.ts';
 
 export const MAX_SIDE = 2048;
-/** Multiply-adds allowed for the Gram matrix; beyond this the long side is sampled. */
-const BUDGET = 6e9;
+/** Values held in memory at once. */
+const BLOCK = 1 << 25;
 
 export interface Spectrum {
   /** Descending. */
@@ -18,70 +19,48 @@ export interface Spectrum {
   /** Largest singular value expected from random noise of the same size and variance. */
   noiseEdge: number;
   aboveNoise: number;
-  /** Fraction of the long side that was read; below 1 the result is an estimate. */
-  sampled: number;
 }
 
-export async function computeSpectrum(a: TensorRef, b: TensorRef | null): Promise<Spectrum> {
+/** Reads every value. A sample of the long side would have another noise edge and other ranks than the whole matrix. */
+export async function computeSpectrum(a: TensorRef, b: TensorRef | null, block = BLOCK): Promise<Spectrum> {
   const { rows, cols } = a,
     n = Math.min(rows, cols),
-    long = Math.max(rows, cols);
+    long = Math.max(rows, cols),
+    tall = rows >= cols,
+    step = rowsPerChunk(cols);
   if (n > MAX_SIDE) throw new Error(`Spectrum supports matrices whose short side is at most ${MAX_SIDE}`);
-  const m = Math.min(long, Math.max(n, Math.floor(BUDGET / ((n * n) / 2))));
-  const tall = rows >= cols;
-  const pick = (i: number) => Math.floor((i * long) / m);
-  const vec = new Float32Array(n * m); // n vectors of length m, one per short-side index
-
-  const step = rowsPerChunk(cols);
-  let next = 0;
-  for (let r0 = 0; r0 < rows; r0 += step) {
-    const r1 = Math.min(rows, r0 + step);
-    if (tall && (next >= m || pick(next) >= r1)) continue;
-    const [x, y] = await Promise.all([readRows(a, r0, r1), b ? readRows(b, r0, r1) : null]);
-    const at = (i: number) => {
-      const v = y ? x[i] - y[i] : x[i];
-      return v - v === 0 ? v : 0;
-    };
-    if (tall) {
-      for (; next < m && pick(next) < r1; next++) {
-        const src = (pick(next) - r0) * cols;
-        for (let c = 0; c < n; c++) vec[c * m + next] = at(src + c);
-      }
-    } else {
-      for (let r = r0; r < r1; r++) for (let j = 0; j < m; j++) vec[r * m + j] = at((r - r0) * cols + pick(j));
-    }
-  }
-
-  const g = new Float64Array(n * n),
-    BLOCK = 1024;
-  for (let k0 = 0; k0 < m; k0 += BLOCK) {
-    const k1 = Math.min(m, k0 + BLOCK),
-      k4 = k0 + ((k1 - k0) & ~3);
-    for (let i = 0; i < n; i++) {
-      for (let j = 0; j <= i; j++) {
-        let p = i * m + k0,
-          q = j * m + k0,
-          s0 = 0,
-          s1 = 0,
-          s2 = 0,
-          s3 = 0,
-          k = k0;
-        for (; k < k4; k += 4, p += 4, q += 4) {
-          s0 += vec[p] * vec[q];
-          s1 += vec[p + 1] * vec[q + 1];
-          s2 += vec[p + 2] * vec[q + 2];
-          s3 += vec[p + 3] * vec[q + 3];
+  // One vector for each index of the short side, holding a part of the long side. Files store whole rows, so a wide
+  // matrix that is larger than a block is read again for each part.
+  const most = Math.max(1, Math.floor(block / n)),
+    size = Math.min(long, tall ? Math.min(step, most) : most),
+    side = Math.ceil(n / 4) * 4, // Rows of zeros at the end, because the products are made four rows at a time.
+    vec = new Float32Array(side * size),
+    products = new Float64Array(side * side);
+  let bad = 0;
+  for (let from = 0; from < long; from += size) {
+    const to = Math.min(long, from + size),
+      [first, last] = tall ? [from, to] : [0, rows];
+    if (to - from < size) vec.fill(0);
+    for (let r0 = first; r0 < last; r0 += step) {
+      const r1 = Math.min(last, r0 + step),
+        [x, y] = await Promise.all([readRows(a, r0, r1), b ? readRows(b, r0, r1) : null]);
+      for (let r = r0; r < r1; r++) {
+        const row = (r - r0) * cols;
+        for (let c = tall ? 0 : from; c < (tall ? cols : to); c++) {
+          const v = y ? x[row + c] - y[row + c] : x[row + c];
+          if (v - v !== 0) bad++;
+          vec[tall ? c * size + r - from : r * size + c - from] = v;
         }
-        for (; k < k1; k++, p++, q++) s0 += vec[p] * vec[q];
-        g[i * n + j] += s0 + s1 + s2 + s3;
       }
     }
+    addProducts(products, vec, side, size);
   }
-  for (let i = 0; i < n; i++) for (let j = 0; j < i; j++) g[j * n + i] = g[i * n + j];
+  if (bad) throw new Error(`${plural(bad, 'value')} ${bad > 1 ? 'are' : 'is'} NaN or infinity, so the matrix has no singular values`);
+  const g = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) g[i * n + j] = g[j * n + i] = products[i * side + j];
 
-  const scale = long / m;
   const eig = symmetricEigenvalues(g, n).sort().reverse();
-  const values = Float64Array.from(eig, v => Math.sqrt(Math.max(0, v) * scale));
+  const values = Float64Array.from(eig, v => Math.sqrt(Math.max(0, v)));
   const energy = values.reduce((s, v) => s + v * v, 0);
   let entropy = 0,
     cum = 0,
@@ -102,8 +81,60 @@ export async function computeSpectrum(a: TensorRef, b: TensorRef | null): Promis
     rank90,
     noiseEdge,
     aboveNoise: values.filter(v => v > noiseEdge * 1.02).length,
-    sampled: m / long,
   };
+}
+
+/**
+ * Adds the dot products of `n` vectors with `size` values each to the lower triangle of `sum`. Two vectors against four
+ * at a time reuse the values that were loaded, which is twice as fast as one pair at a time. `n` is a multiple of four.
+ */
+function addProducts(sum: Float64Array, vec: Float32Array, n: number, size: number): void {
+  const PART = 1024; // values of a vector that fit into the processor cache together with all others
+  for (let k = 0; k < size; k += PART) {
+    const length = Math.min(PART, size - k);
+    for (let i = 0; i < n; i += 2)
+      for (let j = 0; j <= i + 1; j += 4) {
+        let p = i * size + k,
+          q = p + size,
+          a = j * size + k,
+          b = a + size,
+          c = b + size,
+          d = c + size;
+        let p0 = 0,
+          p1 = 0,
+          p2 = 0,
+          p3 = 0,
+          q0 = 0,
+          q1 = 0,
+          q2 = 0,
+          q3 = 0;
+        for (const end = p + length; p < end; p++, q++, a++, b++, c++, d++) {
+          const x = vec[p],
+            y = vec[q],
+            va = vec[a],
+            vb = vec[b],
+            vc = vec[c],
+            vd = vec[d];
+          p0 += x * va;
+          p1 += x * vb;
+          p2 += x * vc;
+          p3 += x * vd;
+          q0 += y * va;
+          q1 += y * vb;
+          q2 += y * vc;
+          q3 += y * vd;
+        }
+        const at = i * n + j;
+        sum[at] += p0;
+        sum[at + 1] += p1;
+        sum[at + 2] += p2;
+        sum[at + 3] += p3;
+        sum[at + n] += q0;
+        sum[at + n + 1] += q1;
+        sum[at + n + 2] += q2;
+        sum[at + n + 3] += q3;
+      }
+  }
 }
 
 /** Householder tridiagonalisation then implicit QL. Destroys `a` (row-major, symmetric). */

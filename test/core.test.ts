@@ -46,6 +46,13 @@ const open = (data: Uint8Array, config?: object): Promise<Model> =>
       ...(config ? [{ path: 'm/config.json', desc: blob(new TextEncoder().encode(JSON.stringify(config)), 'config.json') }] : []),
     ])[0],
   );
+/** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
+const seeded = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+};
 const f32 = (shape: number[], data: number[]) => open(encodeSafetensors([{ name: 'x', shape, data: Float32Array.from(data) }]));
 
 test('decodes every small float format', () => {
@@ -278,6 +285,55 @@ test('eigenvalues and spectrum', async () => {
     assert.equal(s.values.length, 40);
     assert.ok(s.values[1] > 1 && s.values[2] < 1e-2, `${s.values.slice(0, 4)}`);
   }
+});
+
+test('pure noise has no direction above the noise edge, however long the matrix is', async () => {
+  const rows = 1024,
+    cols = 12288,
+    rand = seeded(3),
+    x = Float32Array.from({ length: rows * cols }, () => 2 * rand() - 1),
+    s = await computeSpectrum((await open(encodeSafetensors([{ name: 'x', shape: [rows, cols], data: x }]))).tensors[0].ref, null);
+  assert.equal(s.aboveNoise, 0);
+  // Uniform values in [-1, 1] have a standard deviation of 1/√3. Theory puts the largest singular value at σ(√rows + √cols).
+  near(s.noiseEdge, (32 + Math.sqrt(12288)) / Math.sqrt(3), 1e-3);
+  near(s.values[0], s.noiseEdge, 0.01);
+  // Every value counts: the squares of the singular values add up to the squares of the matrix.
+  near(
+    s.values.reduce((a, v) => a + v * v, 0),
+    x.reduce((a, v) => a + v * v, 0),
+    1e-9,
+  );
+});
+
+test('singular values do not depend on orientation or on how the matrix is read', async () => {
+  const rows = 70,
+    cols = 45,
+    rand = seeded(5),
+    x = Float32Array.from({ length: rows * cols }, () => rand() - 0.3),
+    turned = Float32Array.from({ length: rows * cols }, (_, i) => x[(i % rows) * cols + Math.floor(i / rows)]);
+  const ref = async (shape: number[], data: Float32Array) => (await open(encodeSafetensors([{ name: 'x', shape, data }]))).tensors[0].ref;
+  const tall = await ref([rows, cols], x),
+    wide = await ref([cols, rows], turned),
+    expected = (await computeSpectrum(tall, null)).values;
+  assert.equal(expected.length, cols);
+  for (const [name, m, block] of [
+    ['wide', wide, undefined],
+    ['wide, in blocks of 7 columns', wide, 7 * cols],
+    ['tall, in blocks of 9 rows', tall, 9 * cols],
+  ] as const)
+    (await computeSpectrum(m, null, block)).values.forEach((v, i) => {
+      assert.ok(Math.abs(v - expected[i]) < 1e-9 * expected[0], `${name}, value ${i}: ${v} is not ${expected[i]}`);
+    });
+});
+
+test('a matrix with NaN or infinity has no singular values', async () => {
+  const x = Array.from({ length: 80 }, (_, i) => Math.sin(i));
+  x[13] = NaN;
+  x[14] = -Infinity;
+  await assert.rejects(
+    f32([8, 10], x).then(m => computeSpectrum(m.tensors[0].ref, null)),
+    /2 values are NaN or infinity/,
+  );
 });
 
 test('demo: planted problems are found, and the merged adapter shows as rank 4', async () => {

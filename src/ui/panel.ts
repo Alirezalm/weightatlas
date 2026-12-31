@@ -493,7 +493,6 @@ function spectrumSection(t: Tensor): HTMLElement {
           ['Above noise edge', String(s.aboveNoise)],
           ['Largest singular value', num(s.values[0])],
         ]),
-        s.sampled < 1 ? note(`Estimated from ${pct(s.sampled)} of the long side.`) : null,
       );
     return h(
       'button',
@@ -519,6 +518,8 @@ function spectrumSection(t: Tensor): HTMLElement {
     note(
       other ? 'A low-rank delta is the signature of a merged LoRA adapter.' : 'Singular value spectrum and effective rank of the matrix.',
     ),
+    // The number of multiplications, which takes 10 seconds or more.
+    (t.params * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
     h('div', { class: 'buttons' }, block('W', null), other && changed !== 0 ? block('ΔW', other) : null),
   );
 }

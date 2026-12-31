@@ -61,6 +61,25 @@ test('looking inside a tensor', async ({ page }) => {
   await expect(heatmap).toBeHidden();
 });
 
+test('singular values of a matrix', async ({ page }) => {
+  await openDemo(page);
+  await compareWithTuned(page);
+  const select = async (tensor: string) => {
+      await page.getByLabel('Filter tensors').fill(tensor);
+      await page.getByLabel('Filter tensors').press('Enter');
+    },
+    details = page.getByLabel('Details');
+  // The demo adapter adds four directions to this matrix, and nothing else.
+  await select(Q8);
+  await details.getByRole('button', { name: 'Compute SVD of ΔW' }).click();
+  await expect(details).toContainText('Rank for 90% energy4 of 256');
+  await expect(details).toContainText('Above noise edge4');
+
+  await select('model.layers.7.self_attn.v_proj.weight');
+  await details.getByRole('button', { name: 'Compute SVD of W', exact: true }).click();
+  await expect(details).toContainText('16 values are NaN or infinity, so the matrix has no singular values');
+});
+
 test('every section', async ({ page }) => {
   await openDemo(page);
   const title = page.getByRole('heading', { level: 1 });
