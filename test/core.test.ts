@@ -69,6 +69,18 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
   );
 });
 
+test('a config that cannot be read says why, and only broken JSON is called invalid', async () => {
+  const weights = blob(raw({ a: { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) } })),
+    issues = async (text: string, size = text.length) => {
+      const config = { ...blob(new TextEncoder().encode(text), 'config.json'), size };
+      return (await loadModel(groupModels([weights, config].map(desc => ({ path: `m/${desc.name}`, desc })))[0])).issues;
+    };
+  assert.deepEqual(await issues('{}'), []);
+  assert.deepEqual(await issues('{'), ['config.json is not valid JSON']);
+  // It was replaced by a shorter one after the folder was listed.
+  assert.deepEqual(await issues('{}', 5), ['config.json: wanted 5 bytes at 0, got 2 (file truncated or changed)']);
+});
+
 test('an index is out of date, but nothing is missing, if every tensor is in another file', async () => {
   const x = { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) },
     problems = async (weight_map: Record<string, string>) => {

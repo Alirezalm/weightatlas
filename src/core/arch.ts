@@ -248,7 +248,8 @@ export function architecture(m: Model): Architecture | string {
 }
 
 function fit(m: Model): Architecture | string {
-  if (!m.config) return 'There is no config.json next to the weights.';
+  if (!m.config)
+    return m.entry.config ? 'config.json could not be read.' : 'config.json was not found. Put it next to the weights and open the folder.';
   for (const t of m.tensors)
     if (t.params === null) return `The number of weights in ${t.name} is unknown, because the way they are packed is not supported.`;
   const type: unknown = m.config.model_type;

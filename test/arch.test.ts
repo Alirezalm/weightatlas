@@ -208,7 +208,12 @@ test('a model that does not fit an architecture exactly has no estimate, and the
   ] as [string, Change | null, string][])
     assert.equal(await reason(name, change ?? undefined), expected);
   const m = await published(LLAMA);
-  assert.equal(modelShape({ ...m, config: null }), 'There is no config.json next to the weights.');
+  assert.equal(
+    modelShape({ ...m, config: null, entry: { ...m.entry, config: undefined } }),
+    'config.json was not found. Put it next to the weights and open the folder.',
+  );
+  // The file exists, but it cannot be read.
+  assert.equal(modelShape({ ...m, config: null }), 'config.json could not be read.');
   // Missing files explain what is missing. Nobody knows what else is in them, even if everything else fits.
   const cut = await published(LLAMA, rename('model.norm.weight', null));
   assert.equal(modelShape(cut), 'The files have no norm.');

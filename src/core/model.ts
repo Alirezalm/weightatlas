@@ -176,12 +176,14 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
 }
 
 async function readJson(src: SourceDesc, issues: string[]): Promise<Record<string, any> | null> {
+  const text = await readText(src).catch(e => e as Error);
   try {
-    return JSON.parse(await readText(src));
+    if (typeof text === 'string') return JSON.parse(text);
+    issues.push(text.message);
   } catch {
     issues.push(`${src.name} is not valid JSON`);
-    return null;
   }
+  return null;
 }
 
 function whyOpaque(dtype: string, p: Packing | undefined): string {

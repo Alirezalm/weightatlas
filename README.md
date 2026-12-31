@@ -32,7 +32,7 @@ npm start                  # opens your Hugging Face cache
 npm start -- ~/models      # or any folders and .safetensors files
 ```
 
-Folders with the same name are listed with their parent folder, such as `run1/ckpt` and `run2/ckpt`.
+Folders with the same name are listed with their parent folder, such as `run1/ckpt` and `run2/ckpt`. A file that you give directly is read with the `config.json` next to it.
 
 On macOS the app opens in your browser. On Linux, open the link that is printed in the terminal, such as `http://127.0.0.1:4747/#token=…`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
 
