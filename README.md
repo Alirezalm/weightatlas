@@ -11,7 +11,7 @@
 - **Model diff**: relative change, SQNR and cosine distance between two checkpoints, for example a base model and its fine-tuned or quantized version.
 - **Checkpoint validation**: NaN and Inf, missing shards, dead rows and columns, duplicate tensors. Also runs in CI from the command line.
 - **Inference cost by tensor**: memory traffic, FLOPs and KV cache per decode step, by precision, sequence length, concurrency and GPU.
-- **Roofline estimates**: upper bounds for decode throughput and lower bounds for TTFT, including MoE and sliding-window models.
+- **Roofline estimates**: upper bounds for throughput and lower bounds for TTFT and end-to-end latency, including MoE and sliding-window models.
 - **Hardware view**: GPU, CPU, NUMA, interconnect and network, with a benchmark that measures the GPU's roofline.
 - **Serving**: live vLLM metrics, a closed-loop load test, and bottleneck analysis against the roofline.
 
@@ -71,7 +71,7 @@ The metrics under **Per decode step** color the atlas by memory traffic, FLOPs o
 
 ![Memory traffic per matrix of Llama 3.2 3B at concurrency 32](docs/cost.png)
 
-**Roofline** gives the full estimate: GPU memory, maximum concurrency, TTFT, decode throughput, throughput against concurrency, and the same workload on other GPUs.
+**Roofline** gives the full estimate: GPU memory, maximum concurrency, throughput, TTFT, end-to-end latency, throughput against concurrency, and the same workload on other GPUs.
 
 ![Roofline estimate for Llama 3.2 3B](docs/speed.png)
 
@@ -135,6 +135,14 @@ Spec-sheet figures are included for B200, H200, H100 SXM and NVL, A100 80GB, L40
 ```
 t_step ≥ max( (weight bytes + KV cache bytes) / memory bandwidth, FLOPs / compute )
 ```
+
+The pass over the prompt already yields the first token, so a request with *n* output tokens takes *n* − 1 further steps. When several requests are in flight, each of them also waits for the prompts of the others:
+
+```
+t_request ≥ concurrency × t_prompt + (n − 1) × t_step
+```
+
+Throughput per request is *n* / t_request. It includes the time for the prompt, so decoding alone can be faster.
 
 Estimates use benchmark results when available, otherwise spec-sheet figures. They assume an FP16 KV cache, linear multi-GPU scaling, uniform MoE routing, no speculative decoding and no prefix caching.
 

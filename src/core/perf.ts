@@ -138,8 +138,9 @@ export interface Estimate {
   step: number;
   stepMemory: number;
   stepCompute: number | null;
-  perToken: number;
-  /** Tokens per second. */
+  /** Seconds from sending a request to its last token, on average, when `users` requests are always in flight. */
+  latency: number;
+  /** Output tokens per second, with the time for the prompts included. */
   perUser: number;
   total: number;
   limit: 'memory bandwidth' | 'compute';
@@ -171,9 +172,11 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
   // Causal attention looks back over half the prompt on average.
   const prefillOps = l.prompt * (2 * activePerToken(s) + attention(l.prompt / 2)),
     prefillBytes = (weights - (l.precision === 'stored' ? s.resident.bytes : 0)) * (s.moe ? touched(s, l.prompt) : 1);
-  const prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillBytes / hw.bandwidth) : null;
-  // While one user reads a reply, every user's prompt has to be processed once.
-  const perToken = step + (l.users * (prefill ?? 0)) / l.output;
+  const prefillMemory = prefillBytes / hw.bandwidth,
+    prefill = hw.flops ? Math.max(prefillOps / hw.flops, prefillMemory) : null;
+  // The pass over a prompt also yields the first token. While one request is served, every user's prompt has to be
+  // processed once, and the further tokens of all of them take one step each.
+  const latency = l.users * (prefill ?? prefillMemory) + (l.output - 1) * step;
   return {
     weights,
     cachePerUser,
@@ -184,9 +187,9 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
     step,
     stepMemory,
     stepCompute,
-    perToken,
-    perUser: 1 / perToken,
-    total: l.users / perToken,
+    latency,
+    perUser: l.output / latency,
+    total: (l.users * l.output) / latency,
     limit: stepCompute !== null && stepCompute > stepMemory ? 'compute' : 'memory bandwidth',
     bytesPerStep,
     opsPerStep,

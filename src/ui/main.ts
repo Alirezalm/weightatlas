@@ -110,7 +110,7 @@ const home = h(
     h(
       'p',
       { class: 'lead' },
-      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and decode throughput for your GPU, checked against a live vLLM server. Runs locally.',
+      'Per-tensor statistics, quantization error and weight diffs for .safetensors checkpoints. Roofline estimates of TTFT and throughput for your GPU, checked against a live vLLM server. Runs locally.',
     ),
     h(
       'div',

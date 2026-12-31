@@ -145,6 +145,25 @@ test('speed limits follow from bytes and operations', () => {
   assert.ok(many - 64 * 2500 - 2200 > 15900); // nearly all of them
 });
 
+test('a request takes one pass over its prompt and one step for each further token', () => {
+  const at = (users: number, flops: number | null) =>
+    estimate(shape, { bandwidth: 1000, flops, memory: 1e6, usable: 1 }, { precision: 'stored', prompt: 100, output: 101, users });
+  // By hand. Prompt: 100 tokens × (2 × 1000 + 2 layers × 4 × 50 × 8) = 520,000 operations, 5.2 s at 1e5 per second.
+  // Step: 2200 bytes of weights and (150.5 + 100) × 10 bytes of cache per user, 1000 per second.
+  const one = at(1, 1e5);
+  assert.equal(one.prefill, 5.2);
+  assert.ok(Math.abs(one.step - 4.705) < 1e-9);
+  assert.ok(Math.abs(one.latency - (5.2 + 100 * 4.705)) < 1e-9, `${one.latency}`);
+  assert.ok(Math.abs(one.perUser - 101 / one.latency) < 1e-9);
+  // Two users wait for both prompts and share every step.
+  const two = at(2, 1e5);
+  assert.ok(Math.abs(two.latency - (2 * 5.2 + 100 * 7.21)) < 1e-9, `${two.latency}`);
+  assert.ok(Math.abs(two.total - (2 * 101) / two.latency) < 1e-9);
+  // Without a compute speed, the prompt still has to read the weights once.
+  assert.equal(at(1, null).prefill, null);
+  assert.ok(Math.abs(at(1, null).latency - (2.2 + 100 * 4.705)) < 1e-9);
+});
+
 test('roofline: ceilings, workload intensity and benchmark output agree', () => {
   const hw = { bandwidth: 100, flops: 1000, memory: 1e6, usable: 1 },
     l = { precision: 'stored', prompt: 100, output: 100, users: 4 } as const,

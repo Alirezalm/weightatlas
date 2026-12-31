@@ -128,7 +128,7 @@ export class SpeedView {
       h(
         'div',
         { class: 'stats' },
-        stat(rateText(e.perUser), 'tokens/s', 'per request, upper bound'),
+        stat(rateText(e.perUser), 'tokens/s', 'per request, TTFT included, upper bound'),
         st.users > 1 ? stat(rateText(e.total), 'tokens/s', 'total output throughput, upper bound') : null,
         stat(
           e.prefill === null ? '–' : duration(e.prefill),
@@ -136,9 +136,9 @@ export class SpeedView {
           e.prefill === null ? 'TTFT: run the benchmark in Hardware to estimate it' : 'TTFT, lower bound',
         ),
         stat(
-          duration(st.output * e.perToken + (e.prefill ?? 0)),
+          duration(e.latency),
           '',
-          `end-to-end latency for ${count(st.output)} output tokens, lower bound`,
+          `${st.users > 1 ? 'average ' : ''}end-to-end latency for ${count(st.output)} output tokens, lower bound`,
         ),
       ),
       h(
@@ -309,7 +309,7 @@ export class SpeedView {
         'div',
         { class: 'cols two' },
         h('figure', {}, h('figcaption', {}, 'Total output tok/s'), this.total.el),
-        h('figure', {}, h('figcaption', {}, 'Output tok/s per request'), this.each.el),
+        h('figure', {}, h('figcaption', {}, 'Output tok/s per request, TTFT included'), this.each.el),
       ),
       h('div', { class: 'keys' }, lineKey('limit', 'upper bound'), got.length ? lineKey('s1', 'measured in your last load test') : null),
     );

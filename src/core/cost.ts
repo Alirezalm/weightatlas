@@ -218,9 +218,10 @@ export function costFacts(hw: Setup | null, l: Load): Fact[] {
     },
     { label: 'Max. concurrency', get: e(x => x.maxUsers), format: count },
     {
-      label: 'Decode throughput per request, upper bound',
+      label: 'Throughput per request, upper bound',
       get: e(x => (x.fits ? x.perUser : null)),
       format: v => `${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1)} tok/s`,
+      note: 'TTFT included',
     },
   ];
 }

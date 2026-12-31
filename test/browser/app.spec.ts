@@ -93,6 +93,9 @@ test('speed limit from a measured GPU', async ({ page }) => {
   // By hand, for 1,024 prompt and 256 output tokens: a step reads all weights except the embedding table, 45,114,368 bytes,
   // and the KV cache of 1,152 tokens on average, 12,288 bytes each. The sum divided by 100 GB/s is 593 µs.
   await expect(result).toContainText('the slower one sets the step time: 590 µs, memory-bound');
+  // The prompt takes 1,024 × 26,751,488 operations, 27.4 ms at 1 TFLOPS, and yields the first token. 255 steps follow.
+  await expect(result).toContainText('179 msend-to-end latency for 256 output tokens, lower bound');
+  await expect(result).toContainText('1,434 tokens/sper request, TTFT included, upper bound');
 });
 
 test('no speed limit without a GPU', async ({ page }) => {
