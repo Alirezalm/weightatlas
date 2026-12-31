@@ -1,14 +1,26 @@
 /** Shared by all browser tests: they run the built app, so run `npm run build` first. */
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import type { Bench, Gpu } from '../../src/core/hardware.ts';
+import { serve, type Served } from './serve.ts';
 
 export { expect, type Page };
 
 export const Q8 = 'model.layers.8.self_attn.q_proj.weight';
 
 /** Every test also fails on a console error, an uncaught exception, or an error message in the app. */
-export const test = base.extend({
-  page: async ({ page }, use) => {
+export const test = base.extend<{ serve: typeof serve }>({
+  // biome-ignore lint/correctness/noEmptyPattern: Playwright reads the names of the fixtures from this pattern.
+  serve: async ({}, use) => {
+    const started: Served[] = [];
+    await use(async write => {
+      const s = await serve(write);
+      started.push(s);
+      return s;
+    });
+    for (const s of started) await s.close();
+  },
+  // It needs `serve` only for the order: servers stop after the page was checked, because a lost request is an error.
+  page: async ({ page, serve: _ }, use) => {
     const errors: string[] = [];
     page.on('console', m => {
       if (m.type() === 'error') errors.push(`console: ${m.text()}`);

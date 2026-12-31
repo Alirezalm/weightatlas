@@ -12,8 +12,6 @@ import { block } from './hardware.ts';
 import { hardware, loadNow, shapeNow } from './scenario.ts';
 import { readBar, readKeys } from './whatif.ts';
 
-const short = (m: Model) => m.name.slice(m.name.lastIndexOf('/') + 1);
-
 const ratio = (r: number) => {
   const k = Math.max(r, 1 / r);
   return `${Number(k.toPrecision(k < 10 ? 2 : 3))}× ${r > 1 ? 'more' : 'less'}`;
@@ -55,8 +53,8 @@ export class VersusView {
     }
     const sa = shapeNow(a),
       sb = shapeNow(b),
-      na = short(a),
-      nb = short(b),
+      na = app.shortName(a.name),
+      nb = app.shortName(b.name),
       top = this.el.scrollTop,
       inner = h('div', { class: 'deck-inner' });
     inner.append(h('header', { class: 'deck-head' }, h('div', {}, h('h1', {}, na, h('span', { class: 'muted' }, ' and '), nb))));

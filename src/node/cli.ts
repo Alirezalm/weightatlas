@@ -2,17 +2,17 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { availableParallelism, homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
-import { groupModels, type FoundFile } from '../core/discover.ts';
+import { groupModels } from '../core/discover.ts';
 import { bytes, count, db, pct, plural } from '../core/format.ts';
 import type { Job, JobResult } from '../core/jobs.ts';
 import { loadModel, matchTensors, type Model } from '../core/model.ts';
 import { buildReport, reportMarkdown } from '../core/report.ts';
 import type { DiffStats, Stats } from '../core/scan.ts';
-import { findFiles } from './fs-source.ts';
+import { findFiles, shortestEnds } from './fs-source.ts';
 import { makeServer } from './server.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -67,7 +67,7 @@ class Pool {
 }
 
 async function openOne(path: string): Promise<Model> {
-  const models = groupModels(await findFiles(path));
+  const models = groupModels(await findFiles([path]));
   if (!models.length) throw new Error(`No .safetensors files in ${path}`);
   if (models.length > 1)
     throw new Error(
@@ -84,6 +84,7 @@ async function check(path: string, o: { baseline?: string; json?: boolean; markd
   if (!['critical', 'warning', 'never'].includes(failOn)) throw new Error('--fail-on must be critical, warning or never');
   const model = await openOne(path),
     base = o.baseline ? await openOne(o.baseline) : null;
+  if (base?.name === model.name) [model.name, base.name] = shortestEnds([resolve(path), resolve(o.baseline!)]);
   const pool = new Pool(Math.max(1, Math.min(8, availableParallelism() - 1)));
   const stats = new Map<string, Stats>(),
     diff = new Map<string, DiffStats>();
@@ -135,7 +136,7 @@ async function check(path: string, o: { baseline?: string; json?: boolean; markd
 async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean }): Promise<void> {
   const cache = process.env.HF_HUB_CACHE ?? join(process.env.HF_HOME ?? join(homedir(), '.cache/huggingface'), 'hub');
   if (!paths.length && existsSync(cache)) paths = [cache];
-  const files: FoundFile[] = (await Promise.all(paths.map(p => findFiles(p)))).flat();
+  const files = await findFiles(paths);
   const web = join(HERE, 'web');
   if (!existsSync(join(web, 'index.html'))) throw new Error('The app is not built yet. Run "npm run build" first.');
   const server = makeServer(web, files);

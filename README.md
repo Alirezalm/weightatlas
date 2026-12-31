@@ -29,8 +29,10 @@ npm install    # installs the build tools and builds the app
 
 ```sh
 npm start                  # opens your Hugging Face cache
-npm start -- ~/models      # or any folder with .safetensors files
+npm start -- ~/models      # or any folders and .safetensors files
 ```
+
+Folders with the same name are listed with their parent folder, such as `run1/ckpt` and `run2/ckpt`.
 
 The app opens at `http://localhost:4747`. Without a checkpoint at hand, select **Load demo model** for a small synthetic model with planted defects.
 

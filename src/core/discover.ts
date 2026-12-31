@@ -2,13 +2,21 @@
 import type { SourceDesc } from './source.ts';
 
 export interface FoundFile {
+  /** For people to read. Files from different folders can have the same one. */
   path: string;
+  /** Differs for every folder. The browser hides the real folder of opened files, then the path has to do. */
+  folder?: string;
   desc: SourceDesc;
+  /** The user gave this file itself instead of its folder, so the model is named after the file. */
+  chosen?: boolean;
 }
 
 export interface ModelEntry {
   id: string;
+  /** Differs from the names of all other listed models, see tellApart. */
   name: string;
+  /** What the model can be called, from short to long. */
+  names: string[];
   /** Folder the model was found in, relative to what the user opened. */
   location: string;
   files: SourceDesc[];
@@ -30,16 +38,16 @@ export const recognisable = (e: ModelEntry): boolean => e.files.every(f => f.kin
 const SHARD = /^(.*?)[-_.]?(\d{5})-of-(\d{5})\.safetensors$/;
 
 export function groupModels(files: FoundFile[]): ModelEntry[] {
-  const dirs = new Map<string, Map<string, SourceDesc>>();
+  const dirs = new Map<string, { dir: string; chosen: boolean; entries: Map<string, SourceDesc> }>();
   for (const f of files) {
     const cut = f.path.lastIndexOf('/');
     const dir = cut < 0 ? '' : f.path.slice(0, cut),
-      base = f.path.slice(cut + 1);
-    if (!dirs.has(dir)) dirs.set(dir, new Map());
-    dirs.get(dir)!.set(base, f.desc);
+      key = f.folder ?? dir;
+    if (!dirs.has(key)) dirs.set(key, { dir, chosen: !!f.chosen, entries: new Map() });
+    dirs.get(key)!.entries.set(f.path.slice(cut + 1), f.desc);
   }
   const out: ModelEntry[] = [];
-  for (const [dir, entries] of dirs) {
+  for (const { dir, chosen, entries } of dirs.values()) {
     const groups = new Map<string, { stem: string; files: SourceDesc[] }>();
     for (const [base, desc] of [...entries].sort((a, b) => a[0].localeCompare(b[0], 'en', { numeric: true }))) {
       if (!base.endsWith('.safetensors')) continue;
@@ -50,11 +58,19 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
       groups.get(key)!.files.push(desc);
     }
     for (const [key, g] of groups) {
-      const label = folderName(dir);
-      const generic = /^(model|pytorch_model|diffusion_pytorch_model|weights)$/.test(g.stem);
+      const generic = /^(model|pytorch_model|diffusion_pytorch_model|weights)$/.test(g.stem),
+        folders = folderNames(dir);
+      const names = chosen
+        ? [g.stem, ...folders.map(x => `${x}/${g.stem}`)]
+        : !folders.length
+          ? [g.stem]
+          : groups.size === 1 || generic
+            ? folders
+            : folders.map(x => `${x} / ${g.stem}`);
       out.push({
         id: `${dir}/${key}`,
-        name: !label ? g.stem : groups.size === 1 || generic ? label : `${label} / ${g.stem}`,
+        name: names[0],
+        names,
         location: dir,
         files: g.files,
         bytes: g.files.reduce((s, f) => s + f.size, 0),
@@ -64,13 +80,49 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
       });
     }
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)); // Files arrive in any order, but the names must not change.
+  tellApart(out, []);
+  return out.sort(byName);
 }
 
-/** Understands the Hugging Face cache layout: models--org--name/snapshots/<hash>. */
-function folderName(dir: string): string {
+export const byName = (a: ModelEntry, b: ModelEntry): number => a.name.localeCompare(b.name, 'en', { numeric: true });
+
+/**
+ * What to call a folder: its own name, then with one more parent each time. In the Hugging Face cache, which looks like
+ * models--org--name/snapshots/<revision>, it is the name of the model, then with its revision.
+ */
+function folderNames(dir: string): string[] {
   const hf = /models--([^/]+)\/snapshots\/([^/]+)(?:\/(.+))?$/.exec(dir);
-  if (hf) return hf[1].replace('--', '/') + (hf[3] ? ` / ${hf[3]}` : '');
+  if (hf) {
+    const model = hf[1].replace('--', '/'),
+      rest = hf[3] ? ` / ${hf[3]}` : '';
+    return [`${model}${rest}`, `${model} (${hf[2].slice(0, 7)})${rest}`];
+  }
   const parts = dir.split('/').filter(Boolean);
-  return parts.at(-1) ?? '';
+  return parts.map((_, i) => parts.slice(-1 - i).join('/'));
+}
+
+/**
+ * Gives `added` names and ids that differ from each other and from the `listed` models, which keep theirs. Equal names
+ * get more of their folders, and a number when that is not enough: the browser hides the parents of an opened folder.
+ */
+export function tellApart(added: ModelEntry[], listed: ModelEntry[]): void {
+  const taken = new Set(listed.map(e => e.name)),
+    ids = new Set(listed.map(e => e.id)),
+    longest = Math.max(0, ...added.map(e => e.names.length));
+  for (let i = 1; i < longest; i++) {
+    const times = new Map<string, number>();
+    for (const e of added) times.set(e.name, (times.get(e.name) ?? 0) + 1);
+    for (const e of added) if (taken.has(e.name) || times.get(e.name)! > 1) e.name = e.names[i] ?? e.name;
+  }
+  const unused = (text: string, used: Set<string>) => {
+    let s = text;
+    for (let n = 2; used.has(s); n++) s = `${text} (${n})`;
+    used.add(s);
+    return s;
+  };
+  for (const e of added) {
+    e.name = unused(e.name, taken);
+    e.id = unused(e.id, ids);
+  }
 }

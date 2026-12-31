@@ -121,7 +121,7 @@ export class SpeedView {
         h(
           'div',
           {},
-          h('h1', {}, shape.name.slice(shape.name.lastIndexOf('/') + 1)),
+          h('h1', {}, app.shortName(shape.name)),
           h('p', { class: 'muted' }, `Roofline estimate on ${hw.name}. Memory bandwidth ${speed(hw.setup.bandwidth)}, ${hw.source}.`),
         ),
       ),

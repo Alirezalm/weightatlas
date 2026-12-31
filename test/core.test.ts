@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { demoModels, encodeSafetensors } from '../src/core/demo.ts';
-import { groupModels } from '../src/core/discover.ts';
+import { groupModels, tellApart } from '../src/core/discover.ts';
 import { decode } from '../src/core/dtype.ts';
 import { pct } from '../src/core/format.ts';
 import { findFindings } from '../src/core/findings.ts';
@@ -91,6 +91,49 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
       ['runs / step_10', 1],
     ],
   );
+});
+
+test('models with the same folder name get names that differ', () => {
+  const d = blob(new Uint8Array(1)),
+    f = (path: string, chosen = false) => ({ path, chosen, desc: { ...d, name: path.split('/').at(-1)! } }),
+    names = (...files: ReturnType<typeof f>[]) => groupModels(files).map(m => m.name);
+  assert.deepEqual(names(f('models/run1/ckpt/model.safetensors'), f('models/run2/ckpt/model.safetensors')), ['run1/ckpt', 'run2/ckpt']);
+  // No more folders than it takes.
+  assert.deepEqual(names(f('a/run1/ckpt/model.safetensors'), f('b/run1/ckpt/model.safetensors'), f('a/run2/ckpt/model.safetensors')), [
+    'a/run1/ckpt',
+    'b/run1/ckpt',
+    'run2/ckpt',
+  ]);
+  assert.deepEqual(names(...['run1', 'run2'].flatMap(r => [f(`${r}/ckpt/a.safetensors`), f(`${r}/ckpt/b.safetensors`)])), [
+    'run1/ckpt / a',
+    'run1/ckpt / b',
+    'run2/ckpt / a',
+    'run2/ckpt / b',
+  ]);
+  // Two revisions of one model in the Hugging Face cache.
+  const hub = 'hub/models--org--big/snapshots';
+  assert.deepEqual(names(f(`${hub}/0123456789/model.safetensors`), f(`${hub}/abcdef0123/model.safetensors`)), [
+    'org/big (0123456)',
+    'org/big (abcdef0)',
+  ]);
+  // A file that was given directly is named after itself, not after its folder.
+  assert.deepEqual(names(f('Downloads/llama.safetensors', true)), ['llama']);
+  assert.deepEqual(names(f('run1/model.safetensors', true), f('run2/model.safetensors', true)), ['run1/model', 'run2/model']);
+});
+
+test('a second folder with a known name gets a number when its parents are unknown', () => {
+  const open = () => groupModels([{ path: 'ckpt/model.safetensors', desc: blob(new Uint8Array(1)) }]),
+    list = open();
+  for (let i = 0; i < 2; i++) {
+    const added = open();
+    tellApart(added, list);
+    list.push(...added);
+  }
+  assert.deepEqual(
+    list.map(m => m.name),
+    ['ckpt', 'ckpt (2)', 'ckpt (3)'],
+  );
+  assert.equal(new Set(list.map(m => m.id)).size, 3);
 });
 
 test('parses names and shapes', () => {

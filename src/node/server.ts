@@ -45,7 +45,8 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
       const d = now[i];
       if (!d) return [];
       const { id, name, size, mtime } = d;
-      return [{ path: f.path, desc: { kind: 'http', id, name, size, mtime, url: `/api/file/${i}?v=${version(d)}` } satisfies SourceDesc }];
+      const desc: SourceDesc = { kind: 'http', id, name, size, mtime, url: `/api/file/${i}?v=${version(d)}` };
+      return [{ path: f.path, folder: f.folder, chosen: f.chosen, desc }];
     });
   };
   let machine: Promise<Machine> | null = null,

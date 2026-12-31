@@ -18,7 +18,7 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
   await writeFile(join(dir, 'secret.txt'), 'secret');
   await writeFile(join(dir, 'index.html'), 'app');
   await symlink('../blobs/x', join(dir, 'snap/model.safetensors'));
-  const files = await findFiles(dir);
+  const files = await findFiles([dir]);
   assert.equal(files.length, 1); // reached through the symlink
   const server = makeServer(join(dir, 'snap'), files).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
@@ -52,6 +52,38 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
   }
 });
 
+test('finds the models of several folders and files, each of them once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wa-'));
+  const all = ['run1/ckpt/model', 'run2/ckpt/model', 'run1/part-00001-of-00002', 'run2/part-00002-of-00002'];
+  for (const p of [...all, 'm/a/model', 'x/m/a/model', 'y/a/model']) {
+    await mkdir(join(dir, p, '..'), { recursive: true });
+    await writeFile(join(dir, `${p}.safetensors`), p);
+  }
+  const find = async (...roots: string[]) =>
+    groupModels(await findFiles(roots.map(r => join(dir, r)))).map(m => `${m.name}: ${m.files.length}`);
+  try {
+    assert.deepEqual(await find('run1/ckpt'), ['ckpt: 1']);
+    assert.deepEqual(await find('run1/ckpt', 'run2/ckpt'), ['run1/ckpt: 1', 'run2/ckpt: 1']);
+    assert.deepEqual(await find('run1/ckpt', 'run1/ckpt/', 'run1/ckpt/model.safetensors'), ['ckpt: 1']);
+    assert.deepEqual(await find('run1/ckpt/model.safetensors'), ['model: 1']);
+    assert.deepEqual(await find('run1/ckpt/model.safetensors', 'run2/ckpt/model.safetensors'), [
+      'run1/ckpt/model: 1',
+      'run2/ckpt/model: 1',
+    ]);
+    assert.deepEqual(await find('run1', 'run1/ckpt'), ['ckpt: 1', 'run1: 1']);
+    // Shards from different folders belong to different models, even when their numbers fit together.
+    assert.deepEqual(await find('run1/part-00001-of-00002.safetensors', 'run2/part-00002-of-00002.safetensors'), [
+      'run1/part: 1',
+      'run2/part: 1',
+    ]);
+    // "a" below the first folder and the second folder itself would both be shown as "m/a".
+    assert.deepEqual(await find('m', 'x/m/a', 'y/a'), ['m/a: 1', 'm/a (2): 1', 'y/a: 1']);
+    await assert.rejects(findFiles([join(dir, 'missing')]), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
 test('results of one file are never reused for another', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wa-')),
     path = (name: string) => join(dir, name, 'model.safetensors');
@@ -64,8 +96,8 @@ test('results of one file are never reused for another', async () => {
   await write('run1', 'aaaa');
   await write('run2', 'bbbb');
   await symlink('run1', join(dir, 'latest'));
-  const key = async (name: string) => fingerprint(groupModels(await findFiles(path(name)))[0]);
-  const files = await findFiles(dir),
+  const key = async (name: string) => fingerprint(groupModels(await findFiles([path(name)]))[0]);
+  const files = await findFiles([dir]),
     server = makeServer(dir, files).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
