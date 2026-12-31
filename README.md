@@ -31,6 +31,7 @@ This page shows what is inside a checkpoint.
 - The **Treemap** shows which tensors use the most space on disk. The **Layers** view shows how the size of the weights changes over the depth of the model.
 - The **Findings** view lists problems: NaN and infinite values, missing files, dead rows and columns, duplicate tensors and unusual layers.
 - The **Tensors** view is a table with all statistics. For a single matrix, the app also shows the distribution of its values, its singular values, and the simulated error of int8 and int4 quantization.
+- The **Architecture** view draws one layer of the model as a diagram. It shows the steps in their real order, such as norms, attention and the feed-forward network, with the size of every matrix. Select a step to see its weights.
 - The **Compare** view puts two models side by side. If they have the same tensors, for example a base model and its quantized version, every weight is compared with its counterpart.
 
 ### Hardware
@@ -148,7 +149,7 @@ If you run `npm link` once, you can use the command `weightatlas` in every folde
 | Scroll, drag | Zoom and move the map |
 | Double-click, Enter | Open the selected matrix |
 | `+` `-` `0` | Zoom in, zoom out, show everything |
-| `1` to `6` | Switch between the views of a model |
+| `1` to `7` | Switch between the views of a model |
 | `[` `]` | Go to the same matrix in the previous or next layer |
 | `/` | Search for a tensor |
 | Esc | Go back |
@@ -179,7 +180,7 @@ No run was faster than its limit. How close an engine comes depends on how well 
 
 ### Model architectures
 
-Statistics, findings and comparisons work for every model in the `.safetensors` format. Estimates of speed and memory traffic need to know what each tensor does, so they work only for these architectures:
+Statistics, findings and comparisons work for every model in the `.safetensors` format. Estimates of speed and memory traffic and the diagram of a layer need to know what each tensor does, so they work only for these architectures:
 
 - Llama, Mistral and Mixtral
 - Qwen2, Qwen2.5-VL (text only), Qwen3 and Qwen3-MoE
@@ -209,7 +210,7 @@ Statistics, findings and comparisons work for every model in the `.safetensors` 
 ## Limitations
 
 - GGUF files and PyTorch `.bin` files are not supported.
-- Models such as DeepSeek V3 and Qwen3-Next have no speed estimate yet, because they use other types of attention.
+- Models such as DeepSeek V3 and Qwen3-Next have no speed estimate and no diagram yet, because they use other types of attention.
 - For FP8 and int8 checkpoints, the limits count only memory traffic. The benchmark measures 16-bit compute, and engines compute these models with 8 bits.
 - For checkpoints with 32-bit weights, such as GPT-2, select a weight precision of 16 bits on the Roofline page. Engines such as vLLM load them with 16 bits, so they can be faster than the limits for the stored precision.
 - For models that also read images, the estimate covers only the text part.

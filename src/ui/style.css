@@ -1409,6 +1409,127 @@ table.plain {
 .versus .same td {
   color: var(--ink-2);
 }
+.net {
+  max-width: 720px;
+  margin: 0 auto;
+}
+.net-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 10px;
+  width: 100%;
+  min-height: 0;
+  height: auto;
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, var(--line));
+  border-left: 4px solid var(--c);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--c) 8%, var(--raised));
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+button.net-step:hover {
+  background: color-mix(in srgb, var(--c) 17%, var(--raised));
+}
+.net-step[aria-pressed="true"] {
+  outline: 2px solid var(--c);
+  outline-offset: 1px;
+}
+.net-step.plain {
+  justify-content: center;
+  border: 1px dashed var(--line-2);
+  background: var(--surface);
+}
+.net-step.plain b {
+  font-weight: 500;
+  text-align: center;
+}
+.net-step .num {
+  margin-left: auto;
+}
+.net-name {
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.net-wire {
+  display: block;
+  position: relative;
+  justify-self: center;
+  width: 1.5px;
+  height: 18px;
+  margin: 0 auto;
+  background: var(--ink-2);
+}
+.net-wire::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  translate: -50% 0;
+  border: 4px solid transparent;
+  border-bottom-width: 0;
+  border-top: 6px solid var(--ink-2);
+}
+.net-layer {
+  border: 1.5px solid var(--line-2);
+  border-radius: 12px;
+  padding: 10px 14px 16px;
+}
+.net-branch {
+  position: relative;
+  padding: 0 34px;
+}
+.net-branch + .net-branch {
+  margin-top: 0;
+}
+.net-skip {
+  position: absolute;
+  left: 8px;
+  right: 50%;
+  top: 5px;
+  bottom: 11px;
+  border: 1.5px solid var(--ink-2);
+  border-right: 0;
+  border-radius: 10px 0 0 10px;
+}
+.net-branch > :not(.net-skip) {
+  position: relative;
+}
+.net-add {
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  margin: 0 auto;
+  border: 1.5px solid var(--ink-2);
+  border-radius: 50%;
+  background: var(--page);
+  font-size: 17px;
+  line-height: 1;
+}
+.net-unit {
+  padding: 10px 12px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.net-unit h2 {
+  font-size: 15px;
+}
+.net-lanes {
+  display: grid;
+  column-gap: 10px;
+}
+.net-lanes .net-wire {
+  height: auto;
+  min-height: 18px;
+}
+.net-lanes .net-step {
+  align-content: center;
+}
 .to-scale + .to-scale {
   margin-top: 22px;
 }

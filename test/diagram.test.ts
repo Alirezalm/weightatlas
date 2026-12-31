@@ -1,0 +1,117 @@
+/** The diagram of one layer, checked with published models against the source code of Transformers and the stated sizes. */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { layerDiagram, type Branch, type LayerDiagram } from '../src/core/diagram.ts';
+import { published, SUPPORTED } from './models/load.ts';
+
+const diagram = async (name: string, layer = 0): Promise<LayerDiagram> => {
+    const d = layerDiagram(await published(name), layer);
+    assert.ok(typeof d !== 'string', `${name}: ${d}`);
+    return d;
+  },
+  /** Everything in a branch from top to bottom, with steps side by side in one line. */
+  lines = (b: Branch) =>
+    [[b.before], ...b.rows, ...(b.after ? [[b.after]] : [])].map(row =>
+      row.map(s => [s.module ?? s.label, ...(s.size ? [s.size.join('→')] : [])].join(' ')).join(' | '),
+    );
+
+test('Qwen3 0.6B has two norms per layer, and norms for queries and keys', async () => {
+  const d = await diagram('qwen3-0.6b');
+  assert.deepEqual(lines(d.branches[0]), [
+    'input_layernorm 1024→1024',
+    'self_attn.q_proj 1024→2048 | self_attn.k_proj 1024→1024 | self_attn.v_proj 1024→1024',
+    'self_attn.q_norm 128→128 | self_attn.k_norm 128→128',
+    'Rotary position embedding',
+    'Scaled dot-product attention',
+    'self_attn.o_proj 2048→1024',
+  ]);
+  // The config states an intermediate size of 3072.
+  assert.deepEqual(lines(d.branches[1]), [
+    'post_attention_layernorm 1024→1024',
+    'mlp.gate_proj 1024→3072 | mlp.up_proj 1024→3072',
+    'SiLU',
+    'Multiply',
+    'mlp.down_proj 3072→1024',
+  ]);
+  assert.deepEqual(d.branches[0].facts, ['16 heads of size 128', '8 heads for keys and values', 'sees all earlier tokens']);
+  assert.equal(d.same.length, 28);
+  assert.deepEqual(
+    [...d.input, ...d.output].map(s => [s.module, s.size!.join('→')]),
+    [
+      ['embed_tokens', '151936→1024'],
+      ['norm', '1024→1024'],
+      ['embed_tokens', '1024→151936'],
+    ],
+  );
+});
+
+test('Gemma has a second norm at the end of each part, and layers with two kinds of windows', async () => {
+  const d = await diagram('gemma-3-1b');
+  assert.deepEqual(
+    d.branches.map(b => [b.before.module, b.after!.module]),
+    [
+      ['input_layernorm', 'post_attention_layernorm'],
+      ['pre_feedforward_layernorm', 'post_feedforward_layernorm'],
+    ],
+  );
+  assert.ok(d.branches[0].facts.includes('sees the last 512 tokens'));
+  assert.equal(d.same.length, 22);
+  const full = await diagram('gemma-3-1b', 5);
+  assert.deepEqual(full.same, [5, 11, 17, 23]);
+  assert.ok(full.branches[0].facts.includes('sees all earlier tokens'));
+});
+
+test('GPT-2 has one matrix for queries, keys and values, and no gate', async () => {
+  const d = await diagram('gpt2');
+  assert.deepEqual(lines(d.branches[0]), ['ln_1 768→768', 'attn.c_attn 768→2304', 'Scaled dot-product attention', 'attn.c_proj 768→768']);
+  assert.deepEqual(lines(d.branches[1]), ['ln_2 768→768', 'mlp.c_fc 768→3072', 'GELU (tanh)', 'mlp.c_proj 3072→768']);
+  assert.equal(d.branches[0].before.label, 'LayerNorm');
+  assert.deepEqual(
+    d.input.map(s => s.module),
+    ['wte', 'wpe'],
+  );
+});
+
+test('experts are drawn once, however they are stored', async () => {
+  // Stated by the authors: Qwen3 30B has 128 experts of size 768 and uses 8, Mixtral 8 of size 14336 and uses 2.
+  for (const name of ['qwen3-30b-a3b', 'qwen3-30b-a3b-mlx-4bit', 'qwen3-30b-a3b-gptq']) {
+    const [, b] = (await diagram(name)).branches,
+      sizes = lines(b).map(x => x.replace(/mlp\.(experts\.\*|switch_mlp)\./g, ''));
+    assert.deepEqual(sizes, [
+      'post_attention_layernorm 2048→2048',
+      'gate_proj 2048→768 | up_proj 2048→768 | mlp.gate 2048→128',
+      'SiLU',
+      'Multiply',
+      'down_proj 768→2048',
+      'Sum of the 8 selected experts, weighted by the router',
+    ]);
+    assert.deepEqual(b.facts, ['128 experts, one of them is drawn', '8 of them work on each token']);
+  }
+  const [, mixtral] = (await diagram('mixtral-8x7b')).branches;
+  assert.equal(
+    lines(mixtral)[1],
+    'block_sparse_moe.experts.*.w1 4096→14336 | block_sparse_moe.experts.*.w3 4096→14336 | block_sparse_moe.gate 4096→8',
+  );
+  // gpt-oss has both matrices in one, and a gate of its own.
+  const [, oss] = (await diagram('gpt-oss-20b')).branches;
+  assert.deepEqual(lines(oss).slice(1, 4), ['mlp.experts.gate_up_proj 2880→5760 | mlp.router 2880→32', 'Swish | Add 1', 'Multiply']);
+});
+
+test('every supported model has a diagram that contains all of its weights', async () => {
+  for (const name of SUPPORTED) {
+    const d = await diagram(name),
+      m = await published(name),
+      steps = [...d.input, ...d.output, ...d.branches.flatMap(b => [b.before, ...b.rows.flat(), ...(b.after ? [b.after] : [])])];
+    for (const s of steps) if (s.size) assert.ok(s.size.every(Number.isInteger), `${name}, ${s.module}: ${s.size}`);
+    // An independent count: the names in the file, without numbers, scales and biases.
+    const drawn = new Set(steps.flatMap(s => (s.tensor && s.tensor.layer >= 0 ? [s.tensor.role] : []))),
+      inFile = new Set(
+        m.tensors.filter(t => t.layer === 0 && t.params && !t.unused && !/bias$|sinks$|vis(ual|ion)/.test(t.name)).map(t => t.role),
+      );
+    assert.deepEqual([...drawn].sort(), [...inFile].sort(), name);
+  }
+});
+
+test('without a supported architecture there is a reason instead of a diagram', async () => {
+  assert.equal(layerDiagram(await published('deepseek-v3'), 0), 'The architecture deepseek_v3 is not supported.');
+});
