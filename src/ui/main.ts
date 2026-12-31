@@ -10,6 +10,7 @@ import { AtlasView, shortRole } from './atlas.ts';
 import { auth, newLink } from './auth.ts';
 import { face, token } from './color.ts';
 import { DepthView } from './depth.ts';
+import { DesignView } from './design.ts';
 import { download, h, icon, svg, tooltip } from './dom.ts';
 import { pickFolder, pickInput, readDrop } from './files.ts';
 import { FindingsView } from './findings.ts';
@@ -188,6 +189,7 @@ const views = {
   findings: new FindingsView(),
   table: new TableView(),
   versus: new VersusView(),
+  design: new DesignView(),
 };
 views.atlas.onhover = views.map.onhover = markLegend;
 let tensorView: TensorView | null = null;
@@ -204,6 +206,7 @@ const TABS: [View, string][] = [
   ['findings', 'Findings'],
   ['table', 'Tensors'],
   ['versus', 'Compare'],
+  ['design', 'Architecture'],
 ];
 const tabs = h(
   'nav',
@@ -481,7 +484,7 @@ document.addEventListener('keydown', e => {
     const step = e.key === '[' ? -1 : e.key === ']' ? 1 : 0,
       next = step && tensorView?.neighbour(step);
     if (next) app.set({ open: next, selected: next });
-    const i = '123456'.indexOf(e.key);
+    const i = '1234567'.indexOf(e.key);
     if (i >= 0 && app.model) app.set({ view: TABS[i][0], open: null });
   }
 });

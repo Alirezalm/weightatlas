@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   appleSpec,
   machineAdvice,
+  NV_LIVE,
   nvidiaGpus,
   nvidiaLive,
   nvidiaSpec,
@@ -39,6 +40,16 @@ test('reads nvidia-smi, including values a card does not report', () => {
   const titles = machineAdvice(m, { gpus: live, swapUsed: 0 } as any, null).map(a => a.title);
   assert.ok(titles.includes('GPU 0 uses 8 of 16 PCIe lanes'));
   assert.ok(!titles.some(t => t.includes('GPU 1') && t.includes('generation'))); // low generation at idle is normal
+});
+
+test('what a Jetson does not report is unknown, not zero', () => {
+  // The real output on an Orin NX with JetPack 6.
+  const { gpus } = nvidiaGpus(
+      '0, Orin (nvgpu), [N/A], 540.5.0, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], b1daf7fc-9537-5e5e-a079-0f55914fb847\n',
+    ),
+    live = nvidiaLive('0, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A], [N/A]\n', NV_LIVE.slice(0, -1));
+  assert.deepEqual([gpus[0].name, gpus[0].memory, gpus[0].modes], ['Orin (nvgpu)', null, []]);
+  assert.deepEqual([live[0].util, live[0].memUsed, live[0].clock, live[0].temp], [null, null, null, null]);
 });
 
 test('matches GPU names to the right specification', () => {

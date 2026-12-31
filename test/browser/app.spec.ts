@@ -336,6 +336,45 @@ test('a disturbed benchmark is reported next to the limits', async ({ page }) =>
   }
 });
 
+test('the architecture shows one layer, and its steps lead to their weights', async ({ page }) => {
+  await openDemo(page);
+  const diagram = page.locator('.net'),
+    queries = diagram.getByRole('button', { name: 'Queries' });
+  await page.keyboard.press('7');
+  await expect(diagram).toContainText('Layer 0, one of');
+  await expect(diagram.getByRole('heading')).toHaveText(['Self-attention', 'Feed-forward network']);
+  await queries.click();
+  await expect(queries).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.panel')).toContainText('model.layers.0.self_attn.');
+  await page.getByRole('combobox', { name: 'Layer' }).selectOption('3');
+  await expect(diagram).toContainText('Layer 3, one of');
+  // A tensor that is selected in another view shows its own layer.
+  await tab(page, 'Tensors').click();
+  await page.getByLabel('Filter tensors').fill(Q8);
+  await page.locator('tbody tr').filter({ hasText: Q8 }).click();
+  await tab(page, 'Architecture').click();
+  await expect(diagram).toContainText('Layer 8, one of');
+  await expect(queries).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('a GPU that shares the memory of the CPU has no gauge for its own', async ({ page }) => {
+  // As a Jetson reports it.
+  const result = { ...reached(0, 90e9, 10e12), busy: { util: 0, memUsed: null, programs: [] } },
+    gpu = page.locator('.gpu');
+  await pretendGpu(page, [{ ...GPU, name: 'Orin (nvgpu)', memory: 16.4e9 }], { ...BENCH, gpus: [result] }, true);
+  await openApp(page);
+  await section(page, 'Hardware').click();
+  await expect(page.locator('.deck-head')).toContainText('shared by CPU and GPU');
+  await expect(page.getByRole('table', { name: 'GPU benchmark' })).toContainText('0% busy, memory in use unknown');
+  await expect(gpu).toContainText('Temperature');
+  await expect(gpu).not.toContainText('Memory');
+  await page.unrouteAll({ behavior: 'wait' });
+  await pretendGpu(page, [GPU], BENCH);
+  await page.reload();
+  await expect(gpu).toContainText('Memory used');
+  await expect(gpu).toContainText('Memory controller utilization');
+});
+
 test('no speed limit without a GPU', async ({ page }) => {
   await pretendGpu(page, [], null);
   await openDemo(page);

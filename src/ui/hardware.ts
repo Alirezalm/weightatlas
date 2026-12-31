@@ -342,7 +342,7 @@ export class HardwareView {
         h('td', {}, x ? h('b', {}, unit(x.best)) : 'not measured', x ? h('small', { class: 'muted' }, `median ${unit(x.median)}`) : null),
       before = ({ busy }: GpuBench) =>
         busy
-          ? `${busy.util === null ? '' : `${Math.round(busy.util)}% busy, `}${bytes(busy.memUsed)} in use${busy.programs.length ? ` by ${busy.programs.join(', ')}` : ''}`
+          ? `${busy.util === null ? '' : `${Math.round(busy.util)}% busy, `}${busy.memUsed === null ? 'memory in use unknown' : `${bytes(busy.memUsed)} in use`}${busy.programs.length ? ` by ${busy.programs.join(', ')}` : ''}`
           : '–',
       runs = Math.max(...b.gpus.map(g => g.bandwidth?.runs ?? 0));
     return block(
@@ -480,6 +480,7 @@ export class HardwareView {
   private gpu(g: Gpu, add: (g: Gauge) => HTMLElement): HTMLElement {
     const at = (l: Live) => l.gpus.find(x => x.index === g.index),
       nv = g.vendor === 'nvidia',
+      jetson = nv && box.machine!.memory.unified,
       whole = (u: string) => (v: number) => `${Math.round(v)}${u}`;
     const facts: [string, string][] = [];
     if (g.cores) facts.push(['Cores', String(g.cores)]);
@@ -494,8 +495,11 @@ export class HardwareView {
         'div',
         { class: 'cols' },
         add(gauge('Utilization', l => at(l)?.util ?? null, 100, whole('%'))),
-        add(gauge('Memory used', l => at(l)?.memUsed ?? null, g.memory, bytes, bytes(g.memory))),
-        nv ? add(gauge('Memory controller utilization', l => at(l)?.memUtil ?? null, 100, whole('%'))) : null,
+        // A Jetson does not say what the GPU uses of the shared memory. The gauge of the CPU shows the use of all of it.
+        jetson
+          ? null
+          : add(gauge('Memory used', l => at(l)?.memUsed ?? null, g.memory ?? undefined, bytes, g.memory ? bytes(g.memory) : '')),
+        nv && !jetson ? add(gauge('Memory controller utilization', l => at(l)?.memUtil ?? null, 100, whole('%'))) : null,
         nv && g.powerLimit
           ? add(gauge('Power', l => at(l)?.power ?? null, g.powerLimit, whole(' W'), `${Math.round(g.powerLimit)} W`))
           : null,
@@ -512,7 +516,7 @@ export class HardwareView {
       cols: [string, (l: GpuLive) => number | null, (g: Gpu) => number, (v: number) => string][] = [
         ['Utilization', l => l.util, () => 100, whole('%')],
         ['Memory controller', l => l.memUtil, () => 100, whole('%')],
-        ['Memory used', l => l.memUsed, g => g.memory, bytes],
+        ['Memory used', l => l.memUsed, g => g.memory ?? 0, bytes],
         ['Power', l => l.power, g => g.powerLimit ?? 1000, whole(' W')],
         ['SM clock', l => l.clock, g => g.maxClock ?? 3000, whole(' MHz')],
         ['Temperature', l => l.temp, () => 100, whole(' °C')],
@@ -554,7 +558,7 @@ export class HardwareView {
     };
     const g = list.at(-1)!,
       facts: [string, string][] = [
-        ['Memory per GPU', bytes(g.memory)],
+        ['Memory per GPU', g.memory === null ? 'unknown' : bytes(g.memory)],
         ...(g.pcie ? [['PCIe', `${g.pcie.gen}.0 ×${g.pcie.width}`] as [string, string]] : []),
         ...(g.modes ?? []),
       ];

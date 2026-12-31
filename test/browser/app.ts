@@ -67,13 +67,16 @@ export const reached = (index: number, bandwidth: number, flops: number): GpuBen
 });
 export const BENCH: Bench = { at: 0, software: '', gpus: [reached(0, 100e9, 1e12)], notes: [] };
 /** Replaces the GPU of this machine, so estimates can be tested on any machine. Everything else is read as usual. */
-export async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null): Promise<void> {
+export async function pretendGpu(page: Page, gpus: Gpu[], bench: Bench | null, unified = false): Promise<void> {
   await page.route('**/api/machine', async route => {
     const response = await route.fetch();
     const { machine } = await response.json();
     await route.fulfill({
       response,
-      json: { machine: { ...machine, gpus }, bench: bench && { ...bench, software: gpuSoftware(machine) } },
+      json: {
+        machine: { ...machine, gpus, memory: { ...machine.memory, unified } },
+        bench: bench && { ...bench, software: gpuSoftware(machine) },
+      },
     });
   });
 }

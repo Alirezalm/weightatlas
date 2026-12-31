@@ -140,7 +140,7 @@ export class SpeedView {
       { memory, gpus } = hw.setup,
       cache = e.cachePerUser * load.users,
       left = Math.max(0, memory - e.weights - cache),
-      installed = gpus.reduce((a, g) => a + g.memory, 0);
+      installed = gpus.reduce((a, g) => a + (g.memory ?? 0), 0);
     const stat = (v: string, unit: string, text: string) =>
       h('div', {}, h('b', {}, v, unit ? h('small', {}, ` ${unit}`) : null), h('span', {}, text));
     const most = `most ${count(e.maxUsers)} ${e.maxUsers === 1 ? 'request of this length fits' : 'requests of this length fit'}`,
