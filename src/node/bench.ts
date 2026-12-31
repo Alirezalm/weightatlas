@@ -5,7 +5,18 @@ import { cpus, homedir, hostname, platform, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { bytes } from '../core/format.ts';
-import { benchProblems, gpuSoftware, parseBench, type Bench, type Gpu, type GpuBench, type Live, type Machine } from '../core/hardware.ts';
+import {
+  benchProblems,
+  DISK_MIN,
+  gpuSoftware,
+  parseBench,
+  parseDd,
+  type Bench,
+  type Gpu,
+  type GpuBench,
+  type Live,
+  type Machine,
+} from '../core/hardware.ts';
 import { readLive, run, text, tryRun } from './machine.ts';
 
 // Both programs print every run, and `parseBench` evaluates them. Three rounds make it likely that some runs are undisturbed.
@@ -15,15 +26,17 @@ import Metal
 import MetalPerformanceShaders
 let args = CommandLine.arguments
 if args.count > 1 {
-  // Reads around the file cache. Parts that are already cached still come from memory.
-  let fd = open(args[1], O_RDONLY)
-  if fd >= 0 {
-    _ = fcntl(fd, F_NOCACHE, 1)
-    let n = 16 << 20, buf = UnsafeMutableRawPointer.allocate(byteCount: n, alignment: 16384), t0 = Date()
-    var got = 0
-    while Date().timeIntervalSince(t0) < 1.0 { let r = read(fd, buf, n); if r <= 0 { break }; got += r }
-    if got > 100 << 20 { print("disk \\(Double(got) / Date().timeIntervalSince(t0))") }
-    close(fd)
+  let fd = open(args[1], O_RDONLY), size = Int(lseek(fd, 0, SEEK_END))
+  // What is in the file cache would come from memory, so the cached pages are dropped first. Reads do not add new ones.
+  if size >= ${DISK_MIN}, let map = mmap(nil, size, PROT_READ, MAP_SHARED, fd, 0), map != MAP_FAILED {
+    var pages = [CChar](repeating: 0, count: size / Int(getpagesize()) + 1)
+    if msync(map, size, MS_INVALIDATE) == 0 && mincore(map, size, &pages) == 0 && !pages.contains(where: { $0 & 1 != 0 }) {
+      _ = fcntl(fd, F_NOCACHE, 1); lseek(fd, 0, SEEK_SET)
+      let n = 16 << 20, buf = UnsafeMutableRawPointer.allocate(byteCount: n, alignment: 16384), t0 = Date()
+      var got = 0
+      while Date().timeIntervalSince(t0) < 1.0 { let r = read(fd, buf, n); if r <= 0 { break }; got += r }
+      if got >= ${DISK_MIN} { print("disk \\(Double(got) / Date().timeIntervalSince(t0))") }
+    }
   }
 }
 guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { exit(0) }
@@ -149,6 +162,11 @@ async function cpuBandwidth(threads: number): Promise<number> {
   }
 }
 
+/** Direct reads skip the file cache. `dd` writes its result to the standard error, which `run` does not return. */
+export const linuxDisk = async (file: string): Promise<number | undefined> =>
+  parseDd(await run('sh', ['-c', 'exec dd if="$1" of=/dev/null bs=16M count=64 iflag=direct 2>&1', 'sh', file], 30000));
+const NO_DISK = `The storage was not measured. It needs a model file of at least ${bytes(DISK_MIN)} that is not in use.`;
+
 /** The GPUs that the user allows. On shared servers people hide the GPUs of others, and the benchmark must not touch those. */
 export function allowedGpus(gpus: Gpu[], allowed = process.env.CUDA_VISIBLE_DEVICES): Gpu[] {
   if (allowed === undefined) return gpus;
@@ -220,6 +238,7 @@ export async function runBench(m: Machine, file: string | null): Promise<Bench> 
           const r = parseBench(s);
           add(apple, r.gpus);
           out.disk = r.disk;
+          if (file && !out.disk) notes.push(NO_DISK);
         })
         .catch(e =>
           e.code === 'ENOENT' || /xcode|xcrun/i.test(e.message)
@@ -227,14 +246,12 @@ export async function runBench(m: Machine, file: string | null): Promise<Bench> 
             : fail('GPU benchmark')(e),
         );
     } else if (file && platform() === 'linux') {
-      const t = performance.now(),
-        size = 1 << 30;
-      // Direct reads skip the file cache.
-      await run('dd', [`if=${file}`, 'of=/dev/null', 'bs=16M', 'count=64', 'iflag=direct'], 30000)
-        .then(() => {
-          out.disk = size / ((performance.now() - t) / 1000);
+      await linuxDisk(file)
+        .then(x => {
+          out.disk = x;
+          if (!x) notes.push(NO_DISK);
         })
-        .catch(fail('Disk benchmark'));
+        .catch(fail('Storage benchmark'));
     }
     const allowed = allowedGpus(nvidia),
       split = allowed.filter(g => g.modes?.some(([k, v]) => k === 'MIG' && v === 'Enabled')),

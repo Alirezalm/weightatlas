@@ -89,7 +89,7 @@ The roofline diagram places decode and prefill of the selected model on the meas
 
 ### Benchmark the hardware
 
-**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures the memory bandwidth and the FP16/BF16 compute of every GPU, one after another, and also host memory bandwidth and storage throughput. On a MacBook Pro with M5 Pro it takes 7 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference.
+**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures the memory bandwidth and the FP16/BF16 compute of every GPU, one after another, and also host memory bandwidth and storage throughput. For the storage it reads the largest model file, around the file cache. On a MacBook Pro with M5 Pro it takes 7 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference.
 
 All speed limits use these values. To judge how good they are, the page shows:
 
@@ -189,7 +189,6 @@ Bandwidth and compute come from the benchmark. The estimates assume an FP16 KV c
 - For any other packing, such as BitNet, the number of weights is unknown and there is no estimate.
 - Estimates of speed and cost need a supported architecture: Llama, Mistral, Mixtral, Qwen2, Qwen2.5-VL, Qwen3, Qwen3-MoE, Gemma 2, Gemma 3, gpt-oss or GPT-2. For other models, such as DeepSeek V3 or Qwen3-Next, the app states why there is no estimate. Statistics, findings and comparisons work for every model.
 - For models that also read images, the estimate covers text only. The vision tower counts as memory, but not as work.
-- The storage benchmark can read too high when the file is still in the page cache.
 - Folders opened from the browser may miss symbolic links. Pass the Hugging Face cache on the command line instead.
 
 ## Development

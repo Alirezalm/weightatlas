@@ -152,6 +152,14 @@ export function parseBench(out: string): { gpus: GpuBench[]; disk?: number } {
   return { gpus: gpus.map(g => g.gpu), disk };
 }
 
+/** Less than this is read too fast to tell the speed. */
+export const DISK_MIN = 100e6;
+/** Bytes per second from the messages of `dd`, by GNU or BusyBox. */
+export function parseDd(out: string): number | undefined {
+  const [, bytes, seconds] = /^(\d+) bytes.* copied, ([\d.e+-]+) s/m.exec(out) ?? [];
+  return Number(bytes) >= DISK_MIN && Number(seconds) > 0 ? Number(bytes) / Number(seconds) : undefined;
+}
+
 /** Sentences on what could not be measured. */
 export const benchProblems = (m: Machine, b: Bench): string[] => [
   ...b.gpus.flatMap(g => (g.problem ? [m.gpus.length > 1 ? `GPU ${g.index}: ${g.problem}` : g.problem] : [])),
