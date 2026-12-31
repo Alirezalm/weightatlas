@@ -11,8 +11,11 @@ const DIV = {
   dark: ['#a9e2ea', '#3c9fb5', '#1d5363', '#2c3336', '#7d3f29', '#dd7449', '#fbd0ba'],
 };
 const COMPONENT: Record<Component, { light: string; dark: string }> = {
-  attention: { light: '#257de0', dark: '#338ced' }, mlp: { light: '#f47230', dark: '#e76624' }, embedding: { light: '#00b894', dark: '#00a888' },
-  norm: { light: '#6a4ce2', dark: '#9887ef' }, other: { light: '#f2a600', dark: '#d28e05' },
+  attention: { light: '#257de0', dark: '#338ced' },
+  mlp: { light: '#f47230', dark: '#e76624' },
+  embedding: { light: '#00b894', dark: '#00a888' },
+  norm: { light: '#6a4ce2', dark: '#9887ef' },
+  other: { light: '#f2a600', dark: '#d28e05' },
 };
 export const componentColor = (c: Component): string => COMPONENT[c][mode()];
 export const DTYPES: { label: string; light: string; dark: string; test: (d: string) => boolean }[] = [
@@ -29,8 +32,10 @@ export const isDark = (): boolean => document.documentElement.dataset.theme === 
 const mode = () => (isDark() ? 'dark' : 'light');
 
 function lerp(stops: string[], t: number): RGB {
-  const x = Math.min(1, Math.max(0, t)) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x));
-  const a = rgb(stops[i]), b = rgb(stops[i + 1]);
+  const x = Math.min(1, Math.max(0, t)) * (stops.length - 1),
+    i = Math.min(stops.length - 2, Math.floor(x));
+  const a = rgb(stops[i]),
+    b = rgb(stops[i + 1]);
   return a.map((v, k) => Math.round(v + (b[k] - v) * (x - i))) as RGB;
 }
 
@@ -47,7 +52,8 @@ export function lut(kind: 'seq' | 'div'): Uint8Array {
   return l;
 }
 export function ramp(kind: 'seq' | 'div', t: number): RGB {
-  const l = lut(kind), i = Math.round(Math.min(1, Math.max(0, t)) * 255) * 4;
+  const l = lut(kind),
+    i = Math.round(Math.min(1, Math.max(0, t)) * 255) * 4;
   return [l[i], l[i + 1], l[i + 2]];
 }
 export const css = (c: RGB): string => `rgb(${c[0]},${c[1]},${c[2]})`;

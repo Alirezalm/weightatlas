@@ -11,13 +11,22 @@ import { readLive, readMachine } from './machine.ts';
 import { LoadTest, readMetrics } from './serving.ts';
 
 const MIME: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2', '.txt': 'text/plain',
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain',
 };
 const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 
 async function body(req: IncomingMessage): Promise<any> {
   let s = '';
-  for await (const c of req) { s += c; if (s.length > 1e5) throw new Error('Request too large'); }
+  for await (const c of req) {
+    s += c;
+    if (s.length > 1e5) throw new Error('Request too large');
+  }
   return s ? JSON.parse(s) : {};
 }
 
@@ -27,51 +36,88 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
     const { name, size, mtime } = f.desc;
     return { path: f.path, desc: { kind: 'http', name, size, mtime, url: `/api/file/${i}` } satisfies SourceDesc };
   });
-  let machine: Promise<Machine> | null = null, bench: Promise<Bench> | null = null, measured: Bench | null = null;
-  const load = new LoadTest(), getMachine = () => machine ??= readMachine();
+  let machine: Promise<Machine> | null = null,
+    bench: Promise<Bench> | null = null,
+    measured: Bench | null = null;
+  const load = new LoadTest(),
+    getMachine = () => (machine ??= readMachine());
   // The largest model file stands in for "the disk that models load from".
-  const biggest = () => files.map(f => f.desc).filter(d => d.kind === 'fs').sort((a, b) => b.size - a.size)[0]?.path ?? null;
+  const biggest = () =>
+    files
+      .map(f => f.desc)
+      .filter(d => d.kind === 'fs')
+      .sort((a, b) => b.size - a.size)[0]?.path ?? null;
   const actions: Record<string, (b: any) => Promise<unknown>> = {
     machine: async () => ({ machine: await getMachine(), bench: measured }),
-    live: async () => { await getMachine(); return readLive(); },
+    live: async () => {
+      await getMachine();
+      return readLive();
+    },
     bench: async () => {
       if (load.state.running) throw new Error('Wait for the load test to finish');
-      bench ??= getMachine().then(m => runBench(m, biggest())).finally(() => { bench = null; });
-      return measured = await bench;
+      bench ??= getMachine()
+        .then(m => runBench(m, biggest()))
+        .finally(() => {
+          bench = null;
+        });
+      return (measured = await bench);
     },
     metrics: b => readMetrics(String(b.url), b.key ? String(b.key) : undefined),
-    'load/start': async b => { if (bench) throw new Error('Wait for the benchmark to finish'); load.start(b); return load.state; },
+    'load/start': async b => {
+      if (bench) throw new Error('Wait for the benchmark to finish');
+      load.start(b);
+      return load.state;
+    },
     'load/state': async () => load.state,
-    'load/stop': async () => { load.cancel(); return load.state; },
+    'load/stop': async () => {
+      load.cancel();
+      return load.state;
+    },
   };
   return createServer(async (req, res) => {
-    const fail = (code: number, msg: string) => { res.writeHead(code, { 'Content-Type': 'text/plain' }).end(msg); };
+    const fail = (code: number, msg: string) => {
+      res.writeHead(code, { 'Content-Type': 'text/plain' }).end(msg);
+    };
     // Rejecting foreign Host headers stops other websites from reaching us through DNS rebinding.
     if (!LOCAL.test(req.headers.host ?? '')) return fail(403, 'Forbidden');
-    const name = /^\/api\/(.+)$/.exec(req.url ?? '')?.[1] ?? '', act = req.method === 'POST' && Object.hasOwn(actions, name) ? actions[name] : undefined;
+    const name = /^\/api\/(.+)$/.exec(req.url ?? '')?.[1] ?? '',
+      act = req.method === 'POST' && Object.hasOwn(actions, name) ? actions[name] : undefined;
     if (act) {
       // Browsers do not let other websites send this header without permission, which is never given.
       if (req.headers['x-weight-atlas'] !== '1') return fail(403, 'Forbidden');
-      try { const r = JSON.stringify(await act(await body(req))); res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(r); }
-      catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message })); }
+      try {
+        const r = JSON.stringify(await act(await body(req)));
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(r);
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: (e as Error).message }));
+      }
       return;
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method not allowed');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     let path: string;
-    try { path = new URL(req.url ?? '/', 'http://localhost').pathname; } catch { return fail(400, 'Bad path'); }
+    try {
+      path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      return fail(400, 'Bad path');
+    }
 
-    if (path === '/api/files') return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(list));
+    if (path === '/api/files')
+      return void res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(list));
     const hit = /^\/api\/file\/(\d+)$/.exec(path);
     if (hit) {
       const desc = files[Number(hit[1])]?.desc;
       if (desc?.kind !== 'fs') return fail(404, 'Not found');
       const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
-      const start = m ? Number(m[1]) : 0, end = m ? Math.min(Number(m[2]), desc.size - 1) : desc.size - 1;
+      const start = m ? Number(m[1]) : 0,
+        end = m ? Math.min(Number(m[2]), desc.size - 1) : desc.size - 1;
       if (start > end) return fail(416, 'Range not satisfiable');
       res.writeHead(m ? 206 : 200, {
-        'Content-Type': 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': end - start + 1,
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+        'Content-Length': end - start + 1,
         ...(m ? { 'Content-Range': `bytes ${start}-${end}/${desc.size}` } : {}),
       });
       if (req.method === 'HEAD') return void res.end();
@@ -82,10 +128,18 @@ export function makeServer(webRoot: string, files: FoundFile[]): Server {
     }
 
     let file: string;
-    try { file = normalize(join(webRoot, path === '/' ? 'index.html' : decodeURIComponent(path))); } catch { return fail(400, 'Bad path'); }
+    try {
+      file = normalize(join(webRoot, path === '/' ? 'index.html' : decodeURIComponent(path)));
+    } catch {
+      return fail(400, 'Bad path');
+    }
     if (!file.startsWith(webRoot + sep)) return fail(403, 'Forbidden');
     let data: Buffer;
-    try { data = await readFile(file); } catch { return fail(404, 'Not found'); }
+    try {
+      data = await readFile(file);
+    } catch {
+      return fail(404, 'Not found');
+    }
     res.writeHead(200, { 'Content-Type': MIME[extname(file)] ?? 'application/octet-stream' }).end(data);
   });
 }

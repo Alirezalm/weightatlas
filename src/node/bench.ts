@@ -119,43 +119,94 @@ print("flops", flops)
 async function cpuBandwidth(threads: number): Promise<number> {
   const code = `const {parentPort:p,workerData:w}=require('node:worker_threads');const f=new Int32Array(w.flag),n=1<<25;const a=new Uint8Array(n).fill(1),b=new Uint8Array(n).fill(2);
     Atomics.add(f,1,1);Atomics.notify(f,1);Atomics.wait(f,0,0);const t=performance.now();let c=0;while(performance.now()-t<700){b.set(a);c++}p.postMessage(2*n*c/((performance.now()-t)/1000));`;
-  const flag = new SharedArrayBuffer(8), f = new Int32Array(flag), list = Array.from({ length: threads }, () => new Worker(code, { eval: true, workerData: { flag } }));
+  const flag = new SharedArrayBuffer(8),
+    f = new Int32Array(flag),
+    list = Array.from({ length: threads }, () => new Worker(code, { eval: true, workerData: { flag } }));
   try {
-    const done = Promise.all(list.map(w => new Promise<number>((ok, no) => { w.once('message', ok); w.once('error', no); })));
+    const done = Promise.all(
+      list.map(
+        w =>
+          new Promise<number>((ok, no) => {
+            w.once('message', ok);
+            w.once('error', no);
+          }),
+      ),
+    );
     done.catch(() => {});
     // All threads must have touched their memory before any of them starts the clock.
     for (let i = 0; i < 100 && Atomics.load(f, 1) < threads; i++) await new Promise(r => setTimeout(r, 50));
-    Atomics.store(f, 0, 1); Atomics.notify(f, 0);
+    Atomics.store(f, 0, 1);
+    Atomics.notify(f, 0);
     return (await done).reduce((a, b) => a + b, 0);
-  } finally { for (const w of list) void w.terminate(); }
+  } finally {
+    for (const w of list) void w.terminate();
+  }
 }
 
 export async function runBench(m: Machine, file: string | null): Promise<Bench> {
-  const notes: string[] = [], out: Bench = { at: Date.now(), notes }, dir = await mkdtemp(join(tmpdir(), 'weightatlas-'));
-  const fail = (what: string) => (e: Error) => { notes.push(`${what}: ${e.message.split('\n').filter(Boolean).at(-1)}`); };
+  const notes: string[] = [],
+    out: Bench = { at: Date.now(), notes },
+    dir = await mkdtemp(join(tmpdir(), 'weightatlas-'));
+  const fail = (what: string) => (e: Error) => {
+    notes.push(`${what}: ${e.message.split('\n').filter(Boolean).at(-1)}`);
+  };
   // One after another, because they compete for the same memory.
   try {
     if (platform() === 'darwin') {
       const src = join(dir, 'bench.swift');
       await writeFile(src, SWIFT);
-      await run('xcrun', ['swiftc', '-O', '-o', join(dir, 'bench'), src], 90000).then(() => run(join(dir, 'bench'), file ? [file] : [], 40000)).then(s => {
-        const r = parseBench(s);
-        out.sweep = r.sweep; out.gpuBandwidth = r.bandwidth; out.gpuFlops = r.flops; out.gpuUsable = r.usable; out.disk = r.disk;
-      }).catch(e => (e.code === 'ENOENT' || /xcode|xcrun/i.test(e.message) ? notes.push('The GPU benchmark needs the Xcode command line tools: xcode-select --install') : fail('GPU benchmark')(e)));
+      await run('xcrun', ['swiftc', '-O', '-o', join(dir, 'bench'), src], 90000)
+        .then(() => run(join(dir, 'bench'), file ? [file] : [], 40000))
+        .then(s => {
+          const r = parseBench(s);
+          out.sweep = r.sweep;
+          out.gpuBandwidth = r.bandwidth;
+          out.gpuFlops = r.flops;
+          out.gpuUsable = r.usable;
+          out.disk = r.disk;
+        })
+        .catch(e =>
+          e.code === 'ENOENT' || /xcode|xcrun/i.test(e.message)
+            ? notes.push('The GPU benchmark needs the Xcode command line tools: xcode-select --install')
+            : fail('GPU benchmark')(e),
+        );
     } else {
       if (m.gpus.some(g => g.vendor === 'nvidia')) {
         const src = join(dir, 'bench.py');
         await writeFile(src, TORCH);
-        await run(process.env.WEIGHTATLAS_PYTHON ?? 'python3', ['-I', src], 90000).then(s => { const r = parseBench(s); out.sweep = r.sweep; out.gpuBandwidth = r.bandwidth; out.gpuFlops = r.flops; })
-          .catch(e => (/No module named 'torch'|ENOENT/.test(e.message) ? notes.push('The GPU benchmark needs PyTorch. Start the tool from the environment where vLLM is installed, or set WEIGHTATLAS_PYTHON.') : fail('GPU benchmark')(e)));
+        await run(process.env.WEIGHTATLAS_PYTHON ?? 'python3', ['-I', src], 90000)
+          .then(s => {
+            const r = parseBench(s);
+            out.sweep = r.sweep;
+            out.gpuBandwidth = r.bandwidth;
+            out.gpuFlops = r.flops;
+          })
+          .catch(e =>
+            /No module named 'torch'|ENOENT/.test(e.message)
+              ? notes.push(
+                  'The GPU benchmark needs PyTorch. Start the tool from the environment where vLLM is installed, or set WEIGHTATLAS_PYTHON.',
+                )
+              : fail('GPU benchmark')(e),
+          );
       }
       if (file) {
-        const t = performance.now(), size = 1 << 30;
+        const t = performance.now(),
+          size = 1 << 30;
         // Direct reads skip the file cache.
-        await run('dd', [`if=${file}`, 'of=/dev/null', 'bs=16M', 'count=64', 'iflag=direct'], 30000).then(() => { out.disk = size / ((performance.now() - t) / 1000); }).catch(fail('Disk benchmark'));
+        await run('dd', [`if=${file}`, 'of=/dev/null', 'bs=16M', 'count=64', 'iflag=direct'], 30000)
+          .then(() => {
+            out.disk = size / ((performance.now() - t) / 1000);
+          })
+          .catch(fail('Disk benchmark'));
       }
     }
-    await cpuBandwidth(Math.max(1, Math.min(32, Math.floor(m.cpu.limit ?? m.cpu.physical), cpus().length))).then(x => { out.cpuBandwidth = x; }).catch(fail('Memory benchmark'));
-  } finally { await rm(dir, { recursive: true, force: true }); }
+    await cpuBandwidth(Math.max(1, Math.min(32, Math.floor(m.cpu.limit ?? m.cpu.physical), cpus().length)))
+      .then(x => {
+        out.cpuBandwidth = x;
+      })
+      .catch(fail('Memory benchmark'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
   return out;
 }

@@ -19,7 +19,7 @@ No runtime dependencies, no account, no telemetry. Checkpoints are read in place
 
 ## Installation
 
-Requires [Node.js](https://nodejs.org) 20.3 or newer. Clone this repository, then run in its folder:
+Requires [Node.js](https://nodejs.org) 22.18 or newer. Clone this repository, then run in its folder:
 
 ```sh
 npm install    # installs the build tools and builds the app
@@ -164,16 +164,21 @@ Estimates use benchmark results when available, otherwise spec-sheet figures. Th
 ## Development
 
 ```sh
-npm run dev      # dev server with live reload
-npm test         # needs Node.js 22.18 or newer
-npm run build    # type check and production build
+npm run dev            # dev server with live reload
+npm run format         # format all files
+npm run lint           # check code and formatting
+npm run build          # type check and production build
+npm test
+npm run test:browser   # tests the built app, needs Google Chrome
 ```
 
 `src/core` contains parsing and analysis without browser or Node.js dependencies, `src/ui` the web app, and `src/node` the command line and local server.
 
 ## Contributing
 
-Issues and pull requests are welcome. Most useful right now are results from NVIDIA hardware: the output of `nvidia-smi` and `nvidia-smi topo -m`, a screenshot of the Hardware page, and load test results. Remove anything confidential first. Please run `npm run build` and `npm test` before opening a pull request.
+Issues and pull requests are welcome. Most useful right now are results from NVIDIA hardware: the output of `nvidia-smi` and `nvidia-smi topo -m`, a screenshot of the Hardware page, and load test results. Remove anything confidential first. Please run `npm run lint`, `npm run build`, `npm test` and `npm run test:browser` before opening a pull request.
+
+One commit only reformatted the code. To skip it in `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
 
 ## License
 

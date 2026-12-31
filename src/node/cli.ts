@@ -38,49 +38,83 @@ class Pool {
   private waiting: (() => void)[] = [];
   private all: Worker[] = [];
   constructor(size: number) {
-    for (let i = 0; i < size; i++) { const w = new Worker(join(HERE, 'worker.mjs')); this.all.push(w); this.idle.push(w); }
+    for (let i = 0; i < size; i++) {
+      const w = new Worker(join(HERE, 'worker.mjs'));
+      this.all.push(w);
+      this.idle.push(w);
+    }
   }
   async run<J extends Job>(job: J): Promise<JobResult[J['type']]> {
     while (!this.idle.length) await new Promise<void>(r => this.waiting.push(r));
     const w = this.idle.pop()!;
     try {
       return await new Promise((ok, no) => {
-        w.once('message', m => { w.off('error', no); m.error ? no(new Error(m.error)) : ok(m.result); });
+        w.once('message', m => {
+          w.off('error', no);
+          m.error ? no(new Error(m.error)) : ok(m.result);
+        });
         w.once('error', no);
         w.postMessage({ id: 0, job });
       });
-    } finally { this.idle.push(w); this.waiting.shift()?.(); }
+    } finally {
+      this.idle.push(w);
+      this.waiting.shift()?.();
+    }
   }
-  close(): void { for (const w of this.all) void w.terminate(); }
+  close(): void {
+    for (const w of this.all) void w.terminate();
+  }
 }
 
 async function openOne(path: string): Promise<Model> {
   const models = groupModels(await findFiles(path));
   if (!models.length) throw new Error(`No .safetensors files in ${path}`);
-  if (models.length > 1) throw new Error(`${path} holds ${models.length} models; point at one of them:\n${models.slice(0, 20).map(m => `  ${m.location}  (${m.name})`).join('\n')}`);
+  if (models.length > 1)
+    throw new Error(
+      `${path} holds ${models.length} models; point at one of them:\n${models
+        .slice(0, 20)
+        .map(m => `  ${m.location}  (${m.name})`)
+        .join('\n')}`,
+    );
   return loadModel(models[0]);
 }
 
 async function check(path: string, o: { baseline?: string; json?: boolean; markdown?: boolean; 'fail-on'?: string }): Promise<number> {
   const failOn = o['fail-on'] ?? 'critical';
   if (!['critical', 'warning', 'never'].includes(failOn)) throw new Error('--fail-on must be critical, warning or never');
-  const model = await openOne(path), base = o.baseline ? await openOne(o.baseline) : null;
+  const model = await openOne(path),
+    base = o.baseline ? await openOne(o.baseline) : null;
   const pool = new Pool(Math.max(1, Math.min(8, availableParallelism() - 1)));
-  const stats = new Map<string, Stats>(), diff = new Map<string, DiffStats>();
+  const stats = new Map<string, Stats>(),
+    diff = new Map<string, DiffStats>();
   const t0 = performance.now();
   try {
     const order = model.tensors.filter(t => t.kind !== 'opaque' && t.params > 0).sort((a, b) => b.bytes - a.bytes);
-    await Promise.all(order.map(async t => { stats.set(t.name, await pool.run({ type: 'scan', ref: t.ref })); }));
-    if (base) await Promise.all([...matchTensors(model, base)].map(async ([n, b]) => {
-      diff.set(n, await pool.run({ type: 'diff', a: model.byName.get(n)!.ref, b: b.ref }));
-    }));
-  } finally { pool.close(); }
+    await Promise.all(
+      order.map(async t => {
+        stats.set(t.name, await pool.run({ type: 'scan', ref: t.ref }));
+      }),
+    );
+    if (base)
+      await Promise.all(
+        [...matchTensors(model, base)].map(async ([n, b]) => {
+          diff.set(n, await pool.run({ type: 'diff', a: model.byName.get(n)!.ref, b: b.ref }));
+        }),
+      );
+  } finally {
+    pool.close();
+  }
 
   const report = buildReport(model, stats, base ? { name: base.name, stats: diff } : undefined);
-  if (o.json) console.log(JSON.stringify(report, (_, v) => typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? null : String(v)) : v, 2));
+  if (o.json)
+    console.log(
+      JSON.stringify(report, (_, v) => (typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? null : String(v)) : v), 2),
+    );
   else if (o.markdown) console.log(reportMarkdown(report));
   else {
-    console.log(`${model.name}: ${count(model.params)} parameters, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`);
+    console.log(
+      `${model.name}: ${count(model.params)} parameters, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`,
+    );
     if (!report.findings.length) console.log('No issues found.');
     for (const f of report.findings) {
       console.log(`${f.severity.toUpperCase().padEnd(9)}${f.title}`);
@@ -89,7 +123,8 @@ async function check(path: string, o: { baseline?: string; json?: boolean; markd
     }
     if (base) {
       console.log(`\nCompared with ${base.name}: ${diff.size} of ${model.tensors.length} tensors matched. Largest changes:`);
-      for (const [n, d] of [...diff].sort((a, b) => b[1].relative - a[1].relative).slice(0, 10)) console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
+      for (const [n, d] of [...diff].sort((a, b) => b[1].relative - a[1].relative).slice(0, 10))
+        console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
       if (!diff.size) console.log('  No tensors matched by name and shape.');
     }
   }
@@ -117,11 +152,18 @@ async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean })
   });
   const url = `http://localhost:${port}`;
   console.log(`Weight Atlas is running at ${url}`);
-  console.log(paths.length ? `Found ${plural(groupModels(files).length, 'model')} in ${paths.join(', ')}` : 'No folder given. Open one from the page.');
+  console.log(
+    paths.length
+      ? `Found ${plural(groupModels(files).length, 'model')} in ${paths.join(', ')}`
+      : 'No folder given. Open one from the page.',
+  );
   console.log('Press Ctrl+C to stop.');
   if (!o['no-open']) {
-    const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', url]] : ['xdg-open', [url]];
-    spawn(cmd as string, args as string[], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+    const [cmd, args] =
+      process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', url]] : ['xdg-open', [url]];
+    spawn(cmd as string, args as string[], { stdio: 'ignore', detached: true })
+      .on('error', () => {})
+      .unref();
   }
 }
 
@@ -129,8 +171,13 @@ try {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      help: { type: 'boolean', short: 'h' }, port: { type: 'string' }, 'no-open': { type: 'boolean' },
-      baseline: { type: 'string' }, json: { type: 'boolean' }, markdown: { type: 'boolean' }, 'fail-on': { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+      port: { type: 'string' },
+      'no-open': { type: 'boolean' },
+      baseline: { type: 'string' },
+      json: { type: 'boolean' },
+      markdown: { type: 'boolean' },
+      'fail-on': { type: 'string' },
     },
   });
   if (values.help) console.log(HELP);

@@ -21,12 +21,19 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
   const server = makeServer(join(dir, 'snap'), files).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   const port = (server.address() as AddressInfo).port;
-  const get = (path: string, headers = {}) => new Promise<{ status: number; body: string }>((ok, no) => {
-    request({ port, host: '127.0.0.1', path, headers }, res => {
-      let body = '';
-      res.on('data', d => { body += d; }).on('end', () => ok({ status: res.statusCode!, body }));
-    }).on('error', no).end();
-  });
+  const get = (path: string, headers = {}) =>
+    new Promise<{ status: number; body: string }>((ok, no) => {
+      request({ port, host: '127.0.0.1', path, headers }, res => {
+        let body = '';
+        res
+          .on('data', d => {
+            body += d;
+          })
+          .on('end', () => ok({ status: res.statusCode!, body }));
+      })
+        .on('error', no)
+        .end();
+    });
   try {
     assert.deepEqual(await get('/api/file/0', { Range: 'bytes=2-4' }), { status: 206, body: '234' });
     assert.equal((await get('/api/file/0', { Range: 'bytes=50-60' })).status, 416);
@@ -36,5 +43,8 @@ test('serves ranges of discovered files only, to local hosts only', async () => 
     assert.equal((await get('/api/unknown')).status, 404); // must not stop the server
     assert.equal((await get('//')).status, 400);
     assert.ok(!(await get('/api/files')).body.includes(dir)); // no absolute paths leak
-  } finally { server.close(); await rm(dir, { recursive: true }); }
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true });
+  }
 });

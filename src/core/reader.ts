@@ -18,7 +18,9 @@ export async function readRows(ref: TensorRef, r0: number, r1: number): Promise<
 }
 
 async function readQuantRows(ref: TensorRef, q: Quant, r0: number, r1: number): Promise<Values> {
-  const cols = ref.cols, groups = cols / q.group, rowBytes = cols * q.bits / 8;
+  const cols = ref.cols,
+    groups = cols / q.group,
+    rowBytes = (cols * q.bits) / 8;
   const p = ref.part;
   const small = (s: Part) => {
     const b = dtypeBytes(s.dtype) * groups;
@@ -26,14 +28,20 @@ async function readQuantRows(ref: TensorRef, q: Quant, r0: number, r1: number): 
   };
   const [packed, scales, biases] = await Promise.all([
     readBytes(p.src, p.start + r0 * rowBytes, p.start + r1 * rowBytes).then(x => new Uint8Array(x)),
-    small(q.scales), small(q.biases),
+    small(q.scales),
+    small(q.biases),
   ]);
-  const n = (r1 - r0) * cols, out = new Float32Array(n), bits = q.bits, mask = (1 << bits) - 1;
+  const n = (r1 - r0) * cols,
+    out = new Float32Array(n),
+    bits = q.bits,
+    mask = (1 << bits) - 1;
   for (let g = 0, i = 0; i < n; g++) {
-    const s = scales[g], b = biases[g];
+    const s = scales[g],
+      b = biases[g];
     for (let k = 0; k < q.group; k++, i++) {
-      const at = i * bits, byte = Math.floor(at / 8);
-      const word = packed[byte] | (packed[byte + 1] ?? 0) << 8;
+      const at = i * bits,
+        byte = Math.floor(at / 8);
+      const word = packed[byte] | ((packed[byte + 1] ?? 0) << 8);
       out[i] = ((word >> (at & 7)) & mask) * s + b;
     }
   }

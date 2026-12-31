@@ -11,31 +11,94 @@ import { Roofline } from './roofline.ts';
 export const speed = (b: number): string => `${bytes(b)}/s`;
 const link = (bits: number) => (bits >= 1e9 ? `${Number((bits / 1e9).toFixed(1))} Gbit/s` : `${Math.round(bits / 1e6)} Mbit/s`);
 export const flops = (f: number) => `${(f / 1e12).toFixed(f < 1e14 ? 1 : 0)} TFLOPS`;
-export const duration = (s: number): string => (s === 0 ? '0' : s < 0.0009995 ? `${Number((s * 1e6).toPrecision(2))} µs` : s < 0.9995 ? `${(s * 1000).toFixed(s < 0.00995 ? 1 : 0)} ms` : s < 60 ? `${s.toFixed(s < 9.95 ? 1 : 0)} s` : s < 5400 ? `${(s / 60).toFixed(s < 600 ? 1 : 0)} min` : `${(s / 3600).toFixed(1)} h`);
-export const advice = (list: Advice[]): HTMLElement => h('ul', { class: 'advice' }, list.map(a => h('li', {}, h('span', { class: `sev ${a.severity}` }, icon(a.severity)), h('div', {}, h('b', {}, a.title), h('p', { class: 'muted' }, a.why)))));
-export const block = (title: string, note: string, ...kids: (Node | null)[]): HTMLElement => h('section', { class: 'block' }, h('header', {}, h('h2', {}, title), note ? h('p', { class: 'muted' }, note) : null), ...kids);
+export const duration = (s: number): string =>
+  s === 0
+    ? '0'
+    : s < 0.0009995
+      ? `${Number((s * 1e6).toPrecision(2))} µs`
+      : s < 0.9995
+        ? `${(s * 1000).toFixed(s < 0.00995 ? 1 : 0)} ms`
+        : s < 60
+          ? `${s.toFixed(s < 9.95 ? 1 : 0)} s`
+          : s < 5400
+            ? `${(s / 60).toFixed(s < 600 ? 1 : 0)} min`
+            : `${(s / 3600).toFixed(1)} h`;
+export const advice = (list: Advice[]): HTMLElement =>
+  h(
+    'ul',
+    { class: 'advice' },
+    list.map(a =>
+      h(
+        'li',
+        {},
+        h('span', { class: `sev ${a.severity}` }, icon(a.severity)),
+        h('div', {}, h('b', {}, a.title), h('p', { class: 'muted' }, a.why)),
+      ),
+    ),
+  );
+export const block = (title: string, note: string, ...kids: (Node | null)[]): HTMLElement =>
+  h('section', { class: 'block' }, h('header', {}, h('h2', {}, title), note ? h('p', { class: 'muted' }, note) : null), ...kids);
 
-export const gpuNames = (g: Gpu[]): string => [...new Set(g.map(x => x.name))].map(n => { const k = g.filter(x => x.name === n).length; return k > 1 ? `${k} × ${n}` : n; }).join(' + ');
+export const gpuNames = (g: Gpu[]): string =>
+  [...new Set(g.map(x => x.name))]
+    .map(n => {
+      const k = g.filter(x => x.name === n).length;
+      return k > 1 ? `${k} × ${n}` : n;
+    })
+    .join(' + ');
 
-interface Gauge { el: HTMLElement; update: () => void }
+interface Gauge {
+  el: HTMLElement;
+  update: () => void;
+}
 function gauge(label: string, get: (l: Live) => number | null, max: number | undefined, format: (v: number) => string, of = ''): Gauge {
-  const now = h('b', { class: 'num' }), plot = new Plot({ height: 74, label, y: format, x: v => (v === 0 ? 'now' : `${Math.round(-v)} s ago`), max, domain: [-KEEP, 0] });
+  const now = h('b', { class: 'num' }),
+    plot = new Plot({ height: 74, label, y: format, x: v => (v === 0 ? 'now' : `${Math.round(-v)} s ago`), max, domain: [-KEEP, 0] });
   return {
-    el: h('div', { class: 'gauge' }, h('div', { class: 'gauge-head' }, h('span', { class: 'muted' }, label), h('span', {}, now, of ? h('span', { class: 'muted' }, ` of ${of}`) : null)), plot.el),
-    update: () => { const t = box.last?.t ?? 0, v = box.last && get(box.last); now.textContent = v === null ? '–' : format(v); plot.set([{ name: label, cls: 's1', area: true, points: box.live.map(l => [(l.t - t) / 1000, get(l) ?? NaN]) }]); },
+    el: h(
+      'div',
+      { class: 'gauge' },
+      h(
+        'div',
+        { class: 'gauge-head' },
+        h('span', { class: 'muted' }, label),
+        h('span', {}, now, of ? h('span', { class: 'muted' }, ` of ${of}`) : null),
+      ),
+      plot.el,
+    ),
+    update: () => {
+      const t = box.last?.t ?? 0,
+        v = box.last && get(box.last);
+      now.textContent = v === null ? '–' : format(v);
+      plot.set([{ name: label, cls: 's1', area: true, points: box.live.map(l => [(l.t - t) / 1000, get(l) ?? NaN]) }]);
+    },
   };
 }
 
 /** One row per core, one column per second. */
 function coreMap(): Gauge {
-  const c = h('canvas', { role: 'img', 'aria-label': 'Load of each CPU core over the last three minutes' }), host = h('div', { class: 'core-map' }, c), n = () => box.last?.cores.length ?? 1;
+  const c = h('canvas', { role: 'img', 'aria-label': 'Load of each CPU core over the last three minutes' }),
+    host = h('div', { class: 'core-map' }, c),
+    n = () => box.last?.cores.length ?? 1;
   const update = () => {
-    const w = host.clientWidth; if (!w) return;
-    const row = Math.max(2, Math.min(13, Math.floor(190 / n()))), g = canvasSize(c, w, row * n()), cw = w / KEEP;
-    box.live.forEach((l, i) => { const x = (KEEP - box.live.length + i) * cw; l.cores.forEach((v, k) => { g.fillStyle = css(ramp('seq', v)); g.fillRect(x, k * row, cw + 0.6, row - (row > 4 ? 1 : 0)); }); });
+    const w = host.clientWidth;
+    if (!w) return;
+    const row = Math.max(2, Math.min(13, Math.floor(190 / n()))),
+      g = canvasSize(c, w, row * n()),
+      cw = w / KEEP;
+    box.live.forEach((l, i) => {
+      const x = (KEEP - box.live.length + i) * cw;
+      l.cores.forEach((v, k) => {
+        g.fillStyle = css(ramp('seq', v));
+        g.fillRect(x, k * row, cw + 0.6, row - (row > 4 ? 1 : 0));
+      });
+    });
   };
   host.addEventListener('pointermove', e => {
-    const b = c.getBoundingClientRect(), i = Math.floor((e.clientX - b.left) / b.width * KEEP) - (KEEP - box.live.length), k = Math.min(n() - 1, Math.floor((e.clientY - b.top) / b.height * n())), v = box.live[i]?.cores[k];
+    const b = c.getBoundingClientRect(),
+      i = Math.floor(((e.clientX - b.left) / b.width) * KEEP) - (KEEP - box.live.length),
+      k = Math.min(n() - 1, Math.floor(((e.clientY - b.top) / b.height) * n())),
+      v = box.live[i]?.cores[k];
     tooltip(v === undefined ? null : e, `Core ${k}: ${Math.round((v ?? 0) * 100)}%`);
   });
   host.addEventListener('pointerleave', () => tooltip(null));
@@ -52,111 +115,410 @@ export class HardwareView {
   private net = h('tbody');
   private roof = new Roofline();
 
-  constructor() { box.onTick(() => { if (this.el.isConnected) this.tick(); }); }
+  constructor() {
+    box.onTick(() => {
+      if (this.el.isConnected) this.tick();
+    });
+  }
 
   render(): void {
     void box.load();
     const m = box.machine;
-    if (!m) { this.key = ''; this.el.replaceChildren(h('p', { class: 'empty' }, box.error || 'Reading the hardware…')); return; }
+    if (!m) {
+      this.key = '';
+      this.el.replaceChildren(h('p', { class: 'empty' }, box.error || 'Reading the hardware…'));
+      return;
+    }
     const key = JSON.stringify([m, box.bench, box.benching, box.error, app.model?.name, document.documentElement.dataset.theme]);
     if (key === this.key) return;
-    this.key = key; this.gauges = []; this.tipKey = '';
-    const add = (g: Gauge) => { this.gauges.push(g); return g.el; }, c = m.cpu;
-    const measure = h('button', { class: 'primary', disabled: box.benching, onclick: () => void box.measure() }, box.benching ? 'Running benchmark…' : box.bench ? 'Rerun benchmark' : 'Run benchmark');
-    this.el.replaceChildren(h('div', { class: 'deck-inner' },
-      h('header', { class: 'deck-head' }, h('div', {}, h('h1', {}, m.gpus.length ? gpuNames(m.gpus) : c.name),
-        h('p', { class: 'muted' }, [m.gpus.length && m.gpus[0].name !== c.name ? c.name : '', `${bytes(m.memory.total)} ${m.memory.unified ? 'shared by CPU and GPU' : 'main memory'}`, m.os].filter(Boolean).join(' · '))), measure),
-      box.error ? h('div', { class: 'error', role: 'alert' }, box.error) : null, this.tips,
-      block('Bandwidth hierarchy', `Each decode step reads the active weights from GPU memory, so its bandwidth bounds decode throughput. ${box.bench ? '' : 'Run the benchmark to measure achievable bandwidth and compute; it takes about 20 seconds at full load.'}`, this.ladder()),
-      this.roofline(),
-      block(m.gpus.length > 1 ? 'GPUs' : 'GPU', 'Utilization is the fraction of time any kernel was running. It does not measure compute efficiency.',
-        m.gpus.length > 2 ? this.gpuTable(m.gpus, add) : m.gpus.length ? h('div', { class: 'gpus' }, m.gpus.map(g => this.gpu(g, add))) : h('p', { class: 'muted' }, 'No supported GPU detected.')),
-      block('CPU', `${c.clusters.length ? c.clusters.map(x => `${x.count} ${x.name} cores`).join(', ') : `${plural(c.physical, 'core')}, ${plural(c.logical, 'thread')}`}. One row per ${c.logical > c.physical ? 'thread' : 'core'}; ${isDark() ? 'brighter' : 'darker'} means higher utilization, newest on the right.`,
-        add(coreMap()),
-        h('div', { class: 'cols' }, add(gauge('Utilization', l => l.cores.reduce((a, b) => a + b, 0) / l.cores.length * 100, 100, v => `${Math.round(v)}%`)), add(gauge('Memory used', l => l.memUsed, m.memory.total, bytes, bytes(m.memory.total))),
-          rows([['Instruction sets', c.features.join(', ') || '–'], ...(c.governor ? [['Governor', c.governor] as [string, string]] : []), ...(c.limit ? [['Container limit', `${Number(c.limit.toFixed(1))} cores`] as [string, string]] : []), ...(m.memory.limit ? [['Container memory', bytes(m.memory.limit)] as [string, string]] : []), ...(m.shm !== undefined ? [['Shared memory (/dev/shm)', bytes(m.shm)] as [string, string]] : []), ...c.numa.map(n => [`NUMA node ${n.id}`, `${bytes(n.memory)}, CPUs ${n.cpus}`] as [string, string])]))),
-      m.topology ? block('GPU interconnect topology', 'As in nvidia-smi topo -m. NV#: NVLink with # links. PIX, PXB: PCIe switches. PHB, NODE, SYS: through the CPU host bridge, slower.', this.topology(m.topology)) : null,
-      block('Network', '', h('div', { class: 'scroll' }, h('table', { class: 'plain' }, h('thead', {}, h('tr', {}, ['Interface', 'Type', 'Link rate', 'RX', 'TX'].map(x => h('th', {}, x)))), this.net))),
-      block('Software', '', rows(m.software)),
-      m.notes.length || box.bench?.notes.length ? h('ul', { class: 'notes muted' }, [...m.notes, ...(box.bench?.notes ?? [])].map(n => h('li', {}, n))) : null));
+    this.key = key;
+    this.gauges = [];
+    this.tipKey = '';
+    const add = (g: Gauge) => {
+        this.gauges.push(g);
+        return g.el;
+      },
+      c = m.cpu;
+    const measure = h(
+      'button',
+      { class: 'primary', disabled: box.benching, onclick: () => void box.measure() },
+      box.benching ? 'Running benchmark…' : box.bench ? 'Rerun benchmark' : 'Run benchmark',
+    );
+    this.el.replaceChildren(
+      h(
+        'div',
+        { class: 'deck-inner' },
+        h(
+          'header',
+          { class: 'deck-head' },
+          h(
+            'div',
+            {},
+            h('h1', {}, m.gpus.length ? gpuNames(m.gpus) : c.name),
+            h(
+              'p',
+              { class: 'muted' },
+              [
+                m.gpus.length && m.gpus[0].name !== c.name ? c.name : '',
+                `${bytes(m.memory.total)} ${m.memory.unified ? 'shared by CPU and GPU' : 'main memory'}`,
+                m.os,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            ),
+          ),
+          measure,
+        ),
+        box.error ? h('div', { class: 'error', role: 'alert' }, box.error) : null,
+        this.tips,
+        block(
+          'Bandwidth hierarchy',
+          `Each decode step reads the active weights from GPU memory, so its bandwidth bounds decode throughput. ${box.bench ? '' : 'Run the benchmark to measure achievable bandwidth and compute; it takes about 20 seconds at full load.'}`,
+          this.ladder(),
+        ),
+        this.roofline(),
+        block(
+          m.gpus.length > 1 ? 'GPUs' : 'GPU',
+          'Utilization is the fraction of time any kernel was running. It does not measure compute efficiency.',
+          m.gpus.length > 2
+            ? this.gpuTable(m.gpus, add)
+            : m.gpus.length
+              ? h(
+                  'div',
+                  { class: 'gpus' },
+                  m.gpus.map(g => this.gpu(g, add)),
+                )
+              : h('p', { class: 'muted' }, 'No supported GPU detected.'),
+        ),
+        block(
+          'CPU',
+          `${c.clusters.length ? c.clusters.map(x => `${x.count} ${x.name} cores`).join(', ') : `${plural(c.physical, 'core')}, ${plural(c.logical, 'thread')}`}. One row per ${c.logical > c.physical ? 'thread' : 'core'}; ${isDark() ? 'brighter' : 'darker'} means higher utilization, newest on the right.`,
+          add(coreMap()),
+          h(
+            'div',
+            { class: 'cols' },
+            add(
+              gauge(
+                'Utilization',
+                l => (l.cores.reduce((a, b) => a + b, 0) / l.cores.length) * 100,
+                100,
+                v => `${Math.round(v)}%`,
+              ),
+            ),
+            add(gauge('Memory used', l => l.memUsed, m.memory.total, bytes, bytes(m.memory.total))),
+            rows([
+              ['Instruction sets', c.features.join(', ') || '–'],
+              ...(c.governor ? [['Governor', c.governor] as [string, string]] : []),
+              ...(c.limit ? [['Container limit', `${Number(c.limit.toFixed(1))} cores`] as [string, string]] : []),
+              ...(m.memory.limit ? [['Container memory', bytes(m.memory.limit)] as [string, string]] : []),
+              ...(m.shm !== undefined ? [['Shared memory (/dev/shm)', bytes(m.shm)] as [string, string]] : []),
+              ...c.numa.map(n => [`NUMA node ${n.id}`, `${bytes(n.memory)}, CPUs ${n.cpus}`] as [string, string]),
+            ]),
+          ),
+        ),
+        m.topology
+          ? block(
+              'GPU interconnect topology',
+              'As in nvidia-smi topo -m. NV#: NVLink with # links. PIX, PXB: PCIe switches. PHB, NODE, SYS: through the CPU host bridge, slower.',
+              this.topology(m.topology),
+            )
+          : null,
+        block(
+          'Network',
+          '',
+          h(
+            'div',
+            { class: 'scroll' },
+            h(
+              'table',
+              { class: 'plain' },
+              h(
+                'thead',
+                {},
+                h(
+                  'tr',
+                  {},
+                  ['Interface', 'Type', 'Link rate', 'RX', 'TX'].map(x => h('th', {}, x)),
+                ),
+              ),
+              this.net,
+            ),
+          ),
+        ),
+        block('Software', '', rows(m.software)),
+        m.notes.length || box.bench?.notes.length
+          ? h(
+              'ul',
+              { class: 'notes muted' },
+              [...m.notes, ...(box.bench?.notes ?? [])].map(n => h('li', {}, n)),
+            )
+          : null,
+      ),
+    );
     this.tick();
   }
 
   private tick(): void {
-    const m = box.machine; if (!m) return;
+    const m = box.machine;
+    if (!m) return;
     for (const g of this.gauges) g.update();
-    const list = machineAdvice(m, box.last, box.bench), k = JSON.stringify(list);
-    if (k !== this.tipKey) { this.tipKey = k; this.tips.replaceChildren(...(list.length ? [advice(list)] : [])); }
-    const a = box.live.at(-2), b = box.last, rate = (name: string, way: 'rx' | 'tx') => { const x = a?.net[name], y = b?.net[name]; return x && y && y[way] >= x[way] ? speed((y[way] - x[way]) / ((b!.t - a!.t) / 1000)) : '–'; };
-    const up = m.nics.filter(n => n.up), down = m.nics.filter(n => !n.up);
-    this.net.replaceChildren(...up.map(n => h('tr', {}, h('td', {}, n.name), h('td', {}, n.kind), h('td', {}, n.speed ? link(n.speed) : 'not reported'), h('td', {}, n.rdma ? '–' : rate(n.name, 'rx')), h('td', {}, n.rdma ? '–' : rate(n.name, 'tx')))),
-      ...(down.length ? [h('tr', { class: 'muted' }, h('td', { colspan: 5 }, `Not connected: ${down.map(n => `${n.kind} (${n.name})`).join(', ')}`))] : []));
+    const list = machineAdvice(m, box.last, box.bench),
+      k = JSON.stringify(list);
+    if (k !== this.tipKey) {
+      this.tipKey = k;
+      this.tips.replaceChildren(...(list.length ? [advice(list)] : []));
+    }
+    const a = box.live.at(-2),
+      b = box.last,
+      rate = (name: string, way: 'rx' | 'tx') => {
+        const x = a?.net[name],
+          y = b?.net[name];
+        return x && y && y[way] >= x[way] ? speed((y[way] - x[way]) / ((b!.t - a!.t) / 1000)) : '–';
+      };
+    const up = m.nics.filter(n => n.up),
+      down = m.nics.filter(n => !n.up);
+    this.net.replaceChildren(
+      ...up.map(n =>
+        h(
+          'tr',
+          {},
+          h('td', {}, n.name),
+          h('td', {}, n.kind),
+          h('td', {}, n.speed ? link(n.speed) : 'not reported'),
+          h('td', {}, n.rdma ? '–' : rate(n.name, 'rx')),
+          h('td', {}, n.rdma ? '–' : rate(n.name, 'tx')),
+        ),
+      ),
+      ...(down.length
+        ? [h('tr', { class: 'muted' }, h('td', { colspan: 5 }, `Not connected: ${down.map(n => `${n.kind} (${n.name})`).join(', ')}`))]
+        : []),
+    );
   }
 
   private roofline(): HTMLElement | null {
-    const b = box.bench, g = box.machine!.gpus[0], bw = b?.gpuBandwidth, peak = b?.gpuFlops;
+    const b = box.bench,
+      g = box.machine!.gpus[0],
+      bw = b?.gpuBandwidth,
+      peak = b?.gpuFlops;
     if (!bw || !peak) return null;
     this.roof.set({ bandwidth: bw, flops: peak, measured: true, spec: g?.spec, sweep: b?.sweep });
-    return block('Measured roofline', `Matrix multiplication with a 512 MB FP16 weight matrix and batches of 1 to 1,024 vectors, the core operation of LLM inference. Left of the ridge at ${Math.round(peak / bw)} FLOP/byte a kernel is memory-bound, right of it compute-bound.${b?.sweep ? '' : ' Rerun the benchmark to measure the points along it.'}${box.machine!.gpus.length > 1 ? ' Measured on GPU 0.' : ''}`, this.roof.el, this.roof.keys());
+    return block(
+      'Measured roofline',
+      `Matrix multiplication with a 512 MB FP16 weight matrix and batches of 1 to 1,024 vectors, the core operation of LLM inference. Left of the ridge at ${Math.round(peak / bw)} FLOP/byte a kernel is memory-bound, right of it compute-bound.${b?.sweep ? '' : ' Rerun the benchmark to measure the points along it.'}${box.machine!.gpus.length > 1 ? ' Measured on GPU 0.' : ''}`,
+      this.roof.el,
+      this.roof.keys(),
+    );
   }
 
   /** Specification and measurement of each path on one logarithmic axis. */
   private ladder(): HTMLElement {
-    const m = box.machine!, b = box.bench, g = m.gpus[0], list: { name: string; spec?: number; got?: number }[] = [];
+    const m = box.machine!,
+      b = box.bench,
+      g = m.gpus[0],
+      list: { name: string; spec?: number; got?: number }[] = [];
     if (g) list.push({ name: 'GPU memory', spec: g.spec?.bandwidth, got: b?.gpuBandwidth });
     list.push({ name: m.memory.unified ? 'Unified memory (CPU)' : 'Host memory', got: b?.cpuBandwidth });
     if (g?.pcie) list.push({ name: `PCIe ${g.pcie.gen}.0 ×${g.pcie.width}`, spec: pcieRate(g.pcie.gen, g.pcie.width) });
     list.push({ name: 'Model storage', got: b?.disk });
     for (const n of m.nics.filter(n => n.up && n.speed).slice(0, 6)) list.push({ name: `${n.kind} (${n.name})`, spec: n.speed! / 8 });
-    const lo = 6, hi = 13, X = (v: number) => `${Math.min(100, Math.max(0, (Math.log10(v) - lo) / (hi - lo) * 100))}%`, size = app.model?.bytes ?? 10e9;
-    return h('div', { class: 'ladder' },
-      h('div', { class: 'ladder-row head muted' }, h('span', {}), h('span', { class: 'axis' }, [6, 7, 8, 9, 10, 11, 12, 13].map(e => h('i', { style: `left:${X(10 ** e)}` }, `${bytes(10 ** e).replace(/\.0+ /, ' ')}/s`))), h('span', { class: 'r' }, 'Spec sheet'), h('span', { class: 'r' }, 'Measured'), h('span', { class: 'r' }, `Transfer time, ${app.model ? 'this model' : '10 GB'}`)),
+    const lo = 6,
+      hi = 13,
+      X = (v: number) => `${Math.min(100, Math.max(0, ((Math.log10(v) - lo) / (hi - lo)) * 100))}%`,
+      size = app.model?.bytes ?? 10e9;
+    return h(
+      'div',
+      { class: 'ladder' },
+      h(
+        'div',
+        { class: 'ladder-row head muted' },
+        h('span', {}),
+        h(
+          'span',
+          { class: 'axis' },
+          [6, 7, 8, 9, 10, 11, 12, 13].map(e => h('i', { style: `left:${X(10 ** e)}` }, `${bytes(10 ** e).replace(/\.0+ /, ' ')}/s`)),
+        ),
+        h('span', { class: 'r' }, 'Spec sheet'),
+        h('span', { class: 'r' }, 'Measured'),
+        h('span', { class: 'r' }, `Transfer time, ${app.model ? 'this model' : '10 GB'}`),
+      ),
       ...list.map(x => {
         const v = x.got ?? x.spec;
-        return h('div', { class: 'ladder-row' }, h('span', {}, x.name), h('span', { class: 'track' }, x.spec && x.got ? h('i', { class: 'gap', style: `left:${X(Math.min(x.spec, x.got))};right:calc(100% - ${X(Math.max(x.spec, x.got))})` }) : null, x.spec ? h('i', { class: 'spec', style: `left:${X(x.spec)}` }) : null, x.got ? h('i', { class: 'got', style: `left:${X(x.got)}` }) : null),
-          h('span', { class: 'r num' }, x.spec ? speed(x.spec) : '–'), h('span', { class: 'r num' }, x.got ? h('b', {}, speed(x.got)) : '–'), h('span', { class: 'r num' }, v ? duration(size / v) : '–'));
+        return h(
+          'div',
+          { class: 'ladder-row' },
+          h('span', {}, x.name),
+          h(
+            'span',
+            { class: 'track' },
+            x.spec && x.got
+              ? h('i', { class: 'gap', style: `left:${X(Math.min(x.spec, x.got))};right:calc(100% - ${X(Math.max(x.spec, x.got))})` })
+              : null,
+            x.spec ? h('i', { class: 'spec', style: `left:${X(x.spec)}` }) : null,
+            x.got ? h('i', { class: 'got', style: `left:${X(x.got)}` }) : null,
+          ),
+          h('span', { class: 'r num' }, x.spec ? speed(x.spec) : '–'),
+          h('span', { class: 'r num' }, x.got ? h('b', {}, speed(x.got)) : '–'),
+          h('span', { class: 'r num' }, v ? duration(size / v) : '–'),
+        );
       }),
-      h('div', { class: 'keys' }, h('span', {}, h('i', { class: 'dot-key spec' }), 'spec sheet'), h('span', {}, h('i', { class: 'dot-key got' }), 'measured'), b?.gpuFlops || g?.spec?.flops ? h('span', {}, `GPU compute (FP16/BF16): ${flops((b?.gpuFlops ?? g?.spec?.flops)!)}${b?.gpuFlops ? ' measured' : ''}`) : null));
+      h(
+        'div',
+        { class: 'keys' },
+        h('span', {}, h('i', { class: 'dot-key spec' }), 'spec sheet'),
+        h('span', {}, h('i', { class: 'dot-key got' }), 'measured'),
+        b?.gpuFlops || g?.spec?.flops
+          ? h('span', {}, `GPU compute (FP16/BF16): ${flops((b?.gpuFlops ?? g?.spec?.flops)!)}${b?.gpuFlops ? ' measured' : ''}`)
+          : null,
+      ),
+    );
   }
 
   private gpu(g: Gpu, add: (g: Gauge) => HTMLElement): HTMLElement {
-    const at = (l: Live) => l.gpus.find(x => x.index === g.index), many = box.machine!.gpus.length > 1, nv = g.vendor === 'nvidia', whole = (u: string) => (v: number) => `${Math.round(v)}${u}`;
+    const at = (l: Live) => l.gpus.find(x => x.index === g.index),
+      many = box.machine!.gpus.length > 1,
+      nv = g.vendor === 'nvidia',
+      whole = (u: string) => (v: number) => `${Math.round(v)}${u}`;
     const facts: [string, string][] = [];
     if (g.cores) facts.push(['Cores', String(g.cores)]);
     if (g.maxClock) facts.push(['Max. clock', `${g.maxClock} MHz`]);
     if (g.pcie) facts.push(['PCIe', `${g.pcie.gen}.0 ×${g.pcie.width}`]);
     facts.push(...(g.modes ?? []));
-    return h('div', { class: 'gpu' }, many ? h('h3', {}, `GPU ${g.index}`) : null,
-      h('div', { class: 'cols' }, add(gauge('Utilization', l => at(l)?.util ?? null, 100, whole('%'))), add(gauge('Memory used', l => at(l)?.memUsed ?? null, g.memory, bytes, bytes(g.memory))),
+    return h(
+      'div',
+      { class: 'gpu' },
+      many ? h('h3', {}, `GPU ${g.index}`) : null,
+      h(
+        'div',
+        { class: 'cols' },
+        add(gauge('Utilization', l => at(l)?.util ?? null, 100, whole('%'))),
+        add(gauge('Memory used', l => at(l)?.memUsed ?? null, g.memory, bytes, bytes(g.memory))),
         nv ? add(gauge('Memory controller utilization', l => at(l)?.memUtil ?? null, 100, whole('%'))) : null,
-        nv && g.powerLimit ? add(gauge('Power', l => at(l)?.power ?? null, g.powerLimit, whole(' W'), `${Math.round(g.powerLimit)} W`)) : null,
+        nv && g.powerLimit
+          ? add(gauge('Power', l => at(l)?.power ?? null, g.powerLimit, whole(' W'), `${Math.round(g.powerLimit)} W`))
+          : null,
         nv && g.maxClock ? add(gauge('SM clock (MHz)', l => at(l)?.clock ?? null, g.maxClock, whole(''))) : null,
-        nv ? add(gauge('Temperature', l => at(l)?.temp ?? null, 100, whole(' °C'))) : null, facts.length ? rows(facts) : null));
+        nv ? add(gauge('Temperature', l => at(l)?.temp ?? null, 100, whole(' °C'))) : null,
+        facts.length ? rows(facts) : null,
+      ),
+    );
   }
 
   /** One line per GPU, so that eight of them can be compared at a glance. */
   private gpuTable(list: Gpu[], add: (g: Gauge) => HTMLElement): HTMLElement {
-    const whole = (u: string) => (v: number) => `${Math.round(v)}${u}`, cols: [string, (l: GpuLive) => number | null, (g: Gpu) => number, (v: number) => string][] = [
-      ['Utilization', l => l.util, () => 100, whole('%')], ['Memory controller', l => l.memUtil, () => 100, whole('%')], ['Memory used', l => l.memUsed, g => g.memory, bytes], ['Power', l => l.power, g => g.powerLimit ?? 1000, whole(' W')], ['SM clock', l => l.clock, g => g.maxClock ?? 3000, whole(' MHz')], ['Temperature', l => l.temp, () => 100, whole(' °C')]];
-    const cell = (g: Gpu, [label, get, max, format]: typeof cols[number]): Gauge => {
-      const now = h('b', {}), line = svg('path', { class: 'plot-line s1' }), fill = svg('path', { class: 'plot-area s1' }), W = 96, H = 24;
+    const whole = (u: string) => (v: number) => `${Math.round(v)}${u}`,
+      cols: [string, (l: GpuLive) => number | null, (g: Gpu) => number, (v: number) => string][] = [
+        ['Utilization', l => l.util, () => 100, whole('%')],
+        ['Memory controller', l => l.memUtil, () => 100, whole('%')],
+        ['Memory used', l => l.memUsed, g => g.memory, bytes],
+        ['Power', l => l.power, g => g.powerLimit ?? 1000, whole(' W')],
+        ['SM clock', l => l.clock, g => g.maxClock ?? 3000, whole(' MHz')],
+        ['Temperature', l => l.temp, () => 100, whole(' °C')],
+      ];
+    const cell = (g: Gpu, [label, get, max, format]: (typeof cols)[number]): Gauge => {
+      const now = h('b', {}),
+        line = svg('path', { class: 'plot-line s1' }),
+        fill = svg('path', { class: 'plot-area s1' }),
+        W = 96,
+        H = 24;
       return {
-        el: h('td', { title: `${label}, last three minutes. Full height is ${format(max(g))}.` }, now, svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'mini-line', 'aria-hidden': 'true' }, svg('line', { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, class: 'grid-line' }), fill, line)),
+        el: h(
+          'td',
+          { title: `${label}, last three minutes. Full height is ${format(max(g))}.` },
+          now,
+          svg(
+            'svg',
+            { viewBox: `0 0 ${W} ${H}`, class: 'mini-line', 'aria-hidden': 'true' },
+            svg('line', { x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5, class: 'grid-line' }),
+            fill,
+            line,
+          ),
+        ),
         update: () => {
-          const t = box.last?.t ?? 0, pts = box.live.flatMap(l => { const x = l.gpus.find(y => y.index === g.index), v = x ? get(x) : null; return v === null ? [] : [[W + (l.t - t) / 1000 / KEEP * W, H - 1 - Math.min(1, v / max(g)) * (H - 3), v]]; }).filter(p => p[0] >= 0);
+          const t = box.last?.t ?? 0,
+            pts = box.live
+              .flatMap(l => {
+                const x = l.gpus.find(y => y.index === g.index),
+                  v = x ? get(x) : null;
+                return v === null ? [] : [[W + ((l.t - t) / 1000 / KEEP) * W, H - 1 - Math.min(1, v / max(g)) * (H - 3), v]];
+              })
+              .filter(p => p[0] >= 0);
           now.textContent = pts.length ? format(pts.at(-1)![2]) : '–';
           const d = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('');
-          line.setAttribute('d', d); fill.setAttribute('d', pts.length ? `${d}L${W} ${H}L${pts[0][0].toFixed(1)} ${H}Z` : '');
+          line.setAttribute('d', d);
+          fill.setAttribute('d', pts.length ? `${d}L${W} ${H}L${pts[0][0].toFixed(1)} ${H}Z` : '');
         },
       };
     };
-    const g = list.at(-1)!, facts: [string, string][] = [['Memory per GPU', bytes(g.memory)], ...(g.pcie ? [['PCIe', `${g.pcie.gen}.0 ×${g.pcie.width}`] as [string, string]] : []), ...(g.modes ?? [])];
-    return h('div', {}, h('div', { class: 'scroll' }, h('table', { class: 'plain gpu-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'GPU'), cols.map(x => h('th', {}, x[0])))), h('tbody', {}, list.map(x => h('tr', {}, h('th', { title: x.name }, String(x.index)), cols.map(k => add(cell(x, k)))))))),
-      h('div', { class: 'tags' }, facts.map(([k, v]) => h('span', {}, h('span', { class: 'muted' }, `${k} `), v))));
+    const g = list.at(-1)!,
+      facts: [string, string][] = [
+        ['Memory per GPU', bytes(g.memory)],
+        ...(g.pcie ? [['PCIe', `${g.pcie.gen}.0 ×${g.pcie.width}`] as [string, string]] : []),
+        ...(g.modes ?? []),
+      ];
+    return h(
+      'div',
+      {},
+      h(
+        'div',
+        { class: 'scroll' },
+        h(
+          'table',
+          { class: 'plain gpu-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'GPU'),
+              cols.map(x => h('th', {}, x[0])),
+            ),
+          ),
+          h(
+            'tbody',
+            {},
+            list.map(x =>
+              h(
+                'tr',
+                {},
+                h('th', { title: x.name }, String(x.index)),
+                cols.map(k => add(cell(x, k))),
+              ),
+            ),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'tags' },
+        facts.map(([k, v]) => h('span', {}, h('span', { class: 'muted' }, `${k} `), v)),
+      ),
+    );
   }
 
   private topology(t: { labels: string[]; cells: string[][] }): HTMLElement {
     const kind = (x: string) => (x === 'X' ? 'self' : /^NV/.test(x) ? 'nv' : /^PI|^PX/.test(x) ? 'pix' : 'sys');
-    return h('div', { class: 'scroll' }, h('table', { class: 'topo' }, h('tr', {}, h('th', {}), t.labels.map(l => h('th', {}, l))), t.cells.map((r, i) => h('tr', {}, h('th', {}, t.labels[i]), r.map(x => h('td', { class: kind(x) }, x === 'X' ? '' : x))))));
+    return h(
+      'div',
+      { class: 'scroll' },
+      h(
+        'table',
+        { class: 'topo' },
+        h(
+          'tr',
+          {},
+          h('th', {}),
+          t.labels.map(l => h('th', {}, l)),
+        ),
+        t.cells.map((r, i) =>
+          h(
+            'tr',
+            {},
+            h('th', {}, t.labels[i]),
+            r.map(x => h('td', { class: kind(x) }, x === 'X' ? '' : x)),
+          ),
+        ),
+      ),
+    );
   }
 }
