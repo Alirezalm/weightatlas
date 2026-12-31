@@ -1,16 +1,18 @@
-/** Short benchmarks of the numbers that bound inference speed. Each takes a second or two. */
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { cpus, platform, tmpdir } from 'node:os';
-import { join } from 'node:path';
+/** Short benchmarks of the numbers that bound inference speed. Each takes a few seconds. */
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cpus, homedir, hostname, platform, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { parseBench, type Bench, type Machine } from '../core/hardware.ts';
-import { run } from './machine.ts';
+import { bytes } from '../core/format.ts';
+import { benchProblems, gpuSoftware, parseBench, type Bench, type Gpu, type GpuBench, type Live, type Machine } from '../core/hardware.ts';
+import { readLive, run, text, tryRun } from './machine.ts';
 
+// Both programs print every run, and `parseBench` evaluates them. Three rounds make it likely that some runs are undisturbed.
 const SWIFT = `
 import Foundation
 import Metal
 import MetalPerformanceShaders
-func emit(_ k: String, _ v: Double) { print("\\(k) \\(v)") }
 let args = CommandLine.arguments
 if args.count > 1 {
   // Reads around the file cache. Parts that are already cached still come from memory.
@@ -20,12 +22,23 @@ if args.count > 1 {
     let n = 16 << 20, buf = UnsafeMutableRawPointer.allocate(byteCount: n, alignment: 16384), t0 = Date()
     var got = 0
     while Date().timeIntervalSince(t0) < 1.0 { let r = read(fd, buf, n); if r <= 0 { break }; got += r }
-    if got > 100 << 20 { emit("disk", Double(got) / Date().timeIntervalSince(t0)) }
+    if got > 100 << 20 { print("disk \\(Double(got) / Date().timeIntervalSince(t0))") }
     close(fd)
   }
 }
 guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { exit(0) }
-emit("usable", Double(dev.recommendedMaxWorkingSetSize))
+print("gpu 0")
+print("usable \\(dev.recommendedMaxWorkingSetSize)")
+// Prints the operations, the bytes, and the seconds of each run. The first run pays for setup and rising clocks, so it is left out.
+func run(_ kernel: String, _ ops: Double, _ bytes: Double, _ n: Int, _ encode: (MTLCommandBuffer) -> Void) {
+  var t: [Double] = []
+  for i in 0...n {
+    let cb = q.makeCommandBuffer()!
+    encode(cb); cb.commit(); cb.waitUntilCompleted()
+    if i > 0 && cb.status == .completed { t.append(cb.gpuEndTime - cb.gpuStartTime) }
+  }
+  print("run \\(kernel) \\(ops) \\(bytes) " + t.map { "\\($0)" }.joined(separator: " "))
+}
 let src = """
 #include <metal_stdlib>
 using namespace metal;
@@ -38,81 +51,74 @@ kernel void readAll(device const uint4* a [[buffer(0)]], device uint4* o [[buffe
 let lib = try! dev.makeLibrary(source: src, options: nil), pipe = try! dev.makeComputePipelineState(function: lib.makeFunction(name: "readAll")!)
 let size = 1 << 30, a = dev.makeBuffer(length: size, options: .storageModeShared)!, o = dev.makeBuffer(length: 16, options: .storageModeShared)!
 memset(a.contents(), 7, size)
-var best = 0.0
-for _ in 0..<12 {
-  let cb = q.makeCommandBuffer()!, e = cb.makeComputeCommandEncoder()!
-  e.setComputePipelineState(pipe); e.setBuffer(a, offset: 0, index: 0); e.setBuffer(o, offset: 0, index: 1)
-  for _ in 0..<4 { e.dispatchThreads(MTLSize(width: size / 4096, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)) }
-  e.endEncoding(); cb.commit(); cb.waitUntilCompleted()
-  best = max(best, 4 * Double(size) / (cb.gpuEndTime - cb.gpuStartTime))
-}
 let n = 4096, d = MPSMatrixDescriptor(rows: n, columns: n, rowBytes: n * 2, dataType: .float16)
 let x = MPSMatrix(buffer: a, offset: 0, descriptor: d), y = MPSMatrix(buffer: a, offset: n * n * 2, descriptor: d), z = MPSMatrix(buffer: a, offset: n * n * 4, descriptor: d)
 let mul = MPSMatrixMultiplication(device: dev, resultRows: n, resultColumns: n, interiorColumns: n)
-var fl = 0.0
-for _ in 0..<6 {
-  let cb = q.makeCommandBuffer()!
-  mul.encode(commandBuffer: cb, leftMatrix: x, rightMatrix: y, resultMatrix: z)
-  cb.commit(); cb.waitUntilCompleted()
-  fl = max(fl, 2 * pow(Double(n), 3) / (cb.gpuEndTime - cb.gpuStartTime))
-}
-// The kernel of an LLM decode step: a weight matrix far larger than any cache times a batch of k vectors.
-// The batch size sets the operational intensity, so the sweep walks along the roofline.
 let N = 16384, w = MPSMatrix(buffer: a, offset: 0, descriptor: MPSMatrixDescriptor(rows: N, columns: N, rowBytes: N * 2, dataType: .float16))
-for p in 0...10 {
-  let k = 1 << p, ops = 2 * Double(N * N * k), traffic = 2 * Double(N * N) + 4 * Double(N * k)
-  var t = Double.infinity
-  // Libraries favor one side or the other at some sizes, so both are tried.
-  for left in [true, false] {
-    let d = left ? MPSMatrixDescriptor(rows: N, columns: k, rowBytes: k * 2, dataType: .float16) : MPSMatrixDescriptor(rows: k, columns: N, rowBytes: N * 2, dataType: .float16)
-    let v = MPSMatrix(buffer: a, offset: 1 << 29, descriptor: d), r = MPSMatrix(buffer: a, offset: 3 << 28, descriptor: d)
-    let m = MPSMatrixMultiplication(device: dev, resultRows: left ? N : k, resultColumns: left ? k : N, interiorColumns: N)
-    for _ in 0..<5 {
-      let cb = q.makeCommandBuffer()!
-      m.encode(commandBuffer: cb, leftMatrix: left ? w : v, rightMatrix: left ? v : w, resultMatrix: r)
-      cb.commit(); cb.waitUntilCompleted()
-      if cb.status == .completed { t = min(t, cb.gpuEndTime - cb.gpuStartTime) }
+for _ in 1...3 {
+  run("read", 0, 4 * Double(size), 5) { cb in
+    let e = cb.makeComputeCommandEncoder()!
+    e.setComputePipelineState(pipe); e.setBuffer(a, offset: 0, index: 0); e.setBuffer(o, offset: 0, index: 1)
+    for _ in 0..<4 { e.dispatchThreads(MTLSize(width: size / 4096, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)) }
+    e.endEncoding()
+  }
+  run("square", 2 * pow(Double(n), 3), 0, 5) { mul.encode(commandBuffer: $0, leftMatrix: x, rightMatrix: y, resultMatrix: z) }
+  // The kernel of an LLM decode step: a weight matrix far larger than any cache times a batch of k vectors.
+  // The batch size sets the operational intensity, so the sweep walks along the roofline.
+  for p in 0...10 {
+    let k = 1 << p
+    // Libraries favor one side or the other at some sizes, so both are tried.
+    for left in [true, false] {
+      let d = left ? MPSMatrixDescriptor(rows: N, columns: k, rowBytes: k * 2, dataType: .float16) : MPSMatrixDescriptor(rows: k, columns: N, rowBytes: N * 2, dataType: .float16)
+      let v = MPSMatrix(buffer: a, offset: 1 << 29, descriptor: d), r = MPSMatrix(buffer: a, offset: 3 << 28, descriptor: d)
+      let m = MPSMatrixMultiplication(device: dev, resultRows: left ? N : k, resultColumns: left ? k : N, interiorColumns: N)
+      run(left ? "left" : "right", 2 * Double(N * N * k), 2 * Double(N * N) + 4 * Double(N * k), 5) { m.encode(commandBuffer: $0, leftMatrix: left ? w : v, rightMatrix: left ? v : w, resultMatrix: r) }
     }
   }
-  if t < .infinity { print("sweep \\(ops / traffic) \\(ops / t)"); best = max(best, traffic / t); fl = max(fl, ops / t) }
 }
-emit("bandwidth", best)
-emit("flops", fl)
 `;
 
 const TORCH = `
 import time, torch
 assert torch.cuda.is_available(), "PyTorch cannot use the GPU"
-free, total = torch.cuda.mem_get_info(0)
-assert free > 3e9, "Less than 3 GB of GPU memory is free. Stop the running server and measure again."
-n = int(min(4e9, free * 0.3)) // 4
-a = torch.empty(n, dtype=torch.float32, device="cuda:0").fill_(1); b = torch.empty_like(a)
-def best(f, r=12):
-    t = 1e9
-    for _ in range(r):
-        torch.cuda.synchronize(); s = time.perf_counter(); f(); torch.cuda.synchronize(); t = min(t, time.perf_counter() - s)
-    return t
-bandwidth = 2 * n * 4 / best(lambda: b.copy_(a))
-del a, b; torch.cuda.empty_cache()
-k = 8192; x = torch.randn(k, k, dtype=torch.bfloat16, device="cuda:0"); y = torch.randn_like(x)
-flops = 2 * k ** 3 / best(lambda: x @ y)
-del x, y; torch.cuda.empty_cache()
-# The kernel of an LLM decode step: a weight matrix far larger than any cache times a batch of k vectors.
-# The batch size sets the operational intensity, so the sweep walks along the roofline.
-N, REPS = 16384, 8
-w = torch.randn(N, N, dtype=torch.bfloat16, device="cuda:0")
-def repeat(f):
-    def g():
-        for _ in range(REPS): f()
-    return g
-for p in range(11):
-    k = 2 ** p; ops = 2 * N * N * k; traffic = 2 * N * N + 4 * N * k
-    v = torch.randn(N, k, dtype=torch.bfloat16, device="cuda:0"); r = torch.empty_like(v); vt = v.T.contiguous(); rt = torch.empty_like(vt)
-    t = min(best(repeat(lambda: torch.mm(w, v, out=r)), 4), best(repeat(lambda: torch.mm(vt, w, out=rt)), 4)) / REPS
-    print("sweep", ops / traffic, ops / t)
-    bandwidth = max(bandwidth, traffic / t); flops = max(flops, ops / t)
-print("bandwidth", bandwidth)
-print("flops", flops)
+# Prints the operations, the bytes, and the seconds of each run. The first run pays for setup and rising clocks, so it is left out.
+def run(kernel, ops, size, f, n, repeat=1):
+    t = []
+    for _ in range(n + 1):
+        torch.cuda.synchronize(); s = time.perf_counter()
+        for _ in range(repeat): f()
+        torch.cuda.synchronize(); t.append((time.perf_counter() - s) / repeat)
+    print("run", kernel, ops, size, *t[1:], flush=True)
+def measure(dev):
+    free, _ = torch.cuda.mem_get_info(dev)
+    assert free > 3e9, "Less than 3 GB of its memory is free. Stop the server that uses it and measure again."
+    n, k, N = int(min(4e9, free * 0.3)) // 4, 8192, 16384
+    # Before Ampere, GPUs only emulate BF16, and vLLM uses FP16 there.
+    half = torch.bfloat16 if torch.cuda.get_device_capability(dev)[0] >= 8 else torch.float16
+    for _ in range(3):
+        a = torch.empty(n, dtype=torch.float32, device=dev).fill_(1); b = torch.empty_like(a)
+        run("copy", 0, 2 * n * 4, lambda: b.copy_(a), 5)
+        run("read", 0, n * 4, lambda: a.sum(), 5)
+        del a, b; torch.cuda.empty_cache()
+        x = torch.randn(k, k, dtype=half, device=dev); y = torch.randn_like(x)
+        run("square", 2 * k ** 3, 0, lambda: x @ y, 5)
+        del x, y; torch.cuda.empty_cache()
+        # The kernel of an LLM decode step: a weight matrix far larger than any cache times a batch of vectors.
+        # The batch size sets the operational intensity, so the sweep walks along the roofline.
+        w = torch.randn(N, N, dtype=half, device=dev)
+        for p in range(11):
+            c = 2 ** p; ops = 2 * N * N * c; traffic = 2 * N * N + 4 * N * c
+            v = torch.randn(N, c, dtype=half, device=dev); r = torch.empty_like(v); vt = v.T.contiguous(); rt = torch.empty_like(vt)
+            # Libraries favor one side or the other at some sizes, so both are tried.
+            run("left", ops, traffic, lambda: torch.mm(w, v, out=r), 4, 8)
+            run("right", ops, traffic, lambda: torch.mm(vt, w, out=rt), 4, 8)
+        del w; torch.cuda.empty_cache()
+for g in range(torch.cuda.device_count()):
+    print("gpu", g, flush=True)
+    try:
+        torch.cuda.set_device(g); measure(g)
+    except Exception as e:
+        print("skip", (str(e).strip() or type(e).__name__).splitlines()[0], flush=True)
 `;
 
 /** Copy speed of main memory over all cores, counting reads and writes. Buffers stay small enough not to cause swapping. */
@@ -143,26 +149,76 @@ async function cpuBandwidth(threads: number): Promise<number> {
   }
 }
 
+/** The GPUs that the user allows. On shared servers people hide the GPUs of others, and the benchmark must not touch those. */
+export function allowedGpus(gpus: Gpu[], allowed = process.env.CUDA_VISIBLE_DEVICES): Gpu[] {
+  if (allowed === undefined) return gpus;
+  const out: Gpu[] = [];
+  for (const x of allowed.split(',').map(x => x.trim())) {
+    const g = gpus.find(g => (/^\d+$/.test(x) ? g.index === Number(x) : x && g.uuid?.startsWith(x)));
+    if (!g) break; // CUDA ignores everything after the first unknown entry too.
+    out.push(g);
+  }
+  return out;
+}
+
+/** What uses the GPUs before the benchmark does. */
+async function busyNow(gpus: Gpu[]): Promise<Map<number, GpuBench['busy']>> {
+  const seen: Live[] = [];
+  for (let i = 0; i < 3; i++) {
+    if (i) await new Promise(r => setTimeout(r, 850)); // Readings are kept for 800 ms.
+    seen.push(await readLive());
+  }
+  const apps = gpus.some(g => g.vendor === 'nvidia')
+    ? (await tryRun('nvidia-smi', ['--query-compute-apps=gpu_uuid,process_name,used_memory', '--format=csv,noheader,nounits'])).split('\n')
+    : [];
+  return new Map(
+    gpus.map(g => {
+      const live = seen.flatMap(l => l.gpus.filter(x => x.index === g.index)),
+        util = live.flatMap(x => (x.util === null ? [] : [x.util]));
+      return [
+        g.index,
+        {
+          // The first reading can still contain an earlier benchmark. A program that keeps the GPU busy is in all of them.
+          util: util.length ? Math.min(...util) : null,
+          memUsed: live.at(-1)?.memUsed ?? 0,
+          programs: apps
+            .map(l => l.split(',').map(x => x.trim()))
+            .filter(([uuid]) => uuid && uuid === g.uuid)
+            // In a container, programs outside of it have no name but one like "[Not Found]".
+            .map(
+              ([, name, used]) =>
+                `${name.startsWith('[') ? 'an unknown program' : basename(name)}${Number(used) > 0 ? ` (${bytes(Number(used) * 2 ** 20)})` : ''}`,
+            ),
+        },
+      ];
+    }),
+  );
+}
+
 export async function runBench(m: Machine, file: string | null): Promise<Bench> {
   const notes: string[] = [],
-    out: Bench = { at: Date.now(), notes },
-    dir = await mkdtemp(join(tmpdir(), 'weightatlas-'));
+    out: Bench = { at: Date.now(), software: gpuSoftware(m), gpus: [], notes },
+    dir = await mkdtemp(join(tmpdir(), 'weightatlas-')),
+    apple = m.gpus.filter(g => g.vendor === 'apple'),
+    nvidia = m.gpus.filter(g => g.vendor === 'nvidia');
   const fail = (what: string) => (e: Error) => {
     notes.push(`${what}: ${e.message.split('\n').filter(Boolean).at(-1)}`);
   };
   // One after another, because they compete for the same memory.
   try {
-    if (platform() === 'darwin') {
+    const busy = await busyNow(m.gpus),
+      add = (list: Gpu[], results: GpuBench[]) =>
+        out.gpus.push(
+          ...results.flatMap(r => (list[r.index] ? [{ ...r, index: list[r.index].index, busy: busy.get(list[r.index].index) }] : [])),
+        );
+    if (apple.length) {
       const src = join(dir, 'bench.swift');
       await writeFile(src, SWIFT);
       await run('xcrun', ['swiftc', '-O', '-o', join(dir, 'bench'), src], 90000)
-        .then(() => run(join(dir, 'bench'), file ? [file] : [], 40000))
+        .then(() => run(join(dir, 'bench'), file ? [file] : [], 60000))
         .then(s => {
           const r = parseBench(s);
-          out.sweep = r.sweep;
-          out.gpuBandwidth = r.bandwidth;
-          out.gpuFlops = r.flops;
-          out.gpuUsable = r.usable;
+          add(apple, r.gpus);
           out.disk = r.disk;
         })
         .catch(e =>
@@ -170,36 +226,37 @@ export async function runBench(m: Machine, file: string | null): Promise<Bench> 
             ? notes.push('The GPU benchmark needs the Xcode command line tools: xcode-select --install')
             : fail('GPU benchmark')(e),
         );
-    } else {
-      if (m.gpus.some(g => g.vendor === 'nvidia')) {
-        const src = join(dir, 'bench.py');
-        await writeFile(src, TORCH);
-        await run(process.env.WEIGHTATLAS_PYTHON ?? 'python3', ['-I', src], 90000)
-          .then(s => {
-            const r = parseBench(s);
-            out.sweep = r.sweep;
-            out.gpuBandwidth = r.bandwidth;
-            out.gpuFlops = r.flops;
-          })
-          .catch(e =>
-            /No module named 'torch'|ENOENT/.test(e.message)
-              ? notes.push(
-                  'The GPU benchmark needs PyTorch. Start the tool from the environment where vLLM is installed, or set WEIGHTATLAS_PYTHON.',
-                )
-              : fail('GPU benchmark')(e),
-          );
-      }
-      if (file) {
-        const t = performance.now(),
-          size = 1 << 30;
-        // Direct reads skip the file cache.
-        await run('dd', [`if=${file}`, 'of=/dev/null', 'bs=16M', 'count=64', 'iflag=direct'], 30000)
-          .then(() => {
-            out.disk = size / ((performance.now() - t) / 1000);
-          })
-          .catch(fail('Disk benchmark'));
-      }
+    } else if (file && platform() === 'linux') {
+      const t = performance.now(),
+        size = 1 << 30;
+      // Direct reads skip the file cache.
+      await run('dd', [`if=${file}`, 'of=/dev/null', 'bs=16M', 'count=64', 'iflag=direct'], 30000)
+        .then(() => {
+          out.disk = size / ((performance.now() - t) / 1000);
+        })
+        .catch(fail('Disk benchmark'));
     }
+    const allowed = allowedGpus(nvidia),
+      split = allowed.filter(g => g.modes?.some(([k, v]) => k === 'MIG' && v === 'Enabled')),
+      seen = allowed.filter(g => !split.includes(g));
+    out.gpus.push(...split.map(g => ({ index: g.index, problem: 'It is split into instances (MIG), which are not supported.' })));
+    if (seen.length) {
+      const src = join(dir, 'bench.py'),
+        python = process.env.WEIGHTATLAS_PYTHON ?? 'python3';
+      await writeFile(src, TORCH);
+      // PyTorch numbers the GPUs in the order of this list. The indices of nvidia-smi only mean the same with this device order.
+      const only = `CUDA_VISIBLE_DEVICES=${seen.map(g => g.uuid ?? g.index)}`;
+      await run('env', ['CUDA_DEVICE_ORDER=PCI_BUS_ID', only, python, '-I', src], 120000 + 30000 * seen.length)
+        .then(s => add(seen, parseBench(s).gpus))
+        .catch(e =>
+          /No module named 'torch'|No such file/.test(e.message)
+            ? notes.push(
+                'The GPU benchmark needs PyTorch. Start the tool from the environment where vLLM is installed, or set WEIGHTATLAS_PYTHON.',
+              )
+            : fail('GPU benchmark')(e),
+        );
+    } else if (nvidia.length && !allowed.length) notes.push('CUDA_VISIBLE_DEVICES hides all GPUs of this machine, so none was measured.');
+    out.gpus.sort((a, b) => a.index - b.index);
     await cpuBandwidth(Math.max(1, Math.min(32, Math.floor(m.cpu.limit ?? m.cpu.physical), cpus().length)))
       .then(x => {
         out.cpuBandwidth = x;
@@ -209,4 +266,48 @@ export async function runBench(m: Machine, file: string | null): Promise<Bench> 
     await rm(dir, { recursive: true, force: true });
   }
   return out;
+}
+
+// ---- keeping the result ----
+
+/** Changes when older results cannot be used any more. */
+const VERSION = 1;
+
+/**
+ * One file for each machine, because several servers can share a home folder. Other GPUs in the same machine get another
+ * file too. The name is a hash, so it does not reveal serial numbers.
+ */
+async function fileFor(m: Machine): Promise<string> {
+  const mac = platform() === 'darwin',
+    system = mac
+      ? /"IOPlatformUUID" = "([^"]+)"/.exec(await tryRun('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice']))?.[1]
+      : await text('/etc/machine-id'),
+    id = JSON.stringify([system || hostname(), m.gpus.map(g => [g.name, g.memory, g.cores, g.uuid])]),
+    folder = process.env.XDG_STATE_HOME || (mac ? join(homedir(), 'Library/Application Support') : join(homedir(), '.local/state'));
+  return join(folder, 'weightatlas', `benchmark-${createHash('sha256').update(id).digest('hex').slice(0, 16)}.json`);
+}
+export async function saveBench(m: Machine, bench: Bench): Promise<void> {
+  const file = await fileFor(m);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ version: VERSION, bench }));
+}
+/** The last result of this machine, or null when there is none that can be read. */
+export async function loadBench(m: Machine): Promise<Bench | null> {
+  try {
+    const kept = JSON.parse(await readFile(await fileFor(m), 'utf8'));
+    return kept.version === VERSION ? kept.bench : null;
+  } catch {
+    return null;
+  }
+}
+/** Runs the benchmark and keeps the result. One that measured no GPU does not replace an earlier one. */
+export async function renewBench(m: Machine, file: string | null, earlier: Bench | null): Promise<Bench> {
+  const now = await runBench(m, file),
+    good = (b: Bench | null) => b?.gpus.some(g => g.bandwidth);
+  if (good(now))
+    await saveBench(m, now).catch(e => {
+      now.notes.push(`The result could not be saved, so it is lost when Weight Atlas stops: ${e.message}`);
+    });
+  else if (good(earlier)) throw new Error(`The GPU could not be measured, so the earlier result stays. ${benchProblems(m, now).join(' ')}`);
+  return now;
 }

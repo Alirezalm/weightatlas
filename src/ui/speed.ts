@@ -1,6 +1,7 @@
 /** Best possible speed of a model on this machine, before an engine is installed. */
 import { fingerprint, type ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
+import { benchAdvice } from '../core/hardware.ts';
 import { loadModel } from '../core/model.ts';
 import {
   attainable,
@@ -17,11 +18,13 @@ import {
 } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
-import { block, duration, flops, noSpeed, speed } from './hardware.ts';
+import { advice, block, duration, flops, noSpeed, speed } from './hardware.ts';
 import { box } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
 import { Roofline, type Mark } from './roofline.ts';
-import { hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
+import { gpuCount, hardware, loadNow, precision, put, select, slider, st } from './scenario.ts';
+
+type Hardware = NonNullable<ReturnType<typeof hardware>>;
 
 const shapes = new WeakMap<ModelEntry, Shape | string | Promise<void>>();
 /** The shape of a listed model, read from its headers the first time. */
@@ -101,7 +104,8 @@ export class SpeedView {
       return;
     }
     const load = loadNow(),
-      long = load.prompt + load.output > shape.maxContext;
+      long = load.prompt + load.output > shape.maxContext,
+      doubts = hw ? benchAdvice(box.machine!, box.bench!) : [];
     inner.append(
       h(
         'header',
@@ -119,6 +123,7 @@ export class SpeedView {
           ),
         ),
       ),
+      doubts.length ? advice(doubts) : '',
       long
         ? h(
             'p',
@@ -130,7 +135,7 @@ export class SpeedView {
     );
   }
 
-  private limits(shape: Shape, hw: { setup: Setup; name: string }, load: Load, files: string): (Node | string)[] {
+  private limits(shape: Shape, hw: Hardware, load: Load, files: string): (Node | string)[] {
     const e = estimate(shape, hw.setup, load),
       usable = hw.setup.memory * hw.setup.usable,
       cache = e.cachePerUser * load.users;
@@ -278,10 +283,9 @@ export class SpeedView {
   }
 
   /** Where this workload sits on the roofline of this machine, and how close the last load test came. */
-  private roofline(s: Shape, hw: { setup: Setup; name: string }, l: Load, files: string): HTMLElement | null {
+  private roofline(s: Shape, hw: Hardware, l: Load, files: string): HTMLElement | null {
     if (!hw.setup.flops) return null;
-    const b = box.bench,
-      gpus = box.machine?.gpus ?? [],
+    const { gpus } = hw.setup,
       e = estimate(s, hw.setup, l);
     const at = (label: string, ops: number, read: number): Mark => ({
       label,
@@ -313,7 +317,8 @@ export class SpeedView {
     this.roof.set({
       bandwidth: hw.setup.bandwidth,
       flops: hw.setup.flops,
-      sweep: gpus.length === 1 ? b?.sweep : undefined,
+      // The benchmark multiplies on one GPU at a time, so its points say nothing about several.
+      sweep: gpus.length === 1 ? box.bench?.gpus.find(g => g.index === gpus[0].index)?.sweep : undefined,
       marks,
     });
     const ridge = hw.setup.flops / hw.setup.bandwidth,
@@ -371,6 +376,7 @@ export class SpeedView {
   }
 
   private form(entry: ModelEntry | undefined): void {
+    const gpus = gpuCount();
     // Rebuilding a slider while it is held would end the drag.
     if (this.side.querySelector('input[type=range]:active')) return;
     const act = document.activeElement?.id,
@@ -391,6 +397,7 @@ export class SpeedView {
       slider('prompt'),
       slider('output'),
       slider('users'),
+      ...(gpus ? [h('h3', {}, 'Hardware'), gpus] : []),
     );
     if (act) document.getElementById(act)?.focus();
   }

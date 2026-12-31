@@ -740,7 +740,8 @@ table.plain {
 .plain .best {
   background: var(--wash);
 }
-.plain.needs th small {
+.plain.needs th small,
+.plain.bench td small {
   display: block;
 }
 .topo {
@@ -952,11 +953,17 @@ figcaption b span + span {
 .goal input {
   width: 82px;
 }
-.against {
+.against,
+.against .field {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.against {
   margin-bottom: 14px;
+}
+.against .field > span {
+  margin: 0;
 }
 
 /* shell */
@@ -1334,6 +1341,7 @@ figcaption b span + span {
 .whatif-controls {
   display: grid;
   grid-template-columns: auto minmax(110px, 1fr) minmax(110px, 1fr);
+  grid-auto-flow: column;
   gap: 8px 24px;
   align-items: end;
 }
@@ -2357,6 +2365,7 @@ figcaption b span + span {
 @media (max-width: 1120px) {
   .whatif-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-flow: row;
   }
   .whatif-result {
     flex-direction: column;

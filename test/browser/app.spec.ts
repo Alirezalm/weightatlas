@@ -1,5 +1,21 @@
 import { join } from 'node:path';
-import { BENCH, cell, colors, compareWithTuned, expect, GPU, model, openApp, openDemo, pretendGpu, Q8, section, tab, test } from './app.ts';
+import {
+  BENCH,
+  cell,
+  colors,
+  compareWithTuned,
+  expect,
+  GPU,
+  model,
+  openApp,
+  openDemo,
+  pretendGpu,
+  Q8,
+  reached,
+  section,
+  tab,
+  test,
+} from './app.ts';
 import { writeLlama } from './serve.ts';
 
 test('home page', async ({ page }) => {
@@ -147,13 +163,55 @@ test('speed limits need a benchmark, a spec sheet is not enough', async ({ page 
 });
 
 test('a benchmark that could not measure the GPU says why', async ({ page }) => {
-  await pretendGpu(page, [GPU], { at: 0, notes: ['The GPU benchmark needs PyTorch.'] });
+  await pretendGpu(page, [GPU], { ...BENCH, gpus: [], notes: ['The GPU benchmark needs PyTorch.'] });
   await openDemo(page);
   await section(page, 'Roofline').click();
   const result = page.locator('.page-host');
   await expect(result).toContainText('The GPU benchmark needs PyTorch.');
   await expect(result.getByRole('button', { name: 'Rerun benchmark' })).toBeVisible();
   await expect(result).not.toContainText('tokens/s');
+});
+
+test('each GPU has its own result, and the user chooses how many serve the model', async ({ page }) => {
+  await pretendGpu(
+    page,
+    [0, 1, 2].map(index => ({ ...GPU, index })),
+    { ...BENCH, gpus: [reached(0, 100e9, 1e12), reached(1, 80e9, 1.2e12), { index: 2, problem: 'It is full.' }] },
+  );
+  await openDemo(page);
+  await section(page, 'Roofline').click();
+  const result = page.locator('.page-host');
+  await expect(result).toContainText('on 2 × Test GPU. Memory bandwidth 180 GB/s and compute 2.2 TFLOPS, measured.');
+  await expect(result).toContainText('GPU 2 was not measuredIt is full. The limits leave it out.');
+  // A limit for one GPU must hold for each of them, so it takes the higher value of both numbers.
+  await page.getByLabel('GPUs').selectOption('1');
+  await expect(result).toContainText('on Test GPU. Memory bandwidth 100 GB/s and compute 1.2 TFLOPS, measured.');
+
+  await section(page, 'Models').click();
+  await page.getByLabel('Lenses').getByText('Memory traffic').click();
+  await expect(page.getByLabel('Workload').getByLabel('GPUs')).toHaveValue('1');
+
+  await section(page, 'Hardware').click();
+  const rows = page.getByRole('table', { name: 'GPU benchmark' }).locator('tbody tr');
+  await expect(rows).toHaveText([/^0100 GB\/smedian 98.0 GB\/s1.0 TFLOPS/, /^180.0 GB\/s.*1.2 TFLOPS/, /^2not measured$/]);
+});
+
+test('a disturbed benchmark is reported next to the limits', async ({ page }) => {
+  const [ok] = BENCH.gpus,
+    disturbed = {
+      ...ok,
+      bandwidth: { ...ok.bandwidth!, median: 40e9 },
+      busy: { util: 88, memUsed: 30e9, programs: ['python3 (30.0 GB)'] },
+    };
+  await pretendGpu(page, [GPU], { ...BENCH, gpus: [disturbed] });
+  await openDemo(page);
+  for (const name of ['Roofline', 'Hardware'] as const) {
+    await section(page, name).click();
+    const text = page.locator('.page-host');
+    await expect(text).toContainText('The benchmark of the GPU was disturbed');
+    await expect(text).toContainText('The GPU was already 88% busy before the benchmark');
+    await expect(text).toContainText('such as python3 (30.0 GB)');
+  }
 });
 
 test('no speed limit without a GPU', async ({ page }) => {

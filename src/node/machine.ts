@@ -27,8 +27,8 @@ export const run = (cmd: string, args: string[], timeout = 8000): Promise<string
       e ? no(Object.assign(new Error(String(err || out || e.message).trim()), { code: e.code })) : ok(out),
     );
   });
-const tryRun = (cmd: string, args: string[], timeout?: number) => run(cmd, args, timeout).catch(() => '');
-const text = (p: string) =>
+export const tryRun = (cmd: string, args: string[], timeout?: number) => run(cmd, args, timeout).catch(() => '');
+export const text = (p: string) =>
   readFile(p, 'utf8').then(
     s => s.trim(),
     () => '',

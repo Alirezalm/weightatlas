@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import {
   appleSpec,
   machineAdvice,
-  parseBench,
   nvidiaGpus,
   nvidiaLive,
   nvidiaSpec,
@@ -72,11 +71,17 @@ test('matches GPU names to the right specification', () => {
 
 test('a measurement is compared with the spec sheet, in both directions', () => {
   const spec = { bandwidth: 300e9, flops: null },
-    m = { gpus: [{ index: 0, spec }], cpu: { numa: [] }, memory: {} } as unknown as Machine,
-    titles = (gpuBandwidth: number) => machineAdvice(m, null, { gpuBandwidth, at: 0, notes: [] }).map(a => a.title);
-  assert.deepEqual(titles(180e9), ['Measured GPU bandwidth is 60% of the spec sheet']);
+    m = { gpus: [{ index: 0, spec }], cpu: { numa: [] }, memory: {}, software: [], os: 'Linux' } as unknown as Machine,
+    titles = (best: number) =>
+      machineAdvice(m, null, {
+        at: 0,
+        software: 'Linux',
+        gpus: [{ index: 0, bandwidth: { best, median: best, runs: 1 } }],
+        notes: [],
+      }).map(a => a.title);
+  assert.deepEqual(titles(180e9), ['Measured bandwidth of the GPU is 60% of the spec sheet']);
   assert.deepEqual(titles(270e9), []);
-  assert.deepEqual(titles(330e9), ['Measured GPU bandwidth is 110% of the spec sheet']);
+  assert.deepEqual(titles(330e9), ['Measured bandwidth of the GPU is 110% of the spec sheet']);
 });
 
 test('reads topology, /proc and macOS tools', () => {
@@ -232,15 +237,6 @@ test('roofline: ceilings, workload intensity and benchmark output agree', () => 
   // Work divided by the attainable speed is the step time, whichever ceiling applies.
   assert.ok(Math.abs(e.opsPerStep / attainable(hw, e.opsPerStep / e.bytesPerStep) - e.step) < 1e-9);
   assert.ok(Math.abs(e.prefillOps / attainable(hw, e.prefillOps / e.prefillBytes) - e.prefill!) < 1e-9);
-  assert.deepEqual(parseBench('usable 5\nnoise here now\nsweep 1.0 2e11\nsweep 2 4e11\nsweep 3 nan\nbandwidth 2.9e11\nflops 0\n'), {
-    usable: 5,
-    bandwidth: 2.9e11,
-    sweep: [
-      [1, 2e11],
-      [2, 4e11],
-    ],
-  });
-  assert.equal(parseBench('bandwidth 1').sweep, undefined);
 });
 
 const METRICS = `# HELP x

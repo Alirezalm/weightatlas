@@ -1,6 +1,5 @@
 /** The machine the launcher runs on: facts, benchmark and recent readings. Shared by the pages that need it. */
 import type { Bench, Live, Machine } from '../core/hardware.ts';
-import type { Setup } from '../core/perf.ts';
 import { app } from './app.ts';
 import { auth } from './auth.ts';
 
@@ -47,8 +46,7 @@ class MachineStore {
     try {
       const r = await api<{ machine: Machine; bench: Bench | null }>('machine');
       this.machine = r.machine;
-      const kept = localStorage.getItem(this.key());
-      this.bench = r.bench ?? (kept ? JSON.parse(kept) : null);
+      this.bench = r.bench;
       void this.poll();
       // Slow facts, such as the Wi-Fi rate, arrive a little later.
       setTimeout(
@@ -69,11 +67,6 @@ class MachineStore {
       app.changed();
     }
   }
-  private key(): string {
-    const m = this.machine!;
-    return `bench:${m.cpu.name}:${m.gpus.map(g => g.name).join()}`;
-  }
-
   private async poll(): Promise<void> {
     for (;;) {
       if (!document.hidden && (app.section === 'hardware' || app.section === 'server')) {
@@ -103,26 +96,12 @@ class MachineStore {
     app.changed();
     try {
       this.bench = await api<Bench>('bench');
-      localStorage.setItem(this.key(), JSON.stringify(this.bench));
     } catch (e) {
       app.set({ error: (e as Error).message });
     } finally {
       this.benching = false;
       app.changed();
     }
-  }
-  /** What the GPUs of this machine reach. Null until the benchmark has measured it: a spec sheet states what is possible at best. */
-  setup(): Setup | null {
-    const g = this.machine?.gpus[0],
-      n = this.machine?.gpus.filter(x => x.name === g?.name).length ?? 0,
-      b = this.bench;
-    if (!g || !b?.gpuBandwidth) return null;
-    return {
-      bandwidth: b.gpuBandwidth * n,
-      flops: b.gpuFlops ? b.gpuFlops * n : null,
-      memory: g.memory * n,
-      usable: g.vendor === 'apple' ? (b.gpuUsable ?? g.memory) / g.memory : 0.9,
-    };
   }
 }
 export const box = new MachineStore();

@@ -39,7 +39,7 @@ npm run dev                        # live reload, but without the local server
 - `npm start` runs `dist/`. Run `npm run build` first, or you will test old code.
 - `npm run dev` has no `/api`. Use it for the demo model and for files opened in the page. Hardware, Serving, and models passed on the command line need `npm run build && npm start`.
 - `npm run test:browser` also tests `dist/`. It needs Google Chrome and fails on any console error.
-- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/core.test.ts` takes about 4 seconds because of one large matrix. The other files take 2 seconds or less.
+- `test/machine.test.ts` takes about 9 seconds because it runs real load tests against a fake server. `test/bench.test.ts` takes about 8 seconds because it runs the benchmark with fake GPUs. `test/core.test.ts` takes about 4 seconds because of one large matrix. The other files take 2 seconds or less.
 
 ## Layout
 

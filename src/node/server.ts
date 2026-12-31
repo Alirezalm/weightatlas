@@ -7,7 +7,7 @@ import { extname, join, normalize, sep } from 'node:path';
 import type { FoundFile } from '../core/discover.ts';
 import type { Bench, Machine } from '../core/hardware.ts';
 import { NO_ACCESS, TOKEN_HEADER, type SourceDesc } from '../core/source.ts';
-import { runBench } from './bench.ts';
+import { loadBench, renewBench } from './bench.ts';
 import { describeFile } from './fs-source.ts';
 import { readLive, readMachine } from './machine.ts';
 import { LoadTest, readMetrics } from './serving.ts';
@@ -68,7 +68,10 @@ export function makeServer(webRoot: string, files: FoundFile[], token: string): 
       .filter(d => d.kind === 'fs')
       .sort((a, b) => b.size - a.size)[0]?.path ?? null;
   const actions: Record<string, (b: any) => Promise<unknown>> = {
-    machine: async () => ({ machine: await getMachine(), bench: measured }),
+    machine: async () => {
+      const m = await getMachine();
+      return { machine: m, bench: (measured ??= await loadBench(m)) };
+    },
     live: async () => {
       await getMachine();
       return readLive();
@@ -76,7 +79,7 @@ export function makeServer(webRoot: string, files: FoundFile[], token: string): 
     bench: async () => {
       if (load.state.running) throw new Error('Wait for the load test to finish');
       bench ??= getMachine()
-        .then(m => runBench(m, biggest()))
+        .then(m => renewBench(m, biggest(), measured))
         .finally(() => {
           bench = null;
         });

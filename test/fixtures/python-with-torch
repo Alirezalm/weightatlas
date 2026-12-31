@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for Python with PyTorch on the machine of the fake nvidia-smi. It prints one run for every visible GPU. The speed
+# depends on the UUID, so a result that ends up at the wrong GPU is noticed.
+[ "$CUDA_DEVICE_ORDER" = PCI_BUS_ID ] || { echo 'the order of the GPUs is not fixed' >&2; exit 1; }
+i=0
+for uuid in $(echo "$CUDA_VISIBLE_DEVICES" | tr ',' ' '); do
+  n=${uuid#GPU-0000000}
+  echo "gpu $i"
+  echo "run read 0 4e9 0.01${n%%-*} 0.02"
+  i=$((i + 1))
+done

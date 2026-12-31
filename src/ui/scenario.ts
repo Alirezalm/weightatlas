@@ -1,7 +1,8 @@
-/** The load and the hardware that every estimate uses, shared by the Roofline page and the inference lenses. */
+/** The load and the hardware that every estimate uses, shared by all pages that show one. */
 import { tensorCosts, type Cost } from '../core/cost.ts';
+import { measuredSetup } from '../core/hardware.ts';
 import type { Model } from '../core/model.ts';
-import { modelShape, type Load, type Precision, type Setup, type Shape } from '../core/perf.ts';
+import { modelShape, type Load, type Precision, type Shape } from '../core/perf.ts';
 import { app } from './app.ts';
 import { h } from './dom.ts';
 import { gpuNames } from './hardware.ts';
@@ -21,6 +22,8 @@ interface Scenario {
   prompt: number;
   output: number;
   users: number;
+  /** GPUs that serve the model, or 0 for all that were measured. */
+  gpus: number;
 }
 export const st: Scenario = {
   model: '',
@@ -28,6 +31,7 @@ export const st: Scenario = {
   prompt: 1024,
   output: 256,
   users: 1,
+  gpus: 0,
   ...JSON.parse(localStorage.getItem('speed') ?? '{}'),
 };
 export const put = (p: Partial<Scenario>): void => {
@@ -42,11 +46,10 @@ export const loadNow = (): Load => ({
   output: st.output,
   users: st.users,
 });
-/** The GPUs of this machine, once the benchmark has measured them. */
-export function hardware(): { setup: Setup; name: string } | null {
-  const setup = box.setup(),
-    g = box.machine?.gpus;
-  return setup && { setup, name: gpuNames(g!.filter(x => x.name === g![0].name)) };
+/** The GPUs that serve the model, once the benchmark has measured them. */
+export function hardware() {
+  const setup = box.machine && measuredSetup(box.machine, box.bench, st.gpus || undefined);
+  return setup && { setup, name: gpuNames(setup.gpus) };
 }
 
 const known = new WeakMap<Model, Shape | string>();
@@ -97,6 +100,23 @@ export const precision = (): HTMLElement =>
     ],
     v => put({ precision: v }),
   );
+/** Null when there is nothing to choose. */
+export function gpuCount(id = 'gpus'): HTMLElement | null {
+  const all = (box.machine && measuredSetup(box.machine, box.bench)?.gpus.length) ?? 0;
+  if (all < 2) return null;
+  const numbers = Array.from({ length: all }, (_, i) => String(i + 1));
+  return h(
+    'label',
+    { class: 'field' },
+    h('span', {}, 'GPUs'),
+    select(
+      id,
+      String(Math.min(st.gpus || all, all)),
+      numbers.map(n => [n, Number(n) < all ? n : all < box.machine!.gpus.length ? `${n}, all that were measured` : `${n}, all`]),
+      v => put({ gpus: Number(v) < all ? Number(v) : 0 }),
+    ),
+  );
+}
 export function slider(id: keyof typeof SLIDERS, prefix = ''): HTMLElement {
   const [label, all] = SLIDERS[id],
     i = all.reduce((a, v, k) => (Math.abs(v - st[id]) < Math.abs(all[a] - st[id]) ? k : a), 0),

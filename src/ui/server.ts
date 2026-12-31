@@ -18,6 +18,7 @@ import { h } from './dom.ts';
 import { advice, block, duration, noSpeed } from './hardware.ts';
 import { api, box, KEEP } from './machine.ts';
 import { lineKey, Plot } from './plot.ts';
+import { gpuCount, hardware } from './scenario.ts';
 import { rateText, shapeOf } from './speed.ts';
 
 interface LoadState {
@@ -436,7 +437,7 @@ export class ServerView {
     }
     const entry = app.entries.find(e => fingerprint(e) === r.files),
       shape = entry ? shapeOf(entry) : null,
-      setup = box.setup(),
+      setup = hardware()?.setup,
       local = /^(https?:\/\/)?(localhost|127\.|\[::1\])/.test(r.plan.url);
     const key = JSON.stringify([
       r,
@@ -511,6 +512,9 @@ export class ServerView {
       app.entries.map(x => h('option', { value: fingerprint(x) }, x.name)),
     );
     pick.value = entry ? r.files : '';
+    const gpus = ok ? gpuCount('server-gpus') : null;
+    // The results are not redrawn while a list is open, and a list with focus counts as open.
+    gpus?.addEventListener('change', () => (document.activeElement as HTMLElement).blur());
     const done = !this.load?.running,
       why = !local
         ? 'The server runs on another host, so its roofline is unknown here. Start Weight Atlas on that host to compare.'
@@ -523,7 +527,7 @@ export class ServerView {
       block(
         'Bottleneck analysis',
         '',
-        h('p', { class: 'against' }, h('span', { class: 'muted' }, 'Roofline for'), pick),
+        h('p', { class: 'against' }, h('span', { class: 'muted' }, 'Roofline for'), pick, gpus),
         why ? h('p', { class: 'muted' }, why) : setup ? null : noSpeed(),
         done
           ? advice(diagnose(L, est, local ? box.machine : null, r.before, r.after))

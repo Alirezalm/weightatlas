@@ -89,7 +89,17 @@ The roofline diagram places decode and prefill of the selected model on the meas
 
 ### Benchmark the hardware
 
-**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures GPU memory bandwidth, host memory bandwidth, storage throughput and FP16/BF16 compute in about 20 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference. All speed limits use these values. The spec sheet is shown next to them, so you can see whether the measurement is plausible.
+**Hardware** shows utilization, clocks, power, throttling, PCIe and NVLink topology, NUMA nodes and network links. **Run benchmark** measures the memory bandwidth and the FP16/BF16 compute of every GPU, one after another, and also host memory bandwidth and storage throughput. On a MacBook Pro with M5 Pro it takes 7 seconds. It also measures points along the roofline by multiplying a 512 MB matrix with batches of 1 to 1,024 vectors, the core operation of LLM inference.
+
+All speed limits use these values. To judge how good they are, the page shows:
+
+- **Best and median run.** The best run is the limit, because other programs can only make a run slower. If the median is far below it, something disturbed the benchmark, and the app says so.
+- **What used the GPU before the start**: how busy it was, how much memory was in use, and on NVIDIA GPUs also by which programs.
+- **The spec sheet** as a reference, where one is known.
+
+The limit for several GPUs is the sum of what each of them reached. Choose on the Roofline page how many of them serve the model. To keep the benchmark away from GPUs that others use, set `CUDA_VISIBLE_DEVICES` before you start Weight Atlas.
+
+The result stays on the machine that was measured: in `~/Library/Application Support/weightatlas` on macOS and in `~/.local/state/weightatlas` on Linux, or in `$XDG_STATE_HOME/weightatlas` if that is set.
 
 ![Bandwidth hierarchy and measured roofline of an Apple M5 Pro](docs/hardware.png)
 

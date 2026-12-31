@@ -6,7 +6,7 @@ import { app } from './app.ts';
 import { h } from './dom.ts';
 import { duration, noSpeed } from './hardware.ts';
 import { box } from './machine.ts';
-import { hardware, loadNow, precision, put, shapeNow, slider } from './scenario.ts';
+import { gpuCount, hardware, loadNow, precision, put, shapeNow, slider, st } from './scenario.ts';
 import { rateText } from './speed.ts';
 
 const controls = h('div', { class: 'whatif-controls' }),
@@ -38,7 +38,8 @@ let key = '';
 export function renderControls(): void {
   void box.load();
   if (controls.querySelector('input[type=range]:active')) return;
-  const now = JSON.stringify(loadNow());
+  const gpus = gpuCount('w-gpus'),
+    now = JSON.stringify([loadNow(), gpus?.textContent, st.gpus]);
   if (now === key) return;
   key = now;
   const act = document.activeElement?.id;
@@ -46,6 +47,7 @@ export function renderControls(): void {
     h('div', { class: 'field' }, h('span', { class: 'muted' }, 'Weight precision'), precision()),
     slider('prompt', 'w-'),
     slider('users', 'w-'),
+    gpus ?? '',
   );
   if (act?.startsWith('w-')) document.getElementById(act)?.focus();
 }

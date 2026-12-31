@@ -1,6 +1,16 @@
 /** What this machine has, how fast data moves in it, and what it is doing right now. */
 import { bytes, plural } from '../core/format.ts';
-import { machineAdvice, pcieRate, type Advice, type Gpu, type GpuLive, type Live } from '../core/hardware.ts';
+import {
+  benchProblems,
+  machineAdvice,
+  pcieRate,
+  type Advice,
+  type Gpu,
+  type GpuBench,
+  type GpuLive,
+  type Live,
+  type Measured,
+} from '../core/hardware.ts';
 import { app } from './app.ts';
 import { css, isDark, ramp } from './color.ts';
 import { canvasSize, h, icon, rows, svg, tooltip } from './dom.ts';
@@ -55,8 +65,10 @@ export function noSpeed(): HTMLElement {
         : !gpu
           ? 'No supported GPU was found, so there is no speed limit for this machine.'
           : box.bench
-            ? `The benchmark could not measure the GPU. ${box.bench.notes.join(' ')}`
-            : 'Speed limits need the bandwidth and compute that this GPU really reaches. The benchmark takes about 20 seconds at full load.';
+            ? `The benchmark could not measure ${gpu > 1 ? 'any GPU' : 'the GPU'}. ${benchProblems(box.machine, box.bench).join(' ')}`
+            : gpu > 1
+              ? 'Speed limits need the bandwidth and compute that these GPUs really reach. The benchmark measures them at full load, one after another.'
+              : 'Speed limits need the bandwidth and compute that this GPU really reaches. The benchmark measures both at full load.';
   return h('div', { class: 'no-speed' }, h('p', {}, text), gpu && !box.error ? benchButton() : null);
 }
 
@@ -189,9 +201,10 @@ export class HardwareView {
         this.tips,
         block(
           'Bandwidth hierarchy',
-          `Each decode step reads the active weights from GPU memory, so its bandwidth bounds decode throughput. ${box.bench ? '' : 'Run the benchmark to measure achievable bandwidth and compute; it takes about 20 seconds at full load.'}`,
+          `Each decode step reads the active weights from GPU memory, so its bandwidth bounds decode throughput. ${box.bench ? '' : 'Run the benchmark to measure the bandwidth and compute that this machine reaches.'}`,
           this.ladder(),
         ),
+        this.benchmark(),
         this.roofline(),
         block(
           m.gpus.length > 1 ? 'GPUs' : 'GPU',
@@ -311,16 +324,73 @@ export class HardwareView {
     );
   }
 
+  /** The first GPU with a result stands for the others in the diagrams. The table shows all of them. */
+  private first(): { gpu: Gpu; result: GpuBench } | null {
+    const result = box.bench?.gpus.find(g => g.bandwidth),
+      gpu = box.machine!.gpus.find(g => g.index === result?.index);
+    return result && gpu ? { gpu, result } : null;
+  }
+  private get many(): boolean {
+    return box.machine!.gpus.length > 1;
+  }
+
+  /** Shows how good the measurement is, because every limit depends on it. */
+  private benchmark(): HTMLElement | null {
+    const b = box.bench;
+    if (!b || !this.first()) return null;
+    const cell = (x: Measured | undefined, unit: (v: number) => string) =>
+        h('td', {}, x ? h('b', {}, unit(x.best)) : 'not measured', x ? h('small', { class: 'muted' }, `median ${unit(x.median)}`) : null),
+      before = ({ busy }: GpuBench) =>
+        busy
+          ? `${busy.util === null ? '' : `${Math.round(busy.util)}% busy, `}${bytes(busy.memUsed)} in use${busy.programs.length ? ` by ${busy.programs.join(', ')}` : ''}`
+          : '–',
+      runs = Math.max(...b.gpus.map(g => g.bandwidth?.runs ?? 0));
+    return block(
+      'GPU benchmark',
+      `${new Date(b.at).toLocaleString()}, ${b.software}. The best of ${runs} runs is the limit, because other programs can only make a run slower. The closer the median is to it, the less the benchmark was disturbed.`,
+      h(
+        'div',
+        { class: 'scroll' },
+        h(
+          'table',
+          { class: 'plain bench', 'aria-label': 'GPU benchmark' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              [...(this.many ? ['GPU'] : []), 'Memory bandwidth', 'Compute (FP16/BF16)', 'Before the benchmark'].map(x => h('th', {}, x)),
+            ),
+          ),
+          h(
+            'tbody',
+            {},
+            b.gpus.map(g =>
+              h(
+                'tr',
+                {},
+                this.many ? h('th', {}, String(g.index)) : null,
+                g.problem
+                  ? h('td', { colspan: 3 }, 'not measured')
+                  : [cell(g.bandwidth, speed), cell(g.flops, flops), h('td', {}, before(g))],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   private roofline(): HTMLElement | null {
-    const b = box.bench,
-      g = box.machine!.gpus[0],
-      bw = b?.gpuBandwidth,
-      peak = b?.gpuFlops;
+    const x = this.first(),
+      bw = x?.result.bandwidth?.best,
+      peak = x?.result.flops?.best;
     if (!bw || !peak) return null;
-    this.roof.set({ bandwidth: bw, flops: peak, spec: g?.spec, sweep: b?.sweep });
+    this.roof.set({ bandwidth: bw, flops: peak, spec: x.gpu.spec, sweep: x.result.sweep });
     return block(
       'Measured roofline',
-      `Matrix multiplication with a 512 MB FP16 weight matrix and batches of 1 to 1,024 vectors, the core operation of LLM inference. Left of the ridge at ${Math.round(peak / bw)} FLOP/byte a kernel is memory-bound, right of it compute-bound.${b?.sweep ? '' : ' Rerun the benchmark to measure the points along it.'}${box.machine!.gpus.length > 1 ? ' Measured on GPU 0.' : ''}`,
+      `Matrix multiplication with a 512 MB FP16 weight matrix and batches of 1 to 1,024 vectors, the core operation of LLM inference. Left of the ridge at ${Math.round(peak / bw)} FLOP/byte a kernel is memory-bound, right of it compute-bound.${this.many ? ` This is GPU ${x.gpu.index}.` : ''}`,
       this.roof.el,
       this.roof.keys(),
     );
@@ -330,9 +400,16 @@ export class HardwareView {
   private ladder(): HTMLElement {
     const m = box.machine!,
       b = box.bench,
-      g = m.gpus[0],
+      first = this.first(),
+      g = first?.gpu ?? m.gpus[0],
+      peak = first?.result.flops?.best,
       list: { name: string; spec?: number; link?: number; got?: number }[] = [];
-    if (g) list.push({ name: 'GPU memory', spec: g.spec?.bandwidth, got: b?.gpuBandwidth });
+    if (g)
+      list.push({
+        name: this.many ? `Memory of GPU ${g.index}` : 'GPU memory',
+        spec: g.spec?.bandwidth,
+        got: first?.result.bandwidth?.best,
+      });
     list.push({ name: m.memory.unified ? 'Unified memory (CPU)' : 'Host memory', got: b?.cpuBandwidth });
     if (g?.pcie) list.push({ name: `PCIe ${g.pcie.gen}.0 ×${g.pcie.width}`, link: pcieRate(g.pcie.gen, g.pcie.width) });
     list.push({ name: 'Model storage', got: b?.disk });
@@ -384,12 +461,12 @@ export class HardwareView {
         { class: 'keys' },
         h('span', {}, h('i', { class: 'dot-key spec' }), 'spec sheet or link rate, for reference only'),
         h('span', {}, h('i', { class: 'dot-key got' }), 'measured'),
-        b?.gpuFlops || g?.spec?.flops
+        peak || g?.spec?.flops
           ? h(
               'span',
               {},
               `GPU compute (FP16/BF16): ${[
-                b?.gpuFlops ? `${flops(b.gpuFlops)} measured` : '',
+                peak ? `${flops(peak)} measured` : '',
                 g?.spec?.flops ? `${flops(g.spec.flops)} on the spec sheet` : '',
               ]
                 .filter(Boolean)
@@ -402,7 +479,6 @@ export class HardwareView {
 
   private gpu(g: Gpu, add: (g: Gauge) => HTMLElement): HTMLElement {
     const at = (l: Live) => l.gpus.find(x => x.index === g.index),
-      many = box.machine!.gpus.length > 1,
       nv = g.vendor === 'nvidia',
       whole = (u: string) => (v: number) => `${Math.round(v)}${u}`;
     const facts: [string, string][] = [];
@@ -413,7 +489,7 @@ export class HardwareView {
     return h(
       'div',
       { class: 'gpu' },
-      many ? h('h3', {}, `GPU ${g.index}`) : null,
+      this.many ? h('h3', {}, `GPU ${g.index}`) : null,
       h(
         'div',
         { class: 'cols' },
