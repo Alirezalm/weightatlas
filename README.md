@@ -198,7 +198,8 @@ Where something is not known, the limit uses the fastest case or leaves it out:
 - **Load test**: closed loop with random token IDs, so prompts have an exact length and miss the prefix cache. Each level runs for at least 4 seconds after a warm-up.
 - **Thumbnails** are 64 × 64 block RMS on a log scale. Tensors with more than two dimensions are flattened to a matrix.
 - **Quantiles** in the Layers view come from exponent histograms, interpolated within each power of two.
-- **Singular values** use every value of the matrix. They are available when the short side is at most 2048 and no value is NaN or infinity. A large embedding table can take a few minutes. The noise edge is the largest singular value that random noise of the same size and variance would have.
+- **Singular values** use every value of the matrix. They are available when the short side is at most 2048 and no value is NaN or infinity. A large embedding table can take a few minutes.
+- **Directions above noise**: random noise has none in more than 99% of all cases. Rows and columns are first scaled to the same size. This keeps the rank, and without it, rounding errors in large rows look like structure. The limit is the Marchenko–Pastur edge plus the 99.9% point of the Tracy–Widom law. It depends on the energy of the whole matrix, so weak directions next to strong ones can be missing.
 
 </details>
 

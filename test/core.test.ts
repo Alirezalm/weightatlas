@@ -15,6 +15,18 @@ import { computeTile } from '../src/core/tiles.ts';
 import { blob, open, openFiles, raw } from './files.ts';
 
 const near = (a: number, b: number, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `${a} vs ${b}`);
+/** Random numbers with a mean of zero and a standard deviation of one. */
+const gaussian = (seed: number) => {
+  const rand = seeded(seed);
+  return () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+};
+/** The nearest BF16 number, as its bits. */
+const bf16 = (x: number): number => {
+  const [bits] = new Uint32Array(Float32Array.of(x).buffer),
+    half = 0x8000 + (bits & 0xffff),
+    up = half > 0x10000 || (half === 0x10000 && (bits >>> 16) & 1);
+  return (bits >>> 16) + (up ? 1 : 0);
+};
 /** Random numbers in [0, 1) that are the same in every run. A simpler generator repeats along the rows, which is no noise. */
 const seeded = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -377,6 +389,60 @@ test('eigenvalues and spectrum', async () => {
   }
 });
 
+test('small matrices of pure noise have no direction above noise', async () => {
+  const normal = gaussian(1),
+    found: number[] = [];
+  for (let i = 0; i < 400; i++) {
+    const m = await f32([24, 16], Array.from({ length: 24 * 16 }, normal));
+    found.push((await computeSpectrum(m.tensors[0].ref, null)).aboveNoise);
+  }
+  assert.equal(found.filter(n => n > 0).length, 0);
+});
+
+test('rounding errors are noise, also when rows and columns differ in size, and an update stands out from them', async () => {
+  const [rows, cols] = [160, 96],
+    normal = gaussian(2),
+    list = (n: number, f: () => number) => Array.from({ length: n }, f),
+    /** Rows and columns of trained weights differ like this, and some are far larger than all others. */
+    size = [rows, cols].map(n => list(n, () => 0.1 * Math.exp(normal() / 2)));
+  size[1][5] *= 30;
+  const weights = (r: number, c: number) => size[0][r] * size[1][c] * normal(),
+    // Three directions, about twice as strong as the largest one in the errors.
+    update = list(3, () => 4e-4).map(k => ({ k, u: list(rows, normal), v: list(cols, normal) }));
+  const above = async (wide: boolean, updated: boolean, block?: number) => {
+    const [n, m] = wide ? [cols, rows] : [rows, cols],
+      original = new Float32Array(n * m),
+      saved = new Uint16Array(n * m);
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < m; j++) {
+        const [r, c] = wide ? [j, i] : [i, j],
+          w = (original[i * m + j] = weights(r, c));
+        saved[i * m + j] = bf16(w + (updated ? update.reduce((sum, x) => sum + x.k * size[0][r] * size[1][c] * x.u[r] * x.v[c], 0) : 0));
+      }
+    const a = await open(raw({ x: { dtype: 'F32', shape: [n, m], data: original } })),
+      b = await open(raw({ x: { dtype: 'BF16', shape: [n, m], data: saved } }));
+    return (await computeSpectrum(a.tensors[0].ref, b.tensors[0].ref, block)).aboveNoise;
+  };
+  for (const wide of [false, true]) {
+    assert.equal(await above(wide, false), 0, 'rounded only');
+    assert.equal(await above(wide, true), 3, 'updated and rounded');
+    // The same if the matrix does not fit into memory at once.
+    assert.equal(await above(wide, true, cols * 50), 3, 'in parts');
+  }
+});
+
+test('rows and columns without a change do not count as noise', async () => {
+  // Two directions in 40 of 200 rows and in 30 of 64 columns, and nothing anywhere else.
+  const normal = gaussian(3),
+    x = new Float32Array(200 * 64),
+    [u, v] = [40, 30].map(n => [0, 1].map(() => Array.from({ length: n }, normal)));
+  for (let r = 0; r < 40; r++) for (let c = 0; c < 30; c++) x[r * 5 * 64 + c * 2] = u[0][r] * v[0][c] + u[1][r] * v[1][c] + 0.01 * normal();
+  const ref = (await open(raw({ x: { dtype: 'F32', shape: [200, 64], data: x } }))).tensors[0].ref;
+  assert.equal((await computeSpectrum(ref, null)).aboveNoise, 2);
+  const none = (await open(raw({ x: { dtype: 'F32', shape: [200, 64], data: new Float32Array(200 * 64) } }))).tensors[0].ref;
+  assert.equal((await computeSpectrum(none, null)).aboveNoise, 0);
+});
+
 test('pure noise has no direction above the noise edge, however long the matrix is', async () => {
   const rows = 1024,
     cols = 12288,
@@ -385,8 +451,7 @@ test('pure noise has no direction above the noise edge, however long the matrix 
     s = await computeSpectrum((await open(encodeSafetensors([{ name: 'x', shape: [rows, cols], data: x }]))).tensors[0].ref, null);
   assert.equal(s.aboveNoise, 0);
   // Uniform values in [-1, 1] have a standard deviation of 1/√3. Theory puts the largest singular value at σ(√rows + √cols).
-  near(s.noiseEdge, (32 + Math.sqrt(12288)) / Math.sqrt(3), 1e-3);
-  near(s.values[0], s.noiseEdge, 0.01);
+  near(s.values[0], (32 + Math.sqrt(12288)) / Math.sqrt(3), 0.01);
   // Every value counts: the squares of the singular values add up to the squares of the matrix.
   near(
     s.values.reduce((a, v) => a + v * v, 0),

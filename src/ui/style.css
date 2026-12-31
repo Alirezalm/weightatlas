@@ -2033,10 +2033,6 @@ figcaption b span + span {
 .chart text {
   fill: var(--ink-2);
 }
-.chart .rule {
-  stroke: var(--ink-2);
-  stroke-width: 1;
-}
 .chart .line {
   fill: none;
   stroke: var(--series);

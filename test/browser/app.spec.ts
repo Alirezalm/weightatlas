@@ -97,7 +97,7 @@ test('singular values of a matrix', async ({ page }) => {
   await select(Q8);
   await details.getByRole('button', { name: 'Compute SVD of ΔW' }).click();
   await expect(details).toContainText('Rank for 90% energy4 of 256');
-  await expect(details).toContainText('Above noise edge4');
+  await expect(details).toContainText('Above noise4 of 256');
 
   await select('model.layers.7.self_attn.v_proj.weight');
   await details.getByRole('button', { name: 'Compute SVD of W', exact: true }).click();

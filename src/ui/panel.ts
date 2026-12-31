@@ -507,9 +507,12 @@ function spectrumSection(t: Tensor): HTMLElement {
         rows([
           ['Effective rank', num(s.effectiveRank)],
           ['Rank for 90% energy', `${s.rank90} of ${s.values.length}`],
-          ['Above noise edge', String(s.aboveNoise)],
+          ['Above noise', `${s.aboveNoise} of ${s.values.length}`],
           ['Largest singular value', num(s.values[0])],
         ]),
+        note(
+          'Above noise: random noise has no such direction in more than 99% of all cases. Weak directions next to strong ones can be missing.',
+        ),
       );
     return h(
       'button',
@@ -536,7 +539,7 @@ function spectrumSection(t: Tensor): HTMLElement {
       other ? 'A low-rank delta is the signature of a merged LoRA adapter.' : 'Singular value spectrum and effective rank of the matrix.',
     ),
     // The number of multiplications, which takes 10 seconds or more.
-    (cells(t) * Math.min(t.rows, t.cols)) / 2 > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
+    cells(t) * Math.min(t.rows, t.cols) > 5e10 ? note('This matrix is large, so it can take a few minutes.') : null,
     h('div', { class: 'buttons' }, block('W', null), other && changed !== 0 ? block('ΔW', other) : null),
   );
 }
