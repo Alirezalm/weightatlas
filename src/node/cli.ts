@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
+import { access, stat, writeFile } from 'node:fs/promises';
 import { availableParallelism, homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
@@ -10,9 +11,9 @@ import { groupModels } from '../core/discover.ts';
 import { bytes, count, db, pct, plural } from '../core/format.ts';
 import type { Job, JobResult } from '../core/jobs.ts';
 import { loadModel, matchTensors, type Model } from '../core/model.ts';
-import { buildReport, reportMarkdown } from '../core/report.ts';
+import { buildReport, reportMarkdown, type Report } from '../core/report.ts';
 import type { DiffStats, Stats } from '../core/scan.ts';
-import { findFiles, shortestEnds } from './fs-source.ts';
+import { findFiles, isModelFile, shortestEnds } from './fs-source.ts';
 import { makeServer } from './server.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,7 @@ App options
 Check options
   --baseline <path>     also compare with another model
   --json | --markdown   print the full report instead of a summary
+  --output <file>       save that report in a file and print the summary
   --fail-on <level>     exit with code 1 on "critical" (default), "warning" or "never"
 `;
 
@@ -79,9 +81,34 @@ async function openOne(path: string): Promise<Model> {
   return loadModel(models[0]);
 }
 
-async function check(path: string, o: { baseline?: string; json?: boolean; markdown?: boolean; 'fail-on'?: string }): Promise<number> {
+/** JSON has no NaN and no infinity. */
+const toJson = (r: Report) =>
+  JSON.stringify(r, (_, v) => (typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? null : String(v)) : v), 2);
+
+/** A scan can take minutes, so a report that cannot be saved has to be noticed before it. */
+async function checkOutput(file: string): Promise<void> {
+  if (isModelFile(basename(file))) throw new Error(`${file} is a model file. Choose another name for the report.`);
+  const old = await stat(file).catch(() => null);
+  if (old?.isDirectory()) throw new Error(`Cannot write to ${file}, because it is a folder`);
+  await access(old ? file : dirname(file), constants.W_OK).catch(e => {
+    throw new Error(`Cannot write to ${file}: ${(e as Error).message}`);
+  });
+}
+
+interface CheckOptions {
+  baseline?: string;
+  json?: boolean;
+  markdown?: boolean;
+  output?: string;
+  'fail-on'?: string;
+}
+async function check(path: string, o: CheckOptions): Promise<number> {
   const failOn = o['fail-on'] ?? 'critical';
   if (!['critical', 'warning', 'never'].includes(failOn)) throw new Error('--fail-on must be critical, warning or never');
+  if (o.output !== undefined) {
+    if (!o.json && !o.markdown) throw new Error('--output needs --json or --markdown');
+    await checkOutput(o.output);
+  }
   const model = await openOne(path),
     base = o.baseline ? await openOne(o.baseline) : null;
   if (base?.name === model.name) [model.name, base.name] = shortestEnds([resolve(path), resolve(o.baseline!)]);
@@ -107,11 +134,8 @@ async function check(path: string, o: { baseline?: string; json?: boolean; markd
   }
 
   const report = buildReport(model, stats, base ? { name: base.name, stats: diff } : undefined);
-  if (o.json)
-    console.log(
-      JSON.stringify(report, (_, v) => (typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? null : String(v)) : v), 2),
-    );
-  else if (o.markdown) console.log(reportMarkdown(report));
+  const text = o.json ? toJson(report) : o.markdown ? reportMarkdown(report) : null;
+  if (text !== null && o.output === undefined) console.log(text);
   else {
     console.log(
       `${model.name}: ${count(model.params)} parameters, ${bytes(model.bytes)}, ${plural(model.tensors.length, 'tensor')}, scanned in ${((performance.now() - t0) / 1000).toFixed(1)} s\n`,
@@ -127,6 +151,10 @@ async function check(path: string, o: { baseline?: string; json?: boolean; markd
       for (const [n, d] of [...diff].sort((a, b) => b[1].relative - a[1].relative).slice(0, 10))
         console.log(`  ${pct(d.relative).padStart(8)}  ${db(d.sqnr).padStart(9)}  ${n}`);
       if (!diff.size) console.log('  No tensors matched by name and shape.');
+    }
+    if (text !== null) {
+      await writeFile(o.output!, `${text}\n`);
+      console.log(`\nSaved the report in ${o.output}`);
     }
   }
   const bad = report.findings.some(f => f.severity === 'critical' || (failOn === 'warning' && f.severity === 'warning'));
@@ -178,6 +206,7 @@ try {
       baseline: { type: 'string' },
       json: { type: 'boolean' },
       markdown: { type: 'boolean' },
+      output: { type: 'string' },
       'fail-on': { type: 'string' },
     },
   });

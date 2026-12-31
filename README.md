@@ -96,10 +96,12 @@ The roofline diagram places decode and prefill of the selected model on the ceil
 ### Command line
 
 ```sh
-npm start -- check ./my-model                          # print findings
-npm start -- check ./my-model --baseline ./original    # and compare with another checkpoint
-npm start -- check ./my-model --json > report.json     # all statistics
+npm start -- check ./my-model                                # print findings
+npm start -- check ./my-model --baseline ./original          # and compare with another checkpoint
+npm start -- check ./my-model --json --output report.json    # and save all statistics
 ```
+
+To pass the report to another program, use `npm start --silent -- check ./my-model --json`. Without `--silent`, npm prints two lines of its own before it.
 
 `check` exits with code 1 on a critical finding, so it can gate a CI pipeline. Change this with `--fail-on warning` or `--fail-on never`. Run `npm link` once to get a `weightatlas` command.
 

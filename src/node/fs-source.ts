@@ -21,7 +21,8 @@ registerReader('fs', async (d, start, end) => {
 });
 
 const SKIP = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', 'blobs', '.locks']);
-const wanted = (n: string) => n.endsWith('.safetensors') || n === 'config.json' || n.endsWith('.safetensors.index.json');
+export const isModelFile = (n: string): boolean =>
+  n.endsWith('.safetensors') || n === 'config.json' || n.endsWith('.safetensors.index.json');
 
 /** The shortest ends of the paths that tell them apart: "ckpt" alone, but "run1/ckpt" next to "run2/ckpt". */
 export function shortestEnds(paths: string[]): string[] {
@@ -74,7 +75,7 @@ async function walkFolder(root: string, name: string, maxDepth = 8): Promise<OnD
           if (depth < maxDepth && !SKIP.has(e.name)) await walk(full, r, depth + 1);
           return;
         }
-        if (!wanted(e.name)) return; // symlinked folders are not followed, so loops are impossible
+        if (!isModelFile(e.name)) return; // symlinked folders are not followed, so loops are impossible
         const desc = await describeFile(full);
         if (desc) out.push({ path: r, folder: hash(dir), desc });
       }),
