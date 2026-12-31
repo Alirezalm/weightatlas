@@ -90,6 +90,8 @@ npm start                  # opens the models in your Hugging Face cache
 npm start -- ~/models      # opens all models in a folder
 ```
 
+Large models consist of many `.safetensors` files. The app shows them as one model if their names have numbers, such as `model-00001-of-00048.safetensors`, or if the file `model.safetensors.index.json` next to them lists them.
+
 On macOS, the app opens in your browser. On Linux, open the link that is printed in the terminal. The link contains an access token that is new for every start.
 
 If you have no checkpoint at hand, select **Load demo model**. It is a small synthetic model with some defects, so that you can see what the findings look like.

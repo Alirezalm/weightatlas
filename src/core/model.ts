@@ -1,6 +1,6 @@
 /** A model: tensors from all shards, with quantized parts folded into one logical tensor. */
 import { dtypeKind } from './dtype.ts';
-import { fingerprint, type ModelEntry } from './discover.ts';
+import { fingerprint, shardsStated, type ModelEntry } from './discover.ts';
 import { readPacking, type Packing } from './packed.ts';
 import { readHeader, type RawTensor } from './safetensors.ts';
 import { readText, type SourceDesc } from './source.ts';
@@ -155,8 +155,8 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
       outdated.push(...[...new Set(Object.values(map))].filter(f => !have.has(f) && !missing.has(f)));
     }
   } else {
-    const total = /-of-(\d{5})\.safetensors$/.exec(entry.files[0].name);
-    if (total && Number(total[1]) !== entry.files.length) issues.push(`Found ${entry.files.length} of ${Number(total[1])} shards`);
+    const total = shardsStated(entry.files.map(f => f.name));
+    if (total !== null && total > entry.files.length) issues.push(`Found ${entry.files.length} of ${total} shards`);
   }
 
   const tensors = assemble(raw, config);

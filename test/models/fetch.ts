@@ -63,8 +63,12 @@ function sets(list: number[][]): string[][] {
 const files: string[] = (await json(`api/models/${repo}/revision/${revision}`)).siblings.map((s: { rfilename: string }) => s.rfilename),
   config = await json(`${repo}/resolve/${revision}/config.json`),
   original = new Map<string, string>();
-// Not every index is right, so take the files that are there.
-for (const h of await Promise.all(files.filter(f => /^model[^/]*\.safetensors$/.test(f)).map(header)))
+// Not every index is complete, so it only adds files with other names.
+const index = files.includes('model.safetensors.index.json')
+    ? await json(`${repo}/resolve/${revision}/model.safetensors.index.json`)
+    : { weight_map: {} },
+  named = new Set(Object.values(index.weight_map));
+for (const h of await Promise.all(files.filter(f => /^model[^/]*\.safetensors$/.test(f) || named.has(f)).map(header)))
   for (const [n, t] of Object.entries(h)) {
     if (original.has(n)) throw new Error(`${n} is stored twice`);
     if (t.shape.reduce((a, b) => a * b, dtypeBytes(t.dtype)) !== t.data_offsets[1] - t.data_offsets[0])

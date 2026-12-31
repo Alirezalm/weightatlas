@@ -99,7 +99,7 @@ export function demoTensors(tuned: boolean): { name: string; shape: number[]; da
   return out;
 }
 
-export function demoModels(): ModelEntry[] {
+export function demoModels(): Promise<ModelEntry[]> {
   return groupModels(
     (
       [

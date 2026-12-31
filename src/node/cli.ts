@@ -70,7 +70,7 @@ class Pool {
 }
 
 async function openOne(path: string): Promise<Model> {
-  const models = groupModels(await findFiles([path]));
+  const models = await groupModels(await findFiles([path]));
   if (!models.length) throw new Error(`No .safetensors files in ${path}`);
   if (models.length > 1)
     throw new Error(
@@ -214,7 +214,7 @@ async function serve(paths: string[], o: { port?: string; 'no-open'?: boolean })
   console.log(`Weight Atlas is running at ${link}`);
   console.log(
     paths.length
-      ? `Found ${plural(groupModels(files).length, 'model')} in ${paths.join(', ')}`
+      ? `Found ${plural((await groupModels(files)).length, 'model')} in ${paths.join(', ')}`
       : 'No folder given. Open one from the page.',
   );
   console.log('Press Ctrl+C to stop.');

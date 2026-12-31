@@ -72,7 +72,7 @@ async function add(get: () => Promise<FoundFile[] | null> | FoundFile[]): Promis
   try {
     const files = await get();
     if (!files) return;
-    const added = app.addFiles(files);
+    const added = await app.addFiles(files);
     if (added.length === 1 && !app.model) void app.openModel(added[0]);
   } catch (e) {
     app.set({ error: (e as Error).message });
@@ -95,7 +95,7 @@ document.addEventListener('drop', e => {
 });
 
 async function demo(): Promise<void> {
-  for (const m of demoModels()) if (!app.entries.some(e => e.id === m.id)) app.entries.push(m);
+  for (const m of await demoModels()) if (!app.entries.some(e => e.id === m.id)) app.entries.push(m);
   await app.openModel(app.entries.find(e => e.name === 'demo-base')!);
 }
 
@@ -576,6 +576,6 @@ const listed = await fetch('/api/files', { headers: auth() })
     return r.ok && r.headers.get('content-type')?.includes('json') ? (r.json() as Promise<FoundFile[]>) : [];
   })
   .catch(() => []);
-if (listed.length) app.addFiles(listed);
+if (listed.length) await app.addFiles(listed);
 await restore();
 restoring = false;

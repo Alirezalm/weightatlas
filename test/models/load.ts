@@ -67,7 +67,7 @@ async function load(name: string, change?: (p: Published) => void): Promise<Mode
   header.set(json, 8);
   headers.set(id, header);
   const file = { id, name: 'model.safetensors', size: header.length + at, mtime: 1 };
-  const [entry] = groupModels([
+  const [entry] = await groupModels([
     { path: `${name}/model.safetensors`, desc: { ...file, kind: 'fs', path: id } },
     {
       path: `${name}/config.json`,

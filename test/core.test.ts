@@ -63,10 +63,10 @@ test('unread tensors are reported as critical', async () => {
   assert.equal(findFindings(m, new Map(), new Map([['x', 'disk error']]))[0].severity, 'critical');
 });
 
-test('groups shards, loose checkpoints and the Hugging Face cache', () => {
+test('groups shards, loose checkpoints and the Hugging Face cache', async () => {
   const d = blob(new Uint8Array(1)),
     f = (path: string) => ({ path, desc: { ...d, name: path.split('/').at(-1)! } });
-  const m = groupModels([
+  const m = await groupModels([
     f('hub/models--org--big/snapshots/abc/model-00001-of-00002.safetensors'),
     f('hub/models--org--big/snapshots/abc/model-00002-of-00002.safetensors'),
     f('runs/step_10.safetensors'),
@@ -82,11 +82,60 @@ test('groups shards, loose checkpoints and the Hugging Face cache', () => {
   );
 });
 
+test('files belong to one model if their numbers or the index say so', async () => {
+  const d = blob(new Uint8Array(1)),
+    grouped = async (names: string[], listed?: string[]) => {
+      const files = names.map(name => ({ path: `org/name/${name}`, desc: { ...d, name } }));
+      if (listed) {
+        const index = { weight_map: Object.fromEntries(listed.map((file, i) => [`layers.${i}.weight`, file])) },
+          name = 'model.safetensors.index.json';
+        files.push({ path: `org/name/${name}`, desc: blob(new TextEncoder().encode(JSON.stringify(index)), name) });
+      }
+      return (await groupModels(files)).map(m => [m.name, m.files.map(f => f.name), m.index?.name]);
+    },
+    index = 'model.safetensors.index.json';
+  // As in DeepSeek V3, Kimi K2, and Qwen3.5.
+  for (const names of [
+    ['model-00001-of-000163.safetensors', 'model-00002-of-000163.safetensors'],
+    ['model-9-of-61.safetensors', 'model-10-of-61.safetensors'],
+    ['model.safetensors-00001-of-00002.safetensors', 'model.safetensors-00002-of-00002.safetensors'],
+  ])
+    assert.deepEqual(await grouped(names, names), [['name', names, index]]);
+  // As in Qwen3.8 FP8, Step 3.5 Flash, and GLM-4.6. Their numbers alone do not say enough.
+  for (const names of [
+    ['layers-0.safetensors', 'layers-1.safetensors', 'mtp.safetensors', 'outside.safetensors'],
+    ['model-00001.safetensors', 'model-00002.safetensors'],
+    ['model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors', 'mtp.safetensors'],
+  ])
+    assert.deepEqual(await grouped(names, names), [['name', names, index]]);
+  // The index of MiniMax M2 leaves out some of the numbered files.
+  const numbered = ['model-00000-of-00003.safetensors', 'model-00001-of-00003.safetensors', 'model-00002-of-00003.safetensors'];
+  assert.deepEqual(await grouped(numbered, numbered.slice(0, 2)), [['name', numbered, index]]);
+  // A file that the index does not name is another model. So are all files without an index.
+  assert.deepEqual(await grouped(['a.safetensors', 'b.safetensors', 'draft.safetensors'], ['a.safetensors', 'b.safetensors']), [
+    ['name', ['a.safetensors', 'b.safetensors'], index],
+    ['name / draft', ['draft.safetensors'], undefined],
+  ]);
+  assert.equal((await grouped(['layers-0.safetensors', 'layers-1.safetensors'])).length, 2);
+});
+
+test('without an index, the numbers tell whether files are missing', async () => {
+  const x = { dtype: 'F32', shape: [1], data: Float32Array.of(1) },
+    issues = async (...names: string[]) => (await openFiles(Object.fromEntries(names.map((n, i) => [n, raw({ [`t${i}`]: x })])))).issues;
+  assert.deepEqual(await issues('model-00001-of-000003.safetensors', 'model-00003-of-000003.safetensors'), ['Found 2 of 3 shards']);
+  // MiniMax M2 counts from 0 to one less than the total, and gpt-oss from 0 to the total.
+  assert.deepEqual(await issues('model-00000-of-00002.safetensors', 'model-00001-of-00002.safetensors'), []);
+  const all = ['model-00000-of-00002.safetensors', 'model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors'];
+  assert.deepEqual(await issues(...all), []);
+  assert.deepEqual(await issues(all[0], all[2]), ['Found 2 of 3 shards']);
+});
+
 test('a config that cannot be read says why, and only broken JSON is called invalid', async () => {
   const weights = blob(raw({ a: { dtype: 'F32', shape: [2], data: Float32Array.of(1, 2) } })),
     issues = async (text: string, size = text.length) => {
       const config = { ...blob(new TextEncoder().encode(text), 'config.json'), size };
-      return (await loadModel(groupModels([weights, config].map(desc => ({ path: `m/${desc.name}`, desc })))[0])).issues;
+      const [entry] = await groupModels([weights, config].map(desc => ({ path: `m/${desc.name}`, desc })));
+      return (await loadModel(entry)).issues;
     };
   assert.deepEqual(await issues('{}'), []);
   assert.deepEqual(await issues('{'), ['config.json is not valid JSON']);
@@ -128,18 +177,20 @@ test('an index is out of date, but nothing is missing, if every tensor is in ano
   ]);
 });
 
-test('models with the same folder name get names that differ', () => {
+test('models with the same folder name get names that differ', async () => {
   const d = blob(new Uint8Array(1)),
     f = (path: string, chosen = false) => ({ path, chosen, desc: { ...d, name: path.split('/').at(-1)! } }),
-    names = (...files: ReturnType<typeof f>[]) => groupModels(files).map(m => m.name);
-  assert.deepEqual(names(f('models/run1/ckpt/model.safetensors'), f('models/run2/ckpt/model.safetensors')), ['run1/ckpt', 'run2/ckpt']);
-  // No more folders than it takes.
-  assert.deepEqual(names(f('a/run1/ckpt/model.safetensors'), f('b/run1/ckpt/model.safetensors'), f('a/run2/ckpt/model.safetensors')), [
-    'a/run1/ckpt',
-    'b/run1/ckpt',
+    names = async (...files: ReturnType<typeof f>[]) => (await groupModels(files)).map(m => m.name);
+  assert.deepEqual(await names(f('models/run1/ckpt/model.safetensors'), f('models/run2/ckpt/model.safetensors')), [
+    'run1/ckpt',
     'run2/ckpt',
   ]);
-  assert.deepEqual(names(...['run1', 'run2'].flatMap(r => [f(`${r}/ckpt/a.safetensors`), f(`${r}/ckpt/b.safetensors`)])), [
+  // No more folders than it takes.
+  assert.deepEqual(
+    await names(f('a/run1/ckpt/model.safetensors'), f('b/run1/ckpt/model.safetensors'), f('a/run2/ckpt/model.safetensors')),
+    ['a/run1/ckpt', 'b/run1/ckpt', 'run2/ckpt'],
+  );
+  assert.deepEqual(await names(...['run1', 'run2'].flatMap(r => [f(`${r}/ckpt/a.safetensors`), f(`${r}/ckpt/b.safetensors`)])), [
     'run1/ckpt / a',
     'run1/ckpt / b',
     'run2/ckpt / a',
@@ -147,20 +198,20 @@ test('models with the same folder name get names that differ', () => {
   ]);
   // Two revisions of one model in the Hugging Face cache.
   const hub = 'hub/models--org--big/snapshots';
-  assert.deepEqual(names(f(`${hub}/0123456789/model.safetensors`), f(`${hub}/abcdef0123/model.safetensors`)), [
+  assert.deepEqual(await names(f(`${hub}/0123456789/model.safetensors`), f(`${hub}/abcdef0123/model.safetensors`)), [
     'org/big (0123456)',
     'org/big (abcdef0)',
   ]);
   // A file that was given directly is named after itself, not after its folder.
-  assert.deepEqual(names(f('Downloads/llama.safetensors', true)), ['llama']);
-  assert.deepEqual(names(f('run1/model.safetensors', true), f('run2/model.safetensors', true)), ['run1/model', 'run2/model']);
+  assert.deepEqual(await names(f('Downloads/llama.safetensors', true)), ['llama']);
+  assert.deepEqual(await names(f('run1/model.safetensors', true), f('run2/model.safetensors', true)), ['run1/model', 'run2/model']);
 });
 
-test('a second folder with a known name gets a number when its parents are unknown', () => {
+test('a second folder with a known name gets a number when its parents are unknown', async () => {
   const open = () => groupModels([{ path: 'ckpt/model.safetensors', desc: blob(new Uint8Array(1)) }]),
-    list = open();
+    list = await open();
   for (let i = 0; i < 2; i++) {
-    const added = open();
+    const added = await open();
     tellApart(added, list);
     list.push(...added);
   }
@@ -492,7 +543,7 @@ test('a matrix with NaN or infinity has no singular values', async () => {
 });
 
 test('demo: planted problems are found, and the merged adapter shows as rank 4', async () => {
-  const [a, b] = await Promise.all(demoModels().map(loadModel));
+  const [a, b] = await Promise.all((await demoModels()).map(loadModel));
   const stats = new Map<string, Stats>();
   for (const t of a.tensors) stats.set(t.name, (await scanTensor(t.ref)).stats);
   const f = new Map(findFindings(a, stats).map(x => [x.id, x]));
@@ -547,7 +598,7 @@ test('structure follows the data flow and keeps the residual stream vertical', a
 
   const { demoModels } = await import('../src/core/demo.ts');
   const { loadModel } = await import('../src/core/model.ts');
-  const m = await loadModel(demoModels()[0]),
+  const m = await loadModel((await demoModels())[0]),
     s = structure(m);
   assert.equal(s.hidden, 256);
   assert.equal(s.stacks[0].layers, 12);

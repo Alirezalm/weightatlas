@@ -30,14 +30,14 @@ export function raw(parts: Record<string, { dtype: string; shape: number[]; data
 }
 
 /** Opens one model from all its files. Objects are written as JSON. */
-export const openFiles = (files: Record<string, Uint8Array | object>): Promise<Model> =>
-  loadModel(
-    groupModels(
-      Object.entries(files).map(([name, x]) => ({
-        path: `m/${name}`,
-        desc: blob(x instanceof Uint8Array ? x : new TextEncoder().encode(JSON.stringify(x)), name),
-      })),
-    )[0],
+export async function openFiles(files: Record<string, Uint8Array | object>): Promise<Model> {
+  const [entry] = await groupModels(
+    Object.entries(files).map(([name, x]) => ({
+      path: `m/${name}`,
+      desc: blob(x instanceof Uint8Array ? x : new TextEncoder().encode(JSON.stringify(x)), name),
+    })),
   );
+  return loadModel(entry);
+}
 export const open = (data: Uint8Array, config?: object): Promise<Model> =>
   openFiles({ 'model.safetensors': data, ...(config ? { 'config.json': config } : {}) });
