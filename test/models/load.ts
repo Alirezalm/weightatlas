@@ -24,14 +24,16 @@ export function expand(name: string): string[] {
 }
 
 /**
- * For these there is no estimate: an unknown packing, architectures without an adapter, a model that reads in both directions,
- * and one with scales for a KV cache whose type is not in config.json.
+ * For these there is no estimate: an unknown packing, a model that reads in both directions, and one with scales for a KV cache
+ * whose type is not in config.json.
  */
-const UNSUPPORTED = ['bitnet-2b', 'deepseek-v3', 'deepseek-v4-flash', 'qwen3-next-80b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
+const UNSUPPORTED = ['bitnet-2b', 'embeddinggemma-300m', 'llama-3.1-8b-fp8'];
+/** Built like the smaller DeepSeek V4, but with 150,000 tensors. Only the test for the numbers that its authors state loads it. */
+const LARGE = ['deepseek-v4-pro'];
 export const SUPPORTED: string[] = readdirSync(new URL('.', import.meta.url))
   .filter(f => f.endsWith('.json'))
   .map(f => f.slice(0, -'.json'.length))
-  .filter(x => !UNSUPPORTED.includes(x));
+  .filter(x => ![...UNSUPPORTED, ...LARGE].includes(x));
 
 const headers = new Map<string, Uint8Array>();
 registerReader('fs', async (d, start, end) => {
@@ -67,7 +69,7 @@ async function load(name: string, change?: (p: Published) => void): Promise<Mode
   header.set(json, 8);
   headers.set(id, header);
   const file = { id, name: 'model.safetensors', size: header.length + at, mtime: 1 };
-  const [entry] = groupModels([
+  const [entry] = await groupModels([
     { path: `${name}/model.safetensors`, desc: { ...file, kind: 'fs', path: id } },
     {
       path: `${name}/config.json`,

@@ -1,5 +1,5 @@
 /** Two models side by side: what differs in the design, and what each difference costs. */
-import { attentionKind, contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
+import { contrast, costFacts, readParts, tensorCosts, type Fact } from '../core/cost.ts';
 import { bytes, count, moreOrLess, plural } from '../core/format.ts';
 import { sizeOf, type Model, type Tensor } from '../core/model.ts';
 import { estimate, type Shape } from '../core/perf.ts';
@@ -189,8 +189,8 @@ export class VersusView {
       ['Dtype', m => `mostly ${types(m)}, ${bytes(m.bytes)}`],
       ['Layers', (m, x) => (typeof x === 'string' ? n(conf(m).num_hidden_layers ?? conf(m).n_layer) : n(x.layers))],
       ['Hidden size', (m, x) => (typeof x === 'string' ? n(conf(m).hidden_size ?? conf(m).n_embd) : n(x.hidden))],
-      ['Attention', (_, x) => s(x, y => attentionKind(y))],
-      ['Query heads / KV heads', (_, x) => s(x, y => `${y.heads} / ${y.kvHeads}, head dim ${y.headDim}`)],
+      ['Attention', (_, x) => s(x, y => y.attention)],
+      ['Query heads / KV heads', (_, x) => s(x, y => `${y.heads} / ${y.kvHeads ?? '–'}, head dim ${y.headDim}`)],
       ['Attention window', (_, x) => s(x, window)],
       [
         'Feed-forward',

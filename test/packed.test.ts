@@ -17,6 +17,7 @@ const ORIGINAL = {
   // The repository is not public. This is the number of meta-llama/Llama-3.1-8B-Instruct.
   'llama-3.1-8b': 8_030_261_248,
   'tinyllama-1.1b': 1_100_048_384,
+  'qwen3-30b-a3b': 30_532_122_624,
 };
 
 test('a quantized model has as many weights as its original', async () => {
@@ -30,6 +31,8 @@ test('a quantized model has as many weights as its original', async () => {
     ['qwen3-0.6b-w4a16', 'qwen3-0.6b'],
     ['gemma-3-1b-mlx-6bit', 'gemma-3-1b', /^lm_head/],
     ['llama-3.1-8b-nvfp4', 'llama-3.1-8b'],
+    ['qwen3-30b-a3b', 'qwen3-30b-a3b'],
+    ['qwen3-30b-a3b-nvfp4', 'qwen3-30b-a3b'],
     ['tinyllama-bnb-8bit', 'tinyllama-1.1b'],
   ] as [string, keyof typeof ORIGINAL, RegExp?][])
     assert.equal(total(await published(name), skip), ORIGINAL[original], name);
@@ -62,10 +65,12 @@ test('every packed weight has the shape of the original', async () => {
     ['qwen2.5-0.5b-awq', 'qwen2.5-0.5b'],
     ['qwen3-0.6b-gptq-int8', 'qwen3-0.6b'],
     ['qwen3-0.6b-w4a16', 'qwen3-0.6b'],
+    ['qwen3-30b-a3b-nvfp4', 'qwen3-30b-a3b'],
+    ['muse-spark-open-nvfp4', 'muse-spark-open'],
   ]) {
     const a = await published(original),
       b = await published(name),
-      packed = b.tensors.filter(t => /\.(qweight|weight_packed)$/.test(t.name));
+      packed = b.tensors.filter(t => /\.(qweight|weight_packed)$/.test(t.name) || t.dtype === 'Q4 packed');
     assert.ok(packed.length > 100, name);
     for (const t of packed) {
       const o = a.byName.get(plain(t.name))!;
@@ -125,10 +130,38 @@ test('every published FP8 and int8 weight has its scale', async () => {
       name,
     );
   }
-  // The experts of DeepSeek V4 have two weights in each I8, so their scales stay separate and nothing is claimed about them.
-  const v4 = await published('deepseek-v4-flash'),
-    expert = v4.byName.get('layers.0.ffn.experts.0.w1.weight')!;
-  assert.deepEqual([expert.kind, expert.params, v4.byName.get('layers.0.ffn.experts.0.w1.scale')!.params], ['opaque', null, 0]);
+});
+
+test('the experts of DeepSeek V4 have two weights in each byte', async () => {
+  for (const [name, hidden, size] of [
+    ['deepseek-v4-flash', 4096, 2048],
+    ['deepseek-v4.1-flash', 5120, 2304],
+  ] as [string, number, number][]) {
+    const m = await published(name),
+      get = (part: string) => m.byName.get(`layers.5.ffn.experts.7.${part}`)!;
+    for (const [part, shape] of [
+      ['w1', [size, hidden]],
+      ['w2', [hidden, size]],
+      ['w3', [size, hidden]],
+    ] as [string, number[]][]) {
+      const t = get(`${part}.weight`);
+      assert.deepEqual([t.dtype, t.kind, t.shape, t.params], ['Q4 packed', 'opaque', shape, hidden * size], name);
+      assert.equal(get(`${part}.scale`).params, 0);
+    }
+  }
+  // Without the note in the config, nobody knows that these bytes are two numbers each.
+  const silent = await published('deepseek-v4-flash', p => delete p.config.expert_dtype);
+  assert.equal(silent.byName.get('layers.5.ffn.experts.7.w1.weight')!.params, null);
+});
+
+test('the scales of a lookup table belong to one row each', async () => {
+  const m = await published('deepseek-v4.1-flash'),
+    block = (name: string) => {
+      const { rows, cols } = m.byName.get(name)!.ref.scale!;
+      return [rows, cols];
+    };
+  assert.deepEqual(block('layers.1.engram.embed.weight'), [1, 32]);
+  assert.deepEqual(block('layers.1.attn.wkv.weight'), [32, 32]);
 });
 
 test('scales and other data beside the weights are not weights', async () => {

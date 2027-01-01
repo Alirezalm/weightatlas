@@ -47,19 +47,22 @@ const prod = (a: number[]) => a.reduce((x, y) => x * y, 1);
 // What the formats store beside a weight: GPTQ and AWQ, then compressed-tensors and FP8, then bitsandbytes.
 /** Nobody can calculate with the weight without these. */
 const SCALES = [
-    ...['scales', 'weight_scale', 'weight_scale_inv', 'weight_scale_2', 'weight_global_scale', 'SCB'],
+    ...['scales', 'scale', 'weight_scale', 'weight_scale_inv', 'weight_scale_2', 'weight_global_scale', 'SCB'],
     ...['weight.absmax', 'weight.quant_map', 'weight.nested_absmax', 'weight.nested_quant_map'],
   ],
   /** These are all the same in a symmetric format, so they are only needed in others. */
   ZEROS = ['qzeros', 'weight_zero_point'],
-  /** An engine can work without these: shapes, an order that can be applied while loading, and scales of activations. */
+  /** An engine can work without these: shapes, an order that can be applied while loading, and scales of activations and cache. */
   NOTES = [
     ...['g_idx', 'weight_g_idx', 'weight_shape', 'input_scale', 'input_zero_point', 'input_global_scale', 'output_scale'],
     ...['output_zero_point', 'weight_format', 'weight.quant_state.bitsandbytes__nf4', 'weight.quant_state.bitsandbytes__fp4'],
-  ];
+    ...['k_scale', 'v_scale'],
+  ],
+  /** Experts in one tensor have names without ".weight", so what belongs to them follows after an underscore. */
+  JOINED = ['blocks', 'scales', 'weight_scale', 'weight_scale_2', 'input_scale', '(?<=_proj_)bias'];
 
 const PART = new RegExp(
-  `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(blocks|scales|bias))?$`,
+  `^(.*?)(?:\\.(${['weight', 'bias', 'qweight', 'weight_packed', ...SCALES, ...ZEROS, ...NOTES].join('|').replaceAll('.', '\\.')})|_(${JOINED.join('|')}))?$`,
 );
 /** Separates the module from the part of it: "mlp.up_proj" and "weight_scale". */
 export function splitName(name: string): [module: string, part: string] {
@@ -124,6 +127,24 @@ function compressed(w: RawTensor, base: string, find: Find, config: Config): Pac
   return { params: prod(shape), shape, bits };
 }
 
+/** NVFP4 files of NVIDIA: two weights in a byte, a scale of 8 bits for every 16 weights, and another one for all of them. */
+function nvfp4(w: RawTensor, name: string, find: Find): Packing {
+  const [rows, cols] = [w.shape.slice(0, -1), w.shape.at(-1)!],
+    scale = find(name);
+  if (scale?.dtype !== 'F8_E4M3' || String(scale.shape) !== String([...rows, cols / 8]) || !find(`${name}_2`)) return UNKNOWN;
+  return { params: 2 * prod(w.shape), shape: [...rows, 2 * cols], bits: 4 };
+}
+
+/** The experts of DeepSeek V4: two weights of 4 bits in a byte, and a scale for every 32 weights of a row. */
+const statesFp4 = (config: Config) =>
+  config?.quantization_config?.quant_method === 'fp8' && (config.quantization_config.expert_dtype ?? config.expert_dtype) === 'fp4';
+function fp4(w: RawTensor, base: string, find: Find): Packing {
+  const [rows, bytes] = w.shape,
+    scale = find(`${base}.scale`);
+  if (w.shape.length !== 2 || scale?.dtype !== 'F8_E8M0' || String(scale.shape) !== String([rows, bytes / 16])) return UNKNOWN;
+  return { params: 2 * prod(w.shape), shape: [rows, 2 * bytes], bits: 4 };
+}
+
 /** MLX packs along the inputs. The shapes show only the bits times the group size, so the config has to state them. */
 function mlx(w: RawTensor, base: string, find: Find, config: Config): Packing {
   const all = config?.quantization ?? config?.quantization_config,
@@ -146,7 +167,12 @@ function sharing([rows, cols]: number[], scale: number[], config: Config): [numb
       config?.quantization_config?.weight_block_size,
       ...weightGroups(config).flatMap(w => [w.block_structure, w.group_size && [1, w.group_size]]),
     ].filter(b => Array.isArray(b) && b.length === 2),
-    fitting = stated.filter(([r, c]) => String([Math.ceil(rows / r), Math.ceil(cols / c)]) === String(scale));
+    // In a table, only one row is read at a time, so no other row shares its scales.
+    blocks = stated.flatMap(([r, c]) => [
+      [r, c],
+      [1, c],
+    ]) as [number, number][],
+    fitting = blocks.filter(([r, c]) => String([Math.ceil(rows / r), Math.ceil(cols / c)]) === String(scale));
   return new Set(fitting.map(String)).size === 1 ? fitting[0] : undefined;
 }
 
@@ -198,7 +224,11 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     find: Find = name => byName.get(name),
     even = symmetric(config),
     beside = new Map<string, string[]>(),
-    out = new Map<string, Packing>();
+    out = new Map<string, Packing>(),
+    last = (name: string) => name.slice(name.lastIndexOf('.') + 1),
+    parts = new Set(tensors.map(t => last(t.name))),
+    // A model can have 200,000 tensors, so this looks only for what the file has at all.
+    [scalesHere, zerosHere, notesHere] = [SCALES, ZEROS, NOTES].map(names => names.filter(x => parts.has(last(x))).map(x => `.${x}`));
   for (const { name } of tensors) {
     const cut = name.lastIndexOf('.'),
       module = name.slice(0, Math.max(0, cut));
@@ -207,14 +237,14 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
   }
   for (const t of tensors) {
     const [, base, kind] = /^(.*)([._](?:weight|qweight|weight_packed|blocks))$/.exec(t.name) ?? [t.name, t.name, ''];
-    const known = (p: Packing, scales = SCALES.map(x => `.${x}`)) => {
+    const known = (p: Packing, scales = scalesHere, notes = notesHere) => {
       out.set(t.name, p);
       // In an unknown format nobody can say what is needed, but these are not weights in any of them.
       const unknown = p.params === null;
       for (const x of [...scales, ...(p.parts ?? []).map(n => n.slice(base.length))])
         if (byName.has(base + x)) out.set(base + x, NOT_WEIGHTS);
-      for (const x of ZEROS) if (has(x)) out.set(`${base}.${x}`, even && !unknown ? UNUSED : NOT_WEIGHTS);
-      for (const x of NOTES) if (has(x)) out.set(`${base}.${x}`, unknown ? NOT_WEIGHTS : UNUSED);
+      for (const x of zerosHere) if (byName.has(base + x)) out.set(base + x, even && !unknown ? UNUSED : NOT_WEIGHTS);
+      for (const x of notes) if (byName.has(base + x)) out.set(base + x, unknown ? NOT_WEIGHTS : UNUSED);
     };
     const has = (name: string) => byName.has(`${base}.${name}`);
     if (kind === '.qweight') known(gptqOrAwq(t, base, find, config));
@@ -222,11 +252,15 @@ export function readPacking(tensors: RawTensor[], config: Config): Map<string, P
     // MXFP4 in gpt-oss: blocks of 32 weights in 16 bytes, with one scale for each block.
     else if (kind === '_blocks' && t.shape.at(-1) === 16 && String(find(`${base}_scales`)?.shape) === String(t.shape.slice(0, -1)))
       known({ params: 2 * prod(t.shape), shape: [...t.shape.slice(0, -2), 32 * t.shape.at(-2)!], bits: 4 }, ['_scales']);
+    else if (kind === '.weight' && t.dtype === 'U8' && has('weight_scale')) known(nvfp4(t, `${base}.weight_scale`, find));
+    else if (!kind && t.dtype === 'U8' && byName.has(`${base}_weight_scale`))
+      known(nvfp4(t, `${base}_weight_scale`, find), ['_weight_scale', '_weight_scale_2'], ['_input_scale']);
     // bitsandbytes flattens the weight. The type of the storage can differ, but two weights always share one byte.
     else if (kind === '.weight' && (has('weight.quant_state.bitsandbytes__nf4') || has('weight.quant_state.bitsandbytes__fp4')))
       known({ params: 2 * (t.end - t.start), bits: 4 });
     else if (kind === '.weight' && t.dtype === 'U32' && has('scales'))
       known({ ...mlx(t, base, find, config), parts: ['scales', 'biases'].filter(has).map(x => `${base}.${x}`) });
+    else if (kind === '.weight' && t.dtype === 'I8' && statesFp4(config)) known(fp4(t, base, find));
     else if (kind === '.weight' && (isFp8(t) || t.dtype === 'I8')) known(eightBit(t, base, beside.get(base)!, find, config));
     // Weights saved before their conversion have a scale beside them, but are ordinary numbers.
     else if (kind === '.weight' && (has('weight_scale') || has('weight_scale_inv') || has('SCB')))

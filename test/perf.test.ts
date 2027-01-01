@@ -15,6 +15,7 @@ import {
   parseVmStat,
   type Machine,
 } from '../src/core/hardware.ts';
+import type { Cache } from '../src/core/arch.ts';
 import { attainable, cacheBytes, estimate, modelShape, weightBytes, type Load, type Shape } from '../src/core/perf.ts';
 import { published, SUPPORTED } from './models/load.ts';
 
@@ -122,6 +123,11 @@ test('reads topology, /proc and macOS tools', () => {
   );
 });
 
+/** Keys and values with 5 numbers for each token, in 2 heads of size 4. */
+const kv = (window: number, more: Partial<Cache> = {}): Cache => ({
+  ...{ kind: 'kv', from: ['self_attn.k_proj', 'self_attn.v_proj'], numbers: 5, tokens: 1, window, reads: Infinity, ops: 4 * 8 },
+  ...more,
+});
 const shape: Shape = {
   name: 'x',
   layers: 2,
@@ -130,12 +136,13 @@ const shape: Shape = {
   headDim: 4,
   vocab: 100,
   maxContext: 4096,
-  kvPerToken: 5,
+  attention: 'Multi-head',
   kvBits: 16,
   intermediate: null,
   kvHeads: 2,
   tied: false,
   windows: [Infinity, 100],
+  caches: [[kv(Infinity)], [kv(100)]],
   dense: 1000,
   head: 100,
   experts: 0,
@@ -144,6 +151,7 @@ const shape: Shape = {
   moe: null,
   stored: { dense: 2, head: 2, experts: 0 },
   resident: { params: 50, bytes: 100 },
+  spare: { copy: 0, draft: 0, table: 0 },
   roles: new Map(),
 };
 const MOE: Shape = {
@@ -194,7 +202,7 @@ test('a pass reads all weights but the embedding table, and at least the experts
 
 test('attention and cache equal the sum over every single token', () => {
   const windows = [Infinity, 100, 7],
-    s: Shape = { ...shape, layers: 3, windows };
+    s: Shape = { ...shape, layers: 3, windows, caches: windows.map(w => [kv(w)]) };
   // A token attends to itself and to the earlier tokens that are still in the window of the layer.
   const lookBack = (from: number, to: number) => {
     let sum = 0;
@@ -224,6 +232,62 @@ test('attention and cache equal the sum over every single token', () => {
       // The cache keeps what the token after the last processed one would attend to, without that token itself.
       near(e.cachePerUser, (lookBack(prompt + output, prompt + output) - windows.length) * 10, `${name}, memory for the cache`);
     }
+});
+
+test('caches that share, select or compress entries equal the sum over every single token, too', () => {
+  // Four tokens share an entry and an index selects 20 of them. The keys of the index have 3 numbers with 40 bits in total.
+  const shared = kv(Infinity, { tokens: 4, reads: 20 }),
+    index = kv(Infinity, { kind: 'index', numbers: 3, bits: 40, tokens: 4, ops: 6, selects: 20 }),
+    // Another layer has read the same entries in this step, and keeps them.
+    again = kv(Infinity, { tokens: 4, reads: 50, numbers: 0 }),
+    near = kv(30, { reads: 9 }),
+    // A state that every token changes, with 7 numbers of 32 bits, and the last 3 inputs of a convolution.
+    state = kv(2, { kind: 'state', numbers: 7, bits: 7 * 32, reads: 1, ops: 11 }),
+    last = kv(4, { kind: 'state', numbers: 3, bits: 3 * 16, ops: 0 }),
+    layers = [[shared, index], [near], [again], [state, last]],
+    s: Shape = { ...shape, layers: 4, caches: layers };
+  /** The entries that token number `i` reads, one by one. An entry is complete when all of its tokens are there. */
+  const entries = (c: Cache, i: number) => {
+    const all: number[] = [];
+    for (let e = 0; (e + 1) * c.tokens <= i; e++) if (i - e * c.tokens <= c.window) all.push(e);
+    // Without a choice, nobody has to read the index. The last token of an entry still writes it.
+    if (c.selects && all.length <= c.selects) return i % c.tokens === 0 ? 1 : 0;
+    return Math.min(all.length, c.reads);
+  };
+  const sum = (from: number, to: number, f: (c: Cache) => number) => {
+    let total = 0;
+    for (let i = from; i <= to; i++) for (const c of layers.flat()) total += entries(c, i) * f(c);
+    return total;
+  };
+  const equal = (a: number, b: number, what: string) => assert.ok(Math.abs(a - b) <= 1e-9 * b, `${what}: ${a} is not ${b}`),
+    bytes = (c: Cache) => (c.bits ? c.bits / 8 : c.numbers * 2),
+    ops = (keysAndValues: boolean) => (c: Cache) => ((c.kind === 'kv') === keysAndValues ? c.ops : 0);
+  for (const [prompt, output] of [
+    [1, 1],
+    [3, 2],
+    [50, 30],
+    [79, 6],
+    [82, 3],
+    [90, 41],
+    [250, 100],
+  ]) {
+    const e = estimate(s, { bandwidth: 1000, flops: 1e5, memory: 1e6 }, load({ prompt, output, users: 3 })),
+      steps = Math.max(1, output - 1),
+      step = (f: (c: Cache) => number) => (3 * sum(prompt + 1, prompt + steps, f)) / steps,
+      name = `${prompt} + ${output}`;
+    equal(e.cachePerStep, step(bytes), `${name}, cache`);
+    equal(e.opsPerStep, 3 * 2 * 1100 + step(ops(true)), `${name}, operations per step`);
+    equal(e.prefillOps, prompt * 2 * 1000 + 2 * 100 + sum(1, prompt, ops(true)), `${name}, prompt operations`);
+    equal(e.otherOps.step, step(ops(false)), `${name}, index and state per step`);
+    equal(e.otherOps.prompt, sum(1, prompt, ops(false)), `${name}, index and state per prompt`);
+    // Everything stays in memory, also what no token reads at the moment. After the last processed token, 29 are in the window.
+    const end = prompt + output - 1;
+    assert.equal(
+      e.cachePerUser,
+      Math.floor(end / 4) * (10 + 5) + Math.min(end, 29) * 10 + 28 + Math.min(end, 3) * 6,
+      `${name}, memory for the cache`,
+    );
+  }
 });
 
 test('a request takes one pass over its prompt and one step for each further token', () => {
@@ -256,15 +320,25 @@ test('compute measured with 16 bits is no limit for checkpoints that are compute
       assert.equal(e.prefill === null, e.stepCompute === null);
       return e.stepCompute !== null;
     };
-  // These quantize the activations too, as their config says.
-  for (const name of ['qwen3-0.6b-fp8', 'llama-3.2-1b-w8a8', 'llama-3.1-8b-nvfp4', 'tinyllama-bnb-8bit'])
-    assert.equal(await limited(name), false, name);
+  // These quantize the activations too, as their config says. Some authors publish their models only in FP8.
+  const fewer = /fp8|w8a8|nvfp4|bnb-8bit|^(minimax-m2|deepseek-v3(\.2)?|deepseek-v4(\.1)?-flash|glm-5\.3)$/;
+  for (const name of SUPPORTED.filter(x => fewer.test(x))) assert.equal(await limited(name), false, name);
   // In all other formats only the weights are packed, and engines unpack them to 16 bits.
-  const others = SUPPORTED.filter(x => !/fp8|w8a8|nvfp4|bnb-8bit/.test(x));
+  const others = SUPPORTED.filter(x => !fewer.test(x));
   assert.ok(others.length > 20);
   for (const name of others) assert.equal(await limited(name), true, name);
   // The user asks what the weights would need with 16 bits.
   assert.equal(await limited('qwen3-0.6b-fp8', { precision: 16 }), true);
+  // Qwen3.6 has a state with 32 bits next to keys and values with 16. DeepSeek V4 was trained with fewer.
+  const only16 = async (name: string, more: Partial<Load>) => estimate(modelShape(await published(name)) as Shape, hw, load(more)).for16Bit;
+  assert.deepEqual(
+    [
+      await only16('qwen3.6-35b-a3b', {}),
+      await only16('qwen3.6-35b-a3b', { cache: 8 }),
+      await only16('deepseek-v4-flash', { precision: 16 }),
+    ],
+    [false, true, true],
+  );
   // Without this config nobody knows whether engines unpack int8 weights or calculate with them.
   const unclear = modelShape(await published('llama-3.2-1b-w8a8', p => delete p.config.quantization_config)) as Shape;
   assert.equal(estimate(unclear, hw, load({})).stepCompute, null);

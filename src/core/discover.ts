@@ -1,5 +1,5 @@
 /** Turn a flat list of files into models: shards are stitched, loose checkpoints stay separate. */
-import type { SourceDesc } from './source.ts';
+import { readText, type SourceDesc } from './source.ts';
 
 export interface FoundFile {
   /** For people to read. Files from different folders can have the same one. */
@@ -35,9 +35,30 @@ export const fingerprint = (e: ModelEntry): string =>
 /** The browser hides where opened files are, so they get a new id each time and cannot be recognised later. */
 export const recognisable = (e: ModelEntry): boolean => e.files.every(f => f.kind !== 'file');
 
-const SHARD = /^(.*?)[-_.]?(\d{5})-of-(\d{5})\.safetensors$/;
+/** Authors use one to six digits, and some end the first part with ".safetensors", too. */
+const SHARD = /^(.*?)(?:\.safetensors)?[-_.]?(\d+)-of-(\d+)\.safetensors$/,
+  INDEX = '.safetensors.index.json';
 
-export function groupModels(files: FoundFile[]): ModelEntry[] {
+/** How many files there should be according to their numbers, or null if they have none. */
+export function shardsStated(names: string[]): number | null {
+  const shards = names.map(n => SHARD.exec(n)).filter(m => m !== null);
+  if (!shards.length) return null;
+  const numbers = new Set(shards.map(m => Number(m[2]))),
+    total = Number(shards[0][3]);
+  // Some authors count from 0. The total can then be the number of files or the last of these numbers.
+  return numbers.has(0) && numbers.has(total) ? total + 1 : total;
+}
+
+/** The files that an index names. One that cannot be read is reported when its model is opened. */
+async function indexed(index: SourceDesc): Promise<Set<unknown>> {
+  try {
+    return new Set(Object.values(JSON.parse(await readText(index)).weight_map));
+  } catch {
+    return new Set();
+  }
+}
+
+export async function groupModels(files: FoundFile[]): Promise<ModelEntry[]> {
   const dirs = new Map<string, { dir: string; chosen: boolean; entries: Map<string, SourceDesc> }>();
   for (const f of files) {
     const cut = f.path.lastIndexOf('/');
@@ -48,8 +69,9 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
   }
   const out: ModelEntry[] = [];
   for (const { dir, chosen, entries } of dirs.values()) {
-    const groups = new Map<string, { stem: string; files: SourceDesc[] }>();
-    for (const [base, desc] of [...entries].sort((a, b) => a[0].localeCompare(b[0], 'en', { numeric: true }))) {
+    const groups = new Map<string, { stem: string; files: SourceDesc[] }>(),
+      byNumber = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'en', { numeric: true });
+    for (const [base, desc] of entries) {
       if (!base.endsWith('.safetensors')) continue;
       const m = SHARD.exec(base);
       const stem = m ? m[1] : base.slice(0, -'.safetensors'.length);
@@ -57,6 +79,17 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
       if (!groups.has(key)) groups.set(key, { stem, files: [] });
       groups.get(key)!.files.push(desc);
     }
+    // Files can also have names such as "layers-0" and "mtp". Then only the index tells that they are one model.
+    if (groups.size > 1)
+      for (const [base, desc] of entries) {
+        if (!base.endsWith(INDEX)) continue;
+        const names = await indexed(desc),
+          together = [...groups].filter(([, g]) => g.files.some(f => names.has(f.name)));
+        if (together.length < 2) continue;
+        for (const [key] of together) groups.delete(key);
+        groups.set(base, { stem: base.slice(0, -INDEX.length), files: together.flatMap(([, g]) => g.files) });
+      }
+    for (const g of groups.values()) g.files.sort(byNumber);
     for (const [key, g] of groups) {
       const generic = /^(model|pytorch_model|diffusion_pytorch_model|weights)$/.test(g.stem),
         folders = folderNames(dir);
@@ -76,7 +109,7 @@ export function groupModels(files: FoundFile[]): ModelEntry[] {
         bytes: g.files.reduce((s, f) => s + f.size, 0),
         mtime: Math.max(...g.files.map(f => f.mtime)),
         config: entries.get('config.json'),
-        index: entries.get(`${g.stem}.safetensors.index.json`),
+        index: entries.get(g.stem + INDEX),
       });
     }
   }

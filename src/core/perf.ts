@@ -5,15 +5,14 @@
  * yields at most one token for a request (no speculative decoding), prompts are not in the cache already, and engines
  * calculate with 16 bits.
  */
-import { architecture, type Architecture, type Role } from './arch.ts';
+import { architecture, type Architecture, type Cache, type Role } from './arch.ts';
 import type { Model, Tensor } from './model.ts';
 import { quantizedMath, splitName } from './packed.ts';
 
 export interface Shape extends Architecture {
   name: string;
-  /** Numbers in the key-value cache for one token in one layer, and the bits for each if the engine follows the checkpoint. */
-  kvPerToken: number;
-  kvBits: number;
+  /** Bits for each number in the key-value cache if the engine follows the checkpoint. Null if it has several precisions. */
+  kvBits: number | null;
   /** Values between the matrices of a feed-forward layer. Null if the layers differ or have experts. */
   intermediate: number | null;
   /** Parameters outside experts that every token uses, without the output layer. */
@@ -28,26 +27,35 @@ export interface Shape extends Architecture {
   stored: { dense: number; head: number; experts: number };
   /** Parameters and bytes held in memory but not read in full, such as an embedding table. */
   resident: { params: number; bytes: number };
+  /** Parameters in the files that need no memory on the GPU: a second copy of the embedding, layers for speculative decoding, and tables. */
+  spare: { copy: number; draft: number; table: number };
 }
 
 /** Whether tokens are multiplied with this tensor as a matrix. The time for everything else is small, but not known. */
 export const multiplies = (t: Tensor, role: Role): boolean => role !== 'norm' && t.shape.length > 1 && splitName(t.name)[1] !== 'bias';
 
-/** Bits for each number in the key-value cache that the checkpoint asks for, or the type it names when that is unknown here. */
-function cacheScheme(m: Model): number | string {
+/** Bits for each number in the key-value cache that the config asks for, null if it does not, or a sentence with the reason why that is unknown. */
+function cacheScheme(m: Model): number | null | string {
   const q = m.config?.quantization_config,
     named = q?.kv_cache_quant_algo ?? q?.quantization?.kv_cache_quant_algo,
-    bits = q?.kv_cache_scheme?.num_bits ?? (named ? { FP8: 8, INT8: 8, NVFP4: 4 }[named as string] : 16);
-  return Number.isInteger(bits) && bits > 0 ? bits : String(bits ?? named);
+    bits = q?.kv_cache_scheme?.num_bits ?? (named ? { FP8: 8, INT8: 8, NVFP4: 4 }[named as string] : undefined),
+    scale = m.tensors.find(t => /\.[kv]_scale$/.test(t.name));
+  if (Number.isInteger(bits) && bits > 0) return bits;
+  if (bits !== undefined || named) return `The config asks for a KV cache of type ${bits ?? named}, which is not supported.`;
+  return scale ? `${scale.name} is a scale for the KV cache, but config.json does not state the type of the cache.` : null;
 }
 
 /** A sentence with the reason when there can be no estimate for this model. */
 export function modelShape(m: Model): Shape | string {
   const a = architecture(m),
-    kvBits = cacheScheme(m);
+    scheme = cacheScheme(m);
   if (typeof a === 'string') return a;
-  if (typeof kvBits === 'string') return `The config asks for a KV cache of type ${kvBits}, which is not supported.`;
-  const sum = { dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0], unused: [0, 0, 0] },
+  if (typeof scheme === 'string') return scheme;
+  const sum = {
+      ...{ dense: [0, 0, 0], head: [0, 0, 0], experts: [0, 0, 0], idle: [0, 0, 0] },
+      ...{ draft: [0, 0, 0], table: [0, 0, 0], unused: [0, 0, 0] },
+    },
+    several = a.caches.some(layer => layer.some(c => c.kind !== 'index' && c.bits !== undefined && c.bits !== 16 * c.numbers)),
     widths = new Set<number>();
   for (const t of m.tensors) {
     const role = a.roles.get(t.name)!,
@@ -62,8 +70,7 @@ export function modelShape(m: Model): Shape | string {
   return {
     ...a,
     name: m.name,
-    kvPerToken: 2 * a.kvHeads * a.headDim,
-    kvBits,
+    kvBits: scheme ?? (several ? null : 16),
     intermediate: !a.moe && widths.size === 1 ? [...widths][0] : null,
     dense: sum.dense[0],
     head: sum.head[0],
@@ -72,6 +79,7 @@ export function modelShape(m: Model): Shape | string {
     quantizedMath: quantizedMath(m),
     stored: { dense: per(sum.dense), head: per(sum.head), experts: per(sum.experts) },
     resident: { params: sum.idle[0], bytes: sum.idle[1] },
+    spare: { copy: sum.unused[0], draft: sum.draft[0], table: sum.table[0] },
   };
 }
 
@@ -109,27 +117,46 @@ export function weightBytes(s: Shape, p: Precision): number {
     (p === 'stored' ? s.resident.bytes : (s.resident.params * p) / 8)
   );
 }
-export const cacheBits = (s: Shape, p: Precision): number => (p === 'stored' ? s.kvBits : p);
-/** Bytes of cache for one token in one layer. */
-export const kvBytes = (s: Shape, p: Precision): number => (s.kvPerToken * cacheBits(s, p)) / 8;
-/** Tokens in the cache of a layer after `tokens` tokens. The next token only needs those that share a window with it. */
-export const kept = (window: number, tokens: number): number => Math.min(window - 1, tokens);
+/** Null if every cache has its own. */
+export const cacheBits = (s: Shape, p: Precision): number | null => (p === 'stored' ? s.kvBits : p);
+/** Bytes of one entry in a cache. */
+export function entryBytes(s: Shape, c: Cache, p: Precision): number {
+  // Engines can choose between 32 and 16 bits for a state, but not fewer.
+  const bits = c.kind === 'kv' ? cacheBits(s, p) : c.kind === 'state' && p !== 'stored' ? 16 : null;
+  return (bits === null ? (c.bits ?? 16 * c.numbers) : c.numbers * bits) / 8;
+}
+/** Entries in a cache after `tokens` tokens. The next token only needs those that share a window with it. */
+export const kept = (c: Cache, tokens: number): number => Math.floor(Math.min(c.window - 1, tokens) / c.tokens);
 /** Cache for one sequence after `tokens` tokens. */
 export const cacheBytes = (s: Shape, tokens: number, p: Precision): number =>
-  s.windows.reduce((a, w) => a + kept(w, tokens), 0) * kvBytes(s, p);
+  s.caches.flat().reduce((sum, c) => sum + kept(c, tokens) * entryBytes(s, c, p), 0);
 /** Tokens in the cache at the end of a request. The last token of the reply is never processed. */
 export const cachedTokens = (l: Load): number => l.prompt + l.output - 1;
 
-/** How many tokens the first `n` tokens attend to together. Each one sees itself and what is still in the window. */
-const attendedBy = (n: number, window: number): number =>
-  n <= window ? (n * (n + 1)) / 2 : (window * (window + 1)) / 2 + (n - window) * window;
 /**
- * Tokens that a layer attends to in one decode step, averaged over the steps of a reply. The window shortens every step
- * on its own, so this can be less than the average length cut to the window.
+ * How many entries the first `n` tokens read together. Token number `i` sees the complete ones among the last `i` tokens, as far
+ * as the window reaches, and its own entry counts too, because it has to be written.
  */
-export function attendedPerStep(window: number, l: Load): number {
+function readBy(n: number, c: Cache): number {
+  const most = Math.min(c.reads, Math.floor(c.window / c.tokens)),
+    seenBy = (n: number): number => {
+      /** Until then, a token sees more entries than the one before it, or as many. */
+      const growing = Math.min(n, most * c.tokens),
+        full = Math.floor(growing / c.tokens);
+      return (c.tokens * full * (full - 1)) / 2 + full * (growing - full * c.tokens + 1) + (n > growing ? (n - growing) * most : 0);
+    };
+  if (!c.selects) return seenBy(n);
+  // The first tokens only write to the index.
+  const first = Math.min(n, (c.selects + 1) * c.tokens - 1);
+  return seenBy(n) - seenBy(first) + Math.floor(first / c.tokens);
+}
+/**
+ * Entries that a layer reads in one decode step, averaged over the steps of a reply. The window shortens every step on its own,
+ * so this can be less than for the average length cut to the window.
+ */
+export function readPerStep(c: Cache, l: Load): number {
   const steps = Math.max(1, l.output - 1); // The pass over the prompt yields the first token.
-  return (attendedBy(l.prompt + steps, window) - attendedBy(l.prompt, window)) / steps;
+  return (readBy(l.prompt + steps, c) - readBy(l.prompt, c)) / steps;
 }
 
 /** The part of the experts that a pass needs at least, because all requests can be routed to the same ones. */
@@ -154,14 +181,21 @@ export interface Work {
   opsPerStep: number;
   /** Operations for one prompt. */
   prefillOps: number;
+  /**
+   * Further operations of a decode step and of a prompt: comparing tokens with the keys of an index, or changing a state. They
+   * are no part of the limits, because engines use 8 bits or fewer for an index and 32 for a state. The benchmark measures only 16.
+   */
+  otherOps: { step: number; prompt: number };
 }
 
 export function work(s: Shape, l: Load): Work {
-  const allLayers = (f: (window: number) => number) => s.windows.reduce((a, w) => a + f(w), 0),
-    opsPerAttended = 4 * s.heads * s.headDim,
+  const caches = s.caches.flat(),
+    all = (f: (c: Cache) => number) => caches.reduce((sum, c) => sum + f(c), 0),
+    kv = (f: (c: Cache) => number) => all(c => (c.kind === 'kv' ? f(c) : 0)),
+    step = (c: Cache) => readPerStep(c, l) * c.ops,
+    prompt = (c: Cache) => readBy(l.prompt, c) * c.ops,
     opsPerToken = 2 * (s.matrices.dense + s.matrices.experts * fewestExperts(s)),
-    attended = allLayers(w => attendedPerStep(w, l)),
-    cachePerStep = l.users * attended * kvBytes(s, l.cache),
+    cachePerStep = l.users * all(c => readPerStep(c, l) * entryBytes(s, c, l.cache)),
     weightsPerPass = passBytes(s, l.precision, fewestExperts(s));
   return {
     weights: weightBytes(s, l.precision),
@@ -170,9 +204,10 @@ export function work(s: Shape, l: Load): Work {
     mostPerPass: passBytes(s, l.precision, mostExperts(s, l.users)),
     bytesPerStep: weightsPerPass + cachePerStep,
     cachePerStep,
-    opsPerStep: l.users * (opsPerToken + 2 * s.matrices.head + attended * opsPerAttended),
+    opsPerStep: l.users * (opsPerToken + 2 * s.matrices.head + kv(step)),
     // Only the last token of the prompt needs the output layer.
-    prefillOps: l.prompt * opsPerToken + 2 * s.matrices.head + allLayers(w => attendedBy(l.prompt, w)) * opsPerAttended,
+    prefillOps: l.prompt * opsPerToken + 2 * s.matrices.head + kv(prompt),
+    otherOps: { step: l.users * (all(step) - kv(step)), prompt: all(prompt) - kv(prompt) },
   };
 }
 
@@ -238,7 +273,10 @@ export function estimate(s: Shape, hw: Setup, l: Load): Estimate {
     total: (l.users * l.output) / latency,
     limit: limit(w.bytesPerStep, w.opsPerStep),
     limitTogether: limit(...all),
-    for16Bit: !!flops && ((l.precision !== 'stored' && l.precision < 16) || cacheBits(s, l.cache) < 16),
+    for16Bit:
+      !!flops &&
+      ((l.precision !== 'stored' && l.precision < 16) ||
+        s.caches.flat().some(c => c.kind === 'kv' && 8 * entryBytes(s, c, l.cache) < 16 * c.numbers)),
   };
 }
 /** FLOPS that the roofline allows at an operational intensity in FLOP per byte. */

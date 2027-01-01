@@ -97,7 +97,7 @@ test('finds the models of several folders and files, each of them once', async (
     await writeFile(join(dir, `${p}.safetensors`), p);
   }
   const find = async (...roots: string[]) =>
-    groupModels(await findFiles(roots.map(r => join(dir, r)))).map(m => `${m.name}: ${m.files.length}`);
+    (await groupModels(await findFiles(roots.map(r => join(dir, r))))).map(m => `${m.name}: ${m.files.length}`);
   try {
     assert.deepEqual(await find('run1/ckpt'), ['ckpt: 1']);
     assert.deepEqual(await find('run1/ckpt', 'run2/ckpt'), ['run1/ckpt: 1', 'run2/ckpt: 1']);
@@ -131,7 +131,7 @@ test('a file that is given directly is read with the config.json next to it', as
   const find = async (...paths: string[]) => {
     const files = await findFiles(paths.map(at));
     assert.equal(new Set(files.map(f => f.path)).size, files.length, 'every file is listed once');
-    return groupModels(files).map(m => [m.name, m.config && files.find(f => f.desc === m.config)?.path, m.index?.name]);
+    return (await groupModels(files)).map(m => [m.name, m.config && files.find(f => f.desc === m.config)?.path, m.index?.name]);
   };
   try {
     assert.deepEqual(await find('one/model.safetensors'), [['model', 'one/config.json', undefined]]);
@@ -158,7 +158,8 @@ test('results of one file are never reused for another', async () => {
   await write('run1', 'aaaa');
   await write('run2', 'bbbb');
   await symlink('run1', join(dir, 'latest'));
-  const key = async (name: string) => fingerprint(groupModels(await findFiles([path(name)]))[0]);
+  const print = async (files: FoundFile[]) => fingerprint((await groupModels(files))[0]),
+    key = async (name: string) => print(await findFiles([path(name)]));
   const files = await findFiles([dir]),
     server = makeServer(dir, files, TOKEN).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
@@ -187,7 +188,7 @@ test('results of one file are never reused for another', async () => {
     await assert.rejects(read(before[0]), /model\.safetensors has changed on disk\. Reload the page/);
     const after = await list();
     assert.equal(await read(after[0]), 'cccc');
-    assert.notEqual(fingerprint(groupModels([after[0]])[0]), fingerprint(groupModels([before[0]])[0]));
+    assert.notEqual(await print([after[0]]), await print([before[0]]));
 
     await rm(path('run2'));
     assert.deepEqual(

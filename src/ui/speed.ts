@@ -1,4 +1,5 @@
 /** Best possible speed of a model on this machine, before an engine is installed. */
+import { linearLayers } from '../core/cost.ts';
 import type { ModelEntry } from '../core/discover.ts';
 import { bytes, count, plural } from '../core/format.ts';
 import { benchAdvice } from '../core/hardware.ts';
@@ -169,7 +170,7 @@ export class SpeedView {
       h('p', { class: `verdict sev ${e.fits ? 'ok' : 'critical'}` }, h('span', {}, verdict)),
       block(
         'GPU memory',
-        `The engine needs a part of it for itself, so fewer requests fit in practice.${memory < installed ? ` macOS recommends using at most ${bytes(memory)} of ${bytes(installed)} for the GPU.` : ''}`,
+        `The engine needs a part of it for itself, so fewer requests fit in practice.${memory < installed ? ` macOS recommends using at most ${bytes(memory)} of ${bytes(installed)} for the GPU.` : ''}${shape.spare.table ? ` The lookup tables with ${count(shape.spare.table)} parameters are not counted, because engines can keep them in main memory.` : ''}`,
         h('div', { class: 'stack tall' }, bar(e.weights, 'm-w'), bar(cache, 'm-kv'), left ? bar(left, 'm-free') : null),
         h(
           'div',
@@ -228,18 +229,25 @@ export class SpeedView {
             'tbody',
             {},
             row('Kept in memory', `for ${plural(l.users, 'request')}`, w.weights, w.cachePerUser * l.users, null),
-            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps, least),
+            row('Read for a prompt', `${count(l.prompt)} tokens`, w.weightsPerPass, 0, w.prefillOps + w.otherOps.prompt, least),
             row(
               'Read for each decode step',
               l.users > 1 ? `one token for each of ${l.users} requests` : 'one token',
               w.bytesPerStep - w.cachePerStep,
               w.cachePerStep,
-              w.opsPerStep,
+              w.opsPerStep + w.otherOps.step,
               least,
             ),
           ),
         ),
       ),
+      w.otherOps.step
+        ? h(
+            'p',
+            { class: 'muted' },
+            `${linearLayers(s) ? 'Linear attention updates its state with every token' : 'An index compares every token with the short keys of earlier ones to select those that attention reads'}: ${count(Math.round(w.otherOps.step))} FLOP of each decode step. Engines use ${linearLayers(s) ? '32 bits' : '8 bits or fewer'} for this, and the benchmark measures only 16, so the limits leave it out.`,
+          )
+        : null,
     );
   }
 

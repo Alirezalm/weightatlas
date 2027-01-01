@@ -15,7 +15,7 @@ export const COMPONENTS: { id: Component; label: string }[] = [
 export function componentOf(t: Pick<Tensor, 'name' | 'role' | 'layer'>): Component {
   const n = (t.layer < 0 ? t.name : t.role).toLowerCase();
   if (/norm|(^|[._])ln(_|\.|\d|$)/.test(n)) return 'norm';
-  if (t.layer < 0 && /embed|wte|wpe|lm_head|patch|^output\.|tok_/.test(n)) return 'embedding';
+  if (t.layer < 0 && /embed|wte|wpe|lm_head|patch|^(output|head)\.|tok_/.test(n)) return 'embedding';
   if (/att|[qkvo]_proj|query|key|value|qkv/.test(n)) return 'attention';
   if (/mlp|ffn|feed_forward|expert|moe|(^|\.)fc\d?|intermediate|output\.dense|(gate|up|down)_proj/.test(n)) return 'mlp';
   if (/embed/.test(n)) return 'embedding';
@@ -28,12 +28,23 @@ export function flowRank(role: string): number {
     c = componentOf({ name: r, role: r, layer: 0 });
   const tail = r.endsWith('.bias') ? 0.5 : 0;
   const first = (list: [RegExp, number][], other: number) => (list.find(([x]) => x.test(r))?.[1] ?? other) + tail;
+  // DeepSeek V4 starts each part with the weights of its copies, and V4.1 some layers with a table.
+  if (/^(engram\.|hc_)/.test(r))
+    return first(
+      [
+        [/engram\.embed/, -4],
+        [/engram\.wkv/, -3],
+        [/engram/, -2],
+        [/hc_att/, -1],
+      ],
+      19,
+    );
   if (/att/.test(r) && !/(input|pre|post|before|after)[a-z_]*att[a-z_]*norm|^att[a-z]*_norm|layer_?norm/.test(r)) {
     return first(
       [
         [/q_norm|query_norm/, 12],
-        [/k_norm|key_norm/, 14],
-        [/q_proj|query|qkv|c_attn|\bwq/, 11],
+        [/kv?_norm|key_norm/, 14],
+        [/q_proj|query|qkv|in_proj|c_attn|\bwq/, 11],
         [/k_proj|key|\bwk/, 13],
         [/v_proj|value|\bwv/, 15],
         [/o_proj|out|c_proj|dense|\bwo/, 18],

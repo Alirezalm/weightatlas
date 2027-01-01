@@ -1,4 +1,5 @@
 /** The right-hand panel: model summary, or everything known about the selected tensor. */
+import { linearLayers } from '../core/cost.ts';
 import { bytes, count, db, num, pct, shape } from '../core/format.ts';
 import { isWeights, METRICS } from '../core/metrics.ts';
 import { cells, type Scale, type Tensor } from '../core/model.ts';
@@ -63,7 +64,9 @@ function modelPanel(): Node[] {
     conf = m.config?.text_config ?? m.config,
     c = app.compare;
   const arch = m.config?.architectures?.[0] ?? m.config?.model_type;
-  const layers = app.structure.stacks[0]?.layers ?? 0;
+  const s = shapeNow(m),
+    // Without a supported architecture, this also counts layers for speculative decoding.
+    layers = typeof s === 'string' ? (app.structure.stacks[0]?.layers ?? 0) : s.layers;
   const facts: [string, unknown][] = [
     ['Architecture', arch],
     ['Layers', layers || null],
@@ -165,9 +168,8 @@ function modelPanel(): Node[] {
         ),
       ),
     );
-  const s = shapeNow(m),
-    loaded = loadedParams(m, s);
-  if (loaded !== null) out.push(memory(loaded, m.params!, s));
+  const loaded = loadedParams(m, s);
+  if (loaded !== null) out.push(memory(loaded, s));
   const order = DTYPES.filter(d => types.has(d.label));
   out.push(
     section(
@@ -199,8 +201,13 @@ function modelPanel(): Node[] {
   return out;
 }
 
+function cacheText(s: Shape): string {
+  const bits = cacheBits(s, loadNow().cache);
+  return bits === null ? 'KV cache with the precision of the published model' : `${bits}-bit KV cache`;
+}
+
 /** Weights plus key-value cache for a chosen precision and context length. Without a shape, only the weights are known. */
-function memory(params: number, stored: number, s: Shape | string): HTMLElement {
+function memory(params: number, s: Shape | string): HTMLElement {
   const limit = typeof s === 'string' ? Infinity : s.maxContext,
     max = Math.max(7, Math.min(20, Math.ceil(Math.log2(limit)))),
     short = typeof s === 'string' ? [] : s.windows.filter(Number.isFinite);
@@ -272,10 +279,18 @@ function memory(params: number, stored: number, s: Shape | string): HTMLElement 
       `${
         typeof s === 'string'
           ? `No estimate of the KV cache. ${s}`
-          : `One sequence, ${cacheBits(s, loadNow().cache)}-bit KV cache.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}`
+          : `One sequence, ${cacheText(s)}.${short.length ? ` ${short.length} of ${s.layers} layers have a sliding window of ${short[0].toLocaleString('en-US')} tokens.` : ''}${linearLayers(s) ? ` ${linearLayers(s)} of ${s.layers} layers have linear attention. What they keep has the same size for any context length.` : ''}`
       } Excludes quantization scales, activations and runtime overhead.`,
     ),
-    params < stored ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,
+    typeof s !== 'string' && s.spare.copy ? note('lm_head is tied to embed_tokens, so it is counted once.') : null,
+    typeof s !== 'string' && s.spare.draft
+      ? note(`The files hold ${count(s.spare.draft)} more parameters for speculative decoding. Engines load them only if you turn it on.`)
+      : null,
+    typeof s !== 'string' && s.spare.table
+      ? note(
+          `The files hold ${count(s.spare.table)} more parameters in lookup tables. Each token needs only a few of their rows, so engines can keep them in main memory.`,
+        )
+      : null,
   );
 }
 

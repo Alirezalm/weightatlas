@@ -5,13 +5,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tensorCosts } from '../src/core/cost.ts';
-import { loadedParams, modelShape, type Shape } from '../src/core/perf.ts';
+import { cacheBytes, loadedParams, modelShape, work, type Shape } from '../src/core/perf.ts';
 import { published, SUPPORTED, type Published } from './models/load.ts';
 
 type Change = (p: Published) => void;
+const unchanged = new Map<string, Shape>();
 async function shapeOf(name: string, change?: Change): Promise<Shape> {
-  const s = modelShape(await published(name, change));
+  const had = change ? undefined : unchanged.get(name),
+    s = had ?? modelShape(await published(name, change));
   if (typeof s === 'string') throw new Error(`${name}: ${s}`);
+  if (!change) unchanged.set(name, s);
   return s;
 }
 const reason = async (name: string, change?: Change) => modelShape(await published(name, change));
@@ -38,6 +41,21 @@ test('every layer looks back as far as the authors state', async () => {
     ['qwen3-0.6b', 0, 0, 28],
     ['qwen3-30b-a3b', 0, 0, 48],
     ['gpt2', 0, 0, 12],
+    // Muse Spark has full attention in the last layer and in every fourth one before it.
+    ['muse-spark-open', 46, 2048, 16],
+    ['muse-spark-open-nvfp4', 46, 2048, 16],
+    ['muse-spark-open-mlx-4bit', 46, 2048, 16],
+    ['minimax-m2', 0, 0, 62],
+    ['glm-4.6', 0, 0, 92],
+    ['deepseek-v3', 0, 0, 61],
+    ['kimi-k2.5', 0, 0, 61],
+    ['glm-4.7-flash', 0, 0, 47],
+    // The first two layers of DeepSeek V4 see only the last tokens. The others also see groups of earlier ones.
+    ['deepseek-v4-flash', 2, 128, 41],
+    ['deepseek-v4.1-flash', 2, 128, 38],
+    // A state depends on all earlier tokens.
+    ['qwen3-next-80b', 0, 0, 48],
+    ['qwen3.6-35b-a3b', 0, 0, 40],
   ] as [string, number, number, number][]) {
     const { windows } = await shapeOf(name),
       limited = windows.filter(Number.isFinite);
@@ -50,12 +68,14 @@ test('every layer looks back as far as the authors state', async () => {
 });
 
 test('layer types that a config leaves out are the ones that Transformers writes into others', async () => {
-  for (const name of ['gemma-3-270m', 'gpt-oss-20b']) {
+  for (const name of ['gemma-3-270m', 'gpt-oss-20b', 'muse-spark-open']) {
+    const text = (p: Published) => p.config.text_config ?? p.config;
     let types: string[] = [];
     const listed = await shapeOf(name, p => {
-        types = p.config.layer_types;
+        types = text(p).layer_types;
       }),
-      derived = await shapeOf(name, p => delete p.config.layer_types);
+      derived = await shapeOf(name, p => delete text(p).layer_types);
+    assert.equal(types.length, listed.layers);
     assert.deepEqual(
       listed.windows.map(w => (Number.isFinite(w) ? 'sliding_attention' : 'full_attention')),
       types,
@@ -65,19 +85,151 @@ test('layer types that a config leaves out are the ones that Transformers writes
   // Qwen can use the window from a certain layer on.
   const qwen = await shapeOf('qwen2.5-0.5b', p => Object.assign(p.config, { use_sliding_window: true, max_window_layers: 20 }));
   assert.deepEqual(qwen.windows, [...Array(20).fill(Infinity), ...Array(4).fill(32768)]);
+  // In GLM-5.3, some layers select the tokens, and the others use this selection.
+  let types: string[] = [];
+  const glm = await shapeOf('glm-5.3', p => (types = p.config.indexer_types)),
+    index = (s: Shape) => s.caches.map(layer => (layer.some(c => c.kind === 'index') ? 'full' : 'shared'));
+  assert.deepEqual(index(glm), types);
+  assert.deepEqual(index(await shapeOf('glm-5.3', p => delete p.config.indexer_types)), types);
+  // In Qwen3.6, every fourth layer has full attention.
+  const qwen36 = await shapeOf('qwen3.6-35b-a3b', p => (types = p.config.text_config.layer_types)),
+    linear = (s: Shape) => s.caches.map(layer => (layer.some(c => c.kind === 'state') ? 'linear_attention' : 'full_attention'));
+  assert.deepEqual(linear(qwen36), types);
+  assert.deepEqual(linear(await shapeOf('qwen3.6-35b-a3b', p => delete p.config.text_config.layer_types)), types);
 });
 
-test('the cache holds what the key and value matrices produce', async () => {
+test('the cache holds what the matrices for it produce', async () => {
   for (const name of SUPPORTED) {
     const m = await published(name),
       s = await shapeOf(name),
-      kv = m.tensors.filter(
-        t => /(^|\.)layers\.\d+\.self_attn\.[kv]_proj\.(q?weight|weight_packed)$/.test(t.name) && !/^vision/.test(t.name),
-      );
-    // GPT-2 has one matrix for queries, keys and values, and bitsandbytes does not keep the shape.
-    const outputs = name === 'gpt2' ? 12 * 2 * 768 : name.includes('bnb-4bit') ? 16 * 2 * 512 : kv.reduce((n, t) => n + t.rows, 0);
-    assert.equal(s.layers * s.kvPerToken, outputs, name);
+      inLayers = (end: string) => {
+        const wanted = new RegExp(`(^|\\.)layers\\.\\d+\\.${end}$`);
+        return m.tensors.filter(t => t.layer < s.layers && wanted.test(t.name) && !/^(vision|mtp)/.test(t.name));
+      },
+      made = (module: string) => inLayers(`self_attn\\.${module}\\.(q?weight|weight_packed)`).reduce((n, t) => n + t.rows, 0),
+      // DeepSeek V4 normalizes every entry before it keeps it, so the norm is as long as the entry.
+      normed = (module: string) => inLayers(`attn\\.${module}\\.weight`).reduce((n, t) => n + t.params!, 0),
+      kept = (kind: 'kv' | 'index') => s.caches.flat().reduce((n, c) => n + (c.kind === kind ? c.numbers : 0), 0),
+      // Some files have one matrix for all of them, and bitsandbytes does not keep the shape.
+      stated: Record<string, number> = {
+        gpt2: 12 * 2 * 768,
+        'llama-3.2-1b-bnb-4bit': 16 * 2 * 512,
+        'muse-spark-open-mlx-4bit': 62 * 2 * 1024,
+      };
+    assert.equal(kept('kv'), stated[name] ?? made('([kv]_proj|kv_a_proj_with_mqa)') + normed('(kv_norm|compressor\\.norm)'), name);
+    assert.equal(kept('index'), made('indexer\\.wk') + normed('indexer\\.(k_norm|compressor\\.norm)'), name);
   }
+});
+
+test('cache and operations of DeepSeek V3 are the ones in the paper of its authors', async () => {
+  // "Insights into DeepSeek-V3", arXiv 2505.09343. Table 1: a token needs 70.272 KB of cache with BF16.
+  const s = await shapeOf('deepseek-v3');
+  assert.equal(cacheBytes(s, 1000, 16) / 1000, 70_272);
+  // Table 2: training takes about 250 GFLOP per token with sequences of 4096. The way back takes twice as many as the way
+  // there, and every token needs the output layer.
+  const sequence = work(s, { precision: 16, cache: 16, prompt: 4096, output: 1, users: 1 }).prefillOps,
+    training = 3 * (sequence / 4096 + 2 * s.matrices.head * (1 - 1 / 4096));
+  assert.ok(Math.abs(training / 250e9 - 1) < 0.01, `${training}`);
+});
+
+test('an index selects the tokens that attention reads', async () => {
+  // From the configs: the index has keys of size 128 and selects 2048 tokens.
+  for (const [name, layers, indexed] of [
+    ['deepseek-v3.2', 61, 61],
+    ['glm-5.3', 78, 21],
+  ] as [string, number, number][]) {
+    const { caches } = await shapeOf(name),
+      of = (kind: string) => caches.flat().filter(c => c.kind === kind);
+    assert.deepEqual([of('kv').length, of('index').length], [layers, indexed], name);
+    assert.ok(
+      of('kv').every(c => c.numbers === 576 && c.reads === 2048),
+      name,
+    );
+    // FP8 keys, and an FP32 scale for each of them.
+    assert.ok(
+      of('index').every(c => c.reads === Infinity && c.bits === 128 * 8 + 32),
+      name,
+    );
+  }
+});
+
+test('DeepSeek V4 keeps the last tokens one by one and earlier ones in groups', async () => {
+  // By hand from the code of the authors, in bytes. V4 has 448 numbers with 8 bits and 7 scales, and 64 numbers with 16 bits.
+  // V4.1 has 512 numbers with 8 bits and 16 scales, and in the compressed entries 512 with 4 bits and 32 scales. The keys of the
+  // index are 128 numbers with 4 bits and 4 scales.
+  const layers = async (name: string) =>
+      (await shapeOf(name)).caches.map(layer =>
+        layer.map(c => [c.kind, c.numbers, c.bits! / 8, c.tokens, c.window, c.reads].map(x => (x === Infinity ? 'all' : x)).join(' ')),
+      ),
+    v4 = await layers('deepseek-v4-flash'),
+    recent = 'kv 512 583 1 128 all';
+  assert.deepEqual(v4[0], [recent]);
+  assert.deepEqual(v4[2], [recent, 'kv 512 583 4 all 512', 'index 128 68 4 all all']);
+  assert.deepEqual(v4[3], [recent, 'kv 512 583 128 all all']);
+  // In V4.1, layer 2 keeps groups of two tokens for the layers up to 7. Every token of layer 20 serves all layers after it, and
+  // their indexes compare only with the best 2048 blocks of 8 tokens.
+  const v41 = await layers('deepseek-v4.1-flash'),
+    last = 'kv 512 528 1 128 all';
+  assert.deepEqual(v41[1], [last]);
+  assert.deepEqual(v41[2], [last, 'kv 512 288 2 all 512', 'index 128 68 2 all all']);
+  assert.deepEqual(v41[7], [last, 'kv 0 0 2 all 512']);
+  assert.deepEqual(v41[20], [last, 'kv 512 288 1 all 512', 'index 128 68 1 all all']);
+  assert.deepEqual(v41[24], [last, 'kv 0 0 1 all 512', 'index 0 0 1 all 16384']);
+  assert.deepEqual(v41[39], [last, 'kv 0 0 1 all 512']);
+});
+
+test('DeepSeek V4 needs as much less than V3.2 as its authors state', async () => {
+  // "In the 1M-token context setting, DeepSeek-V4-Pro requires only 27% of single-token inference FLOPs and 10% of KV cache
+  // compared with DeepSeek-V3.2."
+  const tokens = 1_000_000,
+    [v4, v32] = [await shapeOf('deepseek-v4-pro'), await shapeOf('deepseek-v3.2')],
+    ops = (s: Shape) => {
+      const w = work(s, { precision: 'stored', cache: 'stored', prompt: tokens - 2, output: 2, users: 1 });
+      return w.opsPerStep + w.otherOps.step;
+    };
+  assert.equal(Math.round((100 * ops(v4)) / ops(v32)), 27);
+  // They do not state how many bits they count for V3.2. With 16 or 8 for both, the cache is a bit more than a tenth.
+  for (const bits of [16, 8] as const) {
+    const ratio = cacheBytes(v4, tokens, bits) / cacheBytes(v32, tokens, bits);
+    assert.ok(ratio > 0.095 && ratio < 0.12, `${ratio}`);
+  }
+});
+
+test('linear attention keeps a state that does not grow', async () => {
+  // From the code of vLLM: a state of 32 heads × 128 × 128 numbers, and the last 3 inputs of a convolution over 2 × 16 × 128 +
+  // 32 × 128 numbers. Keys and values of the other layers: 2 heads of size 256.
+  const state = 32 * 128 * 128,
+    last = 3 * (2 * 16 * 128 + 32 * 128),
+    pair = 2 * 2 * 256;
+  for (const [name, linear, full, bytes] of [
+    // The config of Qwen3.6 asks for a state with 32 bits. The one of Qwen3-Next does not, so vLLM uses the 16 of the model.
+    ['qwen3.6-35b-a3b', 30, 10, 4],
+    ['qwen3-next-80b', 36, 12, 2],
+  ] as [string, number, number, number][]) {
+    const s = await shapeOf(name),
+      expected = (tokens: number, state: number, pair: number) => linear * (state + last * 2) + full * tokens * pair;
+    for (const tokens of [3, 4096, 100_000]) {
+      assert.equal(cacheBytes(s, tokens, 'stored'), expected(tokens, state * bytes, pair * 2), name);
+      assert.equal(cacheBytes(s, tokens, 16), expected(tokens, state * 2, pair * 2), name);
+      // No engine keeps the state with fewer than 16 bits.
+      assert.equal(cacheBytes(s, tokens, 8), expected(tokens, state * 2, pair), name);
+    }
+  }
+  // A step reads the state and three inputs of the convolution, and writes its own input. It does not have to write the state.
+  const s = await shapeOf('qwen3.6-35b-a3b'),
+    w = work(s, { precision: 'stored', cache: 'stored', prompt: 1000, output: 2, users: 3 });
+  assert.equal(w.cachePerStep, 3 * (30 * (state * 4 + (last / 3) * 4 * 2) + 10 * 1001 * pair * 2));
+  // Multiplying the state with the key, changing it, and multiplying it with the query.
+  assert.deepEqual(w.otherOps, { step: 3 * 30 * 3 * 2 * state, prompt: 1000 * 30 * 3 * 2 * state });
+});
+
+test('lookup tables are not a part of what a token reads or what a GPU has to hold', async () => {
+  // Stated in the config: two tables with rows of 256 numbers.
+  const s = await shapeOf('deepseek-v4.1-flash'),
+    m = await published('deepseek-v4.1-flash');
+  assert.equal(s.spare.table, (384_006_168 + 384_016_682) * 256);
+  const drafts = m.tensors.filter(t => t.name.startsWith('mtp.')).reduce((n, t) => n + t.params!, 0);
+  assert.deepEqual([s.spare.draft, loadedParams(m, s)], [drafts, m.params! - s.spare.table - drafts]);
 });
 
 test('the active parameters of a mixture of experts are the ones the authors state', async () => {
@@ -96,6 +248,65 @@ test('the active parameters of a mixture of experts are the ones the authors sta
       active = s.dense + s.head + (s.experts * s.moe!.used) / s.moe!.total + (withEmbedding ? s.resident.params : 0);
     assert.ok(Math.abs(active / 1e9 - stated) < 0.06, `${name}: ${active}`);
   }
+  // Others state whole billions. The active ones are those in the layers, and for some authors also in the output layer.
+  for (const [name, total, active, withHead] of [
+    // "an 816B total/42B active parameter open weights model"
+    ['muse-spark-open', 816, 42, false],
+    ['muse-spark-open-nvfp4', 816, 42, false],
+    ['muse-spark-open-mlx-4bit', 816, 42, false],
+    // "230 billion total parameters with 10 billion active parameters"
+    ['minimax-m2', 230, 10, false],
+    // "106 billion total parameters and 12 billion active parameters"
+    ['glm-4.5-air', 106, 12, false],
+    // "671B total parameters with 37B activated for each token"
+    ['deepseek-v3', 671, 37, true],
+    // "32 billion activated parameters and 1 trillion total parameters"
+    ['kimi-k2.5', 1000, 32, true],
+    // "744B parameters (40B active)"
+    ['glm-5.3', 744, 40, true],
+    // "a 30B-A3B MoE model"
+    ['glm-4.7-flash', 30, 3, true],
+    ['glm-4.7-flash-mlx-4bit', 30, 3, true],
+    // "284B parameters (13B activated)" and "1.6T parameters (49B activated)"
+    ['deepseek-v4-flash', 284, 13, true],
+    ['deepseek-v4-pro', 1600, 49, true],
+    // "80B in total and 3B activated" and "35B in total and 3B activated"
+    ['qwen3-next-80b', 80, 3, true],
+    ['qwen3.6-35b-a3b', 35, 3, true],
+  ] as [string, number, number, boolean][]) {
+    const s = await shapeOf(name),
+      all = (s.dense + s.head + s.experts + s.vocab * s.hidden) / 1e9,
+      perToken = (s.dense + (withHead ? s.head : 0) + (s.experts * s.moe!.used) / s.moe!.total) / 1e9;
+    // Trillions are rounded more than the others.
+    assert.ok(Math.abs(all / total - 1) < (total >= 1000 ? 0.03 : 0.01), `${name}: ${all}`);
+    assert.ok(Math.abs(perToken - active) < 1, `${name}: ${perToken}`);
+  }
+});
+
+test('layers for speculative decoding are not a part of the model', async () => {
+  const m = await published('glm-4.6'),
+    s = await shapeOf('glm-4.6'),
+    drafts = m.tensors.filter(t => t.layer === 92);
+  // The original has 92 layers, and one more that guesses the next token.
+  assert.equal(s.layers, 92);
+  assert.ok(drafts.length > 400 && drafts.every(t => s.roles.get(t.name) === 'draft'));
+  assert.equal(
+    s.spare.draft,
+    drafts.reduce((n, t) => n + t.params!, 0),
+  );
+  // Files without them are complete, and a second one of them is not known.
+  const cut = await shapeOf('glm-4.5-air', p => {
+    for (const x in p.tensors) {
+      const text = p.tensors[x];
+      delete p.tensors[x];
+      if (!x.startsWith('model.layers.46.')) p.tensors[x.replace('{0-46}', '{0-45}').replace('{1-46}', '{1-45}')] = text;
+    }
+  });
+  assert.deepEqual([cut.dense, cut.experts], [(await shapeOf('glm-4.5-air')).dense, (await shapeOf('glm-4.5-air')).experts]);
+  assert.equal(
+    await reason('glm-4.6', p => (p.config.num_nextn_predict_layers = 0)),
+    'config.json describes 92 layers, but the files have 93.',
+  );
 });
 
 test('a token reads neither vision towers nor embeddings, and copies and masks are not loaded', async () => {
@@ -188,8 +399,34 @@ test('a model that does not fit an architecture exactly has no estimate, and the
       delete p.tensors[from];
     };
   for (const [name, change, expected] of [
-    ['qwen3-next-80b', null, 'The architecture qwen3_next is not supported.'],
-    ['deepseek-v3', null, 'The architecture deepseek_v3 is not supported.'],
+    ['qwen3-next-80b', p => (p.config.model_type = 'qwen4_moe'), 'The architecture qwen4_moe is not supported.'],
+    [
+      'qwen3-next-80b',
+      p => (p.config.linear_num_value_heads = 16),
+      'model.layers.0.linear_attn.conv1d.weight has 32,768 weights, but config.json describes 24,576.',
+    ],
+    [
+      'qwen3.6-35b-a3b',
+      p => (p.config.text_config.mamba_ssm_dtype = 'int8'),
+      'config.json asks for a state of the type int8, which is not supported.',
+    ],
+    ['qwen3.6-35b-a3b', p => (p.config.text_config.layer_types[0] = 'mamba'), 'Layers of the type mamba are not supported.'],
+    [
+      'glm-4.7-flash',
+      p => (p.config.kv_lora_rank = 256),
+      'model.layers.0.self_attn.kv_a_proj_with_mqa.weight has 1,179,648 weights, but config.json describes 655,360.',
+    ],
+    [
+      'glm-5.3',
+      p => (p.config.indexer_types[2] = 'shared'),
+      'model.layers.2.self_attn.indexer.k_norm.bias is not part of the architecture glm_moe_dsa.',
+    ],
+    ['deepseek-v4-flash', p => delete p.config.compress_ratios, 'config.json does not state compress_ratios.'],
+    [
+      'deepseek-v4.1-flash',
+      p => (p.config.text_config.kv_source_layer_ids = [2, 8, 14]),
+      'layers.20.attn.compressor.norm.weight is not part of the architecture deepseek_v41.',
+    ],
     [LLAMA, p => (p.config.model_type = 'constructor'), 'The architecture constructor is not supported.'],
     [LLAMA, p => delete p.config.model_type, 'config.json does not state the model type.'],
     ['embeddinggemma-300m', null, 'This model reads text in both directions, so it does not generate it token by token.'],

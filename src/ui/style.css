@@ -1410,7 +1410,7 @@ table.plain {
   color: var(--ink-2);
 }
 .net {
-  max-width: 720px;
+  max-width: max(720px, var(--lanes) * 125px);
   margin: 0 auto;
 }
 .net-step {
@@ -1519,9 +1519,13 @@ button.net-step:hover {
 .net-unit h2 {
   font-size: 15px;
 }
+/* In a narrow window, many steps side by side scroll. The padding leaves space for the outline of a selected step. */
 .net-lanes {
   display: grid;
   column-gap: 10px;
+  overflow-x: auto;
+  margin: -3px;
+  padding: 3px;
 }
 .net-lanes .net-wire {
   height: auto;

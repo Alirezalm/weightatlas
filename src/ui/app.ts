@@ -18,7 +18,7 @@ export interface Compare {
 }
 
 /** Bump when Stats or DiffStats change shape or meaning. */
-const CACHE = 'v6';
+const CACHE = 'v7';
 
 class App {
   entries: ModelEntry[] = [];
@@ -133,8 +133,8 @@ class App {
     return this.entries.some(e => e.name !== name && end(e.name) === end(name)) ? name : end(name);
   }
 
-  addFiles(files: FoundFile[]): ModelEntry[] {
-    const added = groupModels(files);
+  async addFiles(files: FoundFile[]): Promise<ModelEntry[]> {
+    const added = await groupModels(files);
     // The same names, sizes and times mean that the same folder was opened again. Its old entries are replaced.
     const look = (e: ModelEntry) => JSON.stringify([e.location, e.files.map(f => [f.name, f.size, f.mtime])]),
       again = new Set(added.map(look)),

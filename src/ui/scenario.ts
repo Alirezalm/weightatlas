@@ -107,12 +107,13 @@ export const precision = (): HTMLElement =>
   );
 /** Follows the checkpoint until the user chooses, like the default setting of vLLM. */
 export function cachePrecision(s: Shape): HTMLElement {
-  const all = [...new Set([16, 8, 4, s.kvBits])].sort((a, b) => b - a);
+  const all = [...new Set([16, 8, 4, s.kvBits ?? 16])].sort((a, b) => b - a),
+    bits: [string, string][] = all.map((x, i) => [String(x), i < all.length - 1 ? String(x) : `${x}-bit`]);
   return seg(
     'KV cache precision',
-    String(cacheBits(s, loadNow().cache)),
-    all.map((x, i) => [String(x), i < all.length - 1 ? String(x) : `${x}-bit`]),
-    v => put({ cache: Number(v) === s.kvBits ? 'stored' : v }),
+    String(cacheBits(s, loadNow().cache) ?? 'stored'),
+    s.kvBits === null ? [['stored', 'As published'], ...bits] : bits,
+    v => put({ cache: v === 'stored' || Number(v) === s.kvBits ? 'stored' : v }),
   );
 }
 /** "upper bound", and what it takes for granted. */

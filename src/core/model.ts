@@ -1,6 +1,6 @@
 /** A model: tensors from all shards, with quantized parts folded into one logical tensor. */
 import { dtypeKind } from './dtype.ts';
-import { fingerprint, type ModelEntry } from './discover.ts';
+import { fingerprint, shardsStated, type ModelEntry } from './discover.ts';
 import { readPacking, type Packing } from './packed.ts';
 import { readHeader, type RawTensor } from './safetensors.ts';
 import { readText, type SourceDesc } from './source.ts';
@@ -119,6 +119,9 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
   const issues: string[] = [],
     outdated: string[] = [];
   const config = entry.config ? await readJson(entry.config, issues) : null;
+  // Models with several parts can state this only for the language model.
+  if (config && !config.quantization_config && config.text_config?.quantization_config)
+    config.quantization_config = config.text_config.quantization_config;
   const raw: { t: RawTensor; src: SourceDesc }[] = [];
   const metadata: Record<string, string> = {};
   const seen = new Set<string>();
@@ -155,8 +158,8 @@ export async function loadModel(entry: ModelEntry): Promise<Model> {
       outdated.push(...[...new Set(Object.values(map))].filter(f => !have.has(f) && !missing.has(f)));
     }
   } else {
-    const total = /-of-(\d{5})\.safetensors$/.exec(entry.files[0].name);
-    if (total && Number(total[1]) !== entry.files.length) issues.push(`Found ${entry.files.length} of ${Number(total[1])} shards`);
+    const total = shardsStated(entry.files.map(f => f.name));
+    if (total !== null && total > entry.files.length) issues.push(`Found ${entry.files.length} of ${total} shards`);
   }
 
   const tensors = assemble(raw, config);
@@ -185,6 +188,9 @@ async function readJson(src: SourceDesc, issues: string[]): Promise<Record<strin
   }
   return null;
 }
+
+/** Layer 2 comes before layer 10. Creating this once makes a difference, because some models have 200,000 tensors. */
+const BY_NAME = new Intl.Collator('en', { numeric: true });
 
 function whyOpaque(dtype: string, p: Packing | undefined): string {
   if (p?.params === null) return 'These weights are packed in a way that is not supported, or config.json does not state it.';
@@ -258,7 +264,7 @@ function assemble(raw: { t: RawTensor; src: SourceDesc }[], config: Record<strin
       ...parseName(t.name),
     });
   }
-  return out.filter(t => !folded.has(t.name)).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+  return out.filter(t => !folded.has(t.name)).sort((a, b) => BY_NAME.compare(a.name, b.name));
 }
 
 const PREFIX = /^(?:module\.|model\.|language_model\.|transformer\.|base_model\.)+/;
